@@ -17,7 +17,7 @@ import sys
 import time
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.16.0"
+USER_AGENT = "canvas-api-operations/0.17.0"
 MAX_REVIEW_ATTACHMENTS = 500
 SCORE_TOLERANCE = 0.005        # API Only's own tolerance: Canvas rounds a score to two decimals
 
@@ -390,7 +390,16 @@ def speedgrader_url(assignment, student_id=None):
 def current_grade(submission):
     """What Canvas already holds for this submission, so an already-graded one is never
     re-reviewed or regraded by accident."""
-    return {key: submission.get(key) for key in ("workflow_state", "score", "grade", "graded_at")}
+    return {key: submission.get(key) for key in ("workflow_state", "score", "grade", "graded_at",
+                                                 "grade_matches_current_submission")}
+
+
+def stale_score(submission):
+    """A score Canvas itself says predates the work now submitted - an automatic missing-work
+    zero, or a grade from before a resubmission - so Canvas lists the submission as needing
+    grading (source: app/models/submission.rb#needs_grading_conditions)."""
+    return (submission.get("score") is not None
+            and submission.get("grade_matches_current_submission") is False)
 
 
 def prepare_submission_review(args):
@@ -405,7 +414,7 @@ def prepare_submission_review(args):
         raise OperationError("submission review requires at least one Canvas file attachment")
     downloaded = download_submission_attachments(args.course_id, submission, 20)
     grade = current_grade(submission)
-    if grade["workflow_state"] == "graded":
+    if grade["workflow_state"] == "graded" and not stale_score(submission):
         next_step = ("Already graded %s at %s: ask the instructor before reviewing or regrading; "
                      "no grade has been written." % (grade["grade"], grade["graded_at"]))
     else:
@@ -485,7 +494,7 @@ def grade_with_rubric(args):
         student_id, criteria, total, excluded, grade = grade_entry(entry, limits)
         path = submission_path(args, student_id, ("rubric_assessment", "user"))
         submission = guard_get(path).get("object") or {}
-        if grade is not None and submission.get("score") is not None:
+        if grade is not None and submission.get("score") is not None and not stale_score(submission):
             raise OperationError(
                 "student %s already has score %s (grade %s, graded_at %s); changing a grade is a "
                 "guard call: put courses/%s/assignments/%s/submissions/%s -d "
@@ -501,6 +510,9 @@ def grade_with_rubric(args):
                "current_grade": current_grade(submission), "posted_at": submission.get("posted_at"),
                "existing_assessment": isinstance(stored, dict) and bool(stored),
                "speedgrader_url": speedgrader_url(assignment, student_id)}
+        if grade is not None and stale_score(submission):
+            row["replaces_score"] = {"score": submission.get("score"), "graded_at": submission.get("graded_at"),
+                                     "why": "Canvas says this score predates the current submission"}
         if grade is not None and abs(grade - total) > SCORE_TOLERANCE:
             row["difference"] = grade - total
         rows.append(row)

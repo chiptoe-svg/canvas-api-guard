@@ -166,7 +166,7 @@ class TestLevel2Operations(unittest.TestCase):
             result = operations.prepare_submission_review(args)
         self.assertEqual(result["current_grade"],
                          {"workflow_state": "graded", "score": 5.0, "grade": "5",
-                          "graded_at": "2026-09-08T11:44:18Z"})
+                          "graded_at": "2026-09-08T11:44:18Z", "grade_matches_current_submission": None})
         self.assertIn("Already graded 5 at 2026-09-08T11:44:18Z", result["next_step"])
         self.assertIn("no grade has been written", result["next_step"])
 
@@ -535,8 +535,9 @@ class GradeFixtures(object):
         self.definition = definition or self.DEFINITION
         return args
 
-    def submission(self, student_id, assessment=None, score=None):
+    def submission(self, student_id, assessment=None, score=None, matches=None):
         return {"id": 100 + student_id, "user_id": student_id, "score": score,
+                "grade_matches_current_submission": matches,
                 "grade": None if score is None else str(score), "graded_at": None,
                 "workflow_state": "submitted", "posted_at": None,
                 "user": {"id": student_id, "name": "Student %d" % student_id},
@@ -696,6 +697,36 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertEqual(result["assessments_only"], 1)
         self.assertEqual(calls[-1][2], {"rubric_assessment": {"_1": {"points": 9}}})
         self.assertEqual(plan["grades"][0]["current_grade"]["score"], 12.0)
+
+    def test_a_score_canvas_says_predates_the_submission_is_graded_and_labelled(self):
+        # Observed 2026-11-28: a missing-work zero (grader_id null) left on a late submission.
+        stale = self.submission(4, score=0.0, matches=False)
+        stale["graded_at"] = "2026-11-07T05:10:53Z"
+        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
+        plan, result, calls = self.run_grade(self.args(definition=definition), submissions={4: stale})
+        self.assertEqual(calls[-1][2]["submission"], {"posted_grade": 14})
+        self.assertEqual(result["grades_written"], 1)
+        self.assertEqual(plan["grades"][0]["replaces_score"]["score"], 0.0)
+        self.assertEqual(plan["grades"][0]["replaces_score"]["graded_at"], "2026-11-07T05:10:53Z")
+
+    def test_a_score_that_matches_the_submission_is_still_refused(self):
+        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_grade(self.args(definition=definition),
+                           submissions={4: self.submission(4, score=12.0, matches=True)})
+        self.assertIn("already has score 12.0", str(caught.exception))
+
+    def test_a_stale_score_does_not_read_as_already_graded_for_review(self):
+        args = mock.Mock(course_id="12", student_id="34")
+        args.assignment_id = "22"
+        submission = {"id": 99, "user_id": 34, "workflow_state": "graded", "score": 0.0, "grade": "0",
+                      "graded_at": "2026-11-07T05:10:53Z", "grade_matches_current_submission": False,
+                      "attachments": [{"id": 7, "display_name": "essay.pdf"}]}
+        with mock.patch.object(operations, "guard_get", side_effect=[{"object": {}}, {"object": submission}]), \
+                mock.patch.object(operations, "guard_download_attachment", return_value={"path": "/private/file"}):
+            result = operations.prepare_submission_review(args)
+        self.assertNotIn("Already graded", result["next_step"])
+        self.assertIs(result["current_grade"]["grade_matches_current_submission"], False)
 
     def test_the_already_scored_refusal_names_the_guard_call_that_changes_a_grade(self):
         definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}

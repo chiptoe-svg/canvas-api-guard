@@ -36,9 +36,10 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
   attempt, downloads each one through API Only, and reports its provenance and SHA-256.
 - `download-assignment-submissions` does the same across a whole assignment (up to 500 files),
   reporting file, student and attempt provenance without submission text.
-- Both report each submission's `current_grade` (state, score, grade, graded_at). A submission
-  Canvas already shows as graded is not reviewed or regraded unless the instructor asks for
-  that student by name; say what the current grade is and stop.
+- Both report each submission's `current_grade`. A submission Canvas already shows as graded is
+  not reviewed or regraded unless the instructor asks for that student by name; say what the
+  current grade is and stop. A score with `grade_matches_current_submission: false` (often an
+  automatic missing-work zero) predates the work: Canvas counts it as needing grading, so do too.
 - `prepare-submission-review` and every grade result also carry `speedgrader_url`, the
   instructor's own SpeedGrader page for that student.
 
@@ -98,7 +99,8 @@ which is enough for OCR and reading handwriting. Otherwise render once per page 
   those entries carry a grade and the rest carry none: criteria stored, grade box empty, theirs
   to finish in SpeedGrader. A late penalty or extra credit is a stated `grade` that is not the
   sum. It refuses a grade for a student Canvas already scored, naming what it holds; changing a
-  grade is a guard `put`. `--keep-post-policy` leaves an automatic assignment automatic, and
+  grade is a guard `put`. A score Canvas says predates the submission is replaced, listed as
+  `replaces_score` in the dry run. `--keep-post-policy` leaves an automatic assignment automatic, and
   then everything is visible to each student the moment it is written; the dry run says which
   case applies. Never pass it unless the instructor asked for that.
 - **Releasing is the instructor's click, never this tool's.** Under manual posting the run ends
