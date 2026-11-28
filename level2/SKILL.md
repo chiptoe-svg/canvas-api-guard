@@ -34,7 +34,7 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
 
 - `prepare-submission-review` resolves one submission, deduplicates the files across every
   attempt, downloads each one through API Only, and reports its provenance and SHA-256.
-- `download-assignment-submissions` does the same across a whole assignment (up to 500 files and 5 GiB; a file over 500 MiB is skipped and listed, for SpeedGrader),
+- `download-assignment-submissions` does the same across a whole assignment (up to 500 files and 5 GiB). Both skip and list a file over 500 MiB, for SpeedGrader,
   reporting file, student and attempt provenance without submission text.
 - Both report each submission's `current_grade`. A submission Canvas already shows as graded is
   not reviewed or regraded unless the instructor asks for that student by name; say what the

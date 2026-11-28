@@ -256,6 +256,17 @@ class TestLevel2Operations(unittest.TestCase):
         skipped = [f for f in result["files"] if "skipped" in f][0]
         self.assertEqual((skipped["student_id"], skipped["size"]), (30, 600 * 1024 ** 2))
 
+    def test_a_single_review_names_a_skipped_oversized_file(self):
+        args = Args()
+        args.assignment_id, args.student_id = "22", "34"
+        submission = {"id": 99, "user_id": 34, "attempt": 1,
+                      "attachments": [{"id": 7, "display_name": "speech.mp4", "size": 700 * 1024 ** 2}]}
+        with mock.patch.object(operations, "guard_get", side_effect=[{"object": {}}, {"object": submission}]), \
+                mock.patch.object(operations, "guard_download_attachment") as download:
+            result = operations.prepare_submission_review(args)
+        download.assert_not_called()
+        self.assertIn("1 file(s) over the 500 MiB review limit", result["next_step"])
+
     def test_a_negative_or_boolean_size_cannot_offset_the_total(self):
         args = Args()
         args.assignment_id = "22"

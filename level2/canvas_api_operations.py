@@ -461,6 +461,10 @@ def prepare_submission_review(args):
                      "no grade has been written." % (grade["grade"], grade["graded_at"]))
     else:
         next_step = "Review the local attachment set against the live rubric; no grade has been written."
+    skipped = sum(1 for record in downloaded if "skipped" in record)
+    if skipped:
+        next_step += (" %d file(s) over the %d MiB review limit were not downloaded: open them in "
+                      "SpeedGrader." % (skipped, MAX_FILE_BYTES // 1024 ** 2))
     return {"operation": "prepare-submission-review", "course_id": args.course_id,
             "assignment": {"assignment_id": assignment.get("id"), "title": assignment.get("name")},
             "student": {"student_id": submission.get("user_id"), "name": (submission.get("user") or {}).get("name")},
