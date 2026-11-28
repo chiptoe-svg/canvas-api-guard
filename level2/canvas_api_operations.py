@@ -399,9 +399,10 @@ def current_grade(submission):
 def instant(value):
     """A Canvas ISO 8601 timestamp as an aware datetime, or None."""
     try:
-        return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def stale_score(submission):
@@ -528,12 +529,14 @@ def grade_with_rubric(args):
                "existing_assessment": isinstance(stored, dict) and bool(stored),
                "speedgrader_url": speedgrader_url(assignment, student_id)}
         if grade is not None and stale_score(submission):
-            by_person = submission.get("grader_id") is not None
+            who = ("a person entered it" if submission.get("grader_id") is not None
+                   else "Canvas entered it automatically (e.g. missing work)")
+            when = ("before the current submission"
+                    if submission.get("grade_matches_current_submission") is False
+                    else "as a zero before this late submission arrived")
             row["replaces_score"] = {"score": submission.get("score"), "graded_at": submission.get("graded_at"),
                                      "grader_id": submission.get("grader_id"),
-                                     "why": ("a person entered this score and the student has resubmitted since"
-                                             if by_person else "Canvas entered this score automatically "
-                                             "(e.g. missing work) before the student submitted")}
+                                     "why": "%s %s" % (who, when)}
         if grade is not None and abs(grade - total) > SCORE_TOLERANCE:
             row["difference"] = grade - total
         rows.append(row)

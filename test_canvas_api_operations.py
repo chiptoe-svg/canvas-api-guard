@@ -709,7 +709,8 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertEqual(result["grades_written"], 1)
         self.assertEqual(plan["grades"][0]["replaces_score"]["score"], 0.0)
         self.assertEqual(plan["grades"][0]["replaces_score"]["graded_at"], "2026-11-07T05:10:53Z")
-        self.assertIn("automatically", plan["grades"][0]["replaces_score"]["why"])
+        self.assertEqual(plan["grades"][0]["replaces_score"]["why"],
+                         "Canvas entered it automatically (e.g. missing work) before the current submission")
 
     def test_a_person_entered_score_before_a_resubmission_is_labelled_as_such(self):
         stale = dict(self.submission(4, score=18.0, matches=False), grader_id=77)
@@ -717,7 +718,7 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         plan, _, _ = self.run_grade(self.args(definition=definition, dry_run=True), submissions={4: stale})
         replaced = plan["grades"][0]["replaces_score"]
         self.assertEqual(replaced["grader_id"], 77)
-        self.assertIn("a person entered this score", replaced["why"])
+        self.assertEqual(replaced["why"], "a person entered it before the current submission")
 
     def late_zero(self, graded_at, score=0.0):
         return dict(self.submission(4, score=score, matches=True), late=True, graded_at=graded_at,
@@ -729,6 +730,13 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
                                          submissions={4: self.late_zero("2026-11-07T05:10:53Z")})
         self.assertEqual(result["grades_written"], 1)
         self.assertEqual(plan["grades"][0]["replaces_score"]["score"], 0.0)
+        person = dict(self.late_zero("2026-11-07T05:10:53Z"), grader_id=77)
+        plan, _, _ = self.run_grade(self.args(definition=definition, dry_run=True), submissions={4: person})
+        self.assertEqual(plan["grades"][0]["replaces_score"]["why"],
+                         "a person entered it as a zero before this late submission arrived")
+        date_only = dict(self.late_zero("2026-11-07"))      # no zone: names no instant, refused
+        with self.assertRaises(operations.OperationError):
+            self.run_grade(self.args(definition=definition), submissions={4: date_only})
 
     def test_a_zero_entered_after_the_late_work_arrived_is_refused(self):
         definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
