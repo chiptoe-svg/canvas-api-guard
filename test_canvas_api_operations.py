@@ -524,6 +524,10 @@ class GradeFixtures(object):
                              {"id": "_2", "points": 10, "description": "Evidence"},
                              {"id": "_3", "points": 5, "description": "Outcome",
                               "ignore_for_scoring": True}]}
+    ALL_GRADED = {"grades": [
+        {"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}},
+        {"student_id": 5, "grade": 10, "criteria": {"_1": {"points": 10}}}]}
+
     DEFINITION = {"grades": [
         {"student_id": 4, "grade": 14,
          "criteria": {"_1": {"points": 8, "comments": "Clear thesis."}, "_2": {"points": 6}, "_3": {"points": 5}}},
@@ -595,13 +599,10 @@ class GradeFixtures(object):
 class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
     def test_an_automatic_assignment_is_switched_to_manual_before_the_first_write(self):
         plan, result, calls = self.run_grade(self.args())
-        self.assertEqual(plan["post_policy"], {"before": "automatic", "during": "manual",
-                                               "switched_by_this_run": True, "restored_after": True})
+        self.assertEqual(plan["post_policy"]["switched_by_this_run"], True)
         self.assertIn("until you click Post grades", plan["student_visibility"])
         self.assertEqual(calls[0], ("post-policy", "12", "22", "manual", "yes"))
-        self.assertEqual([c[0] for c in calls[1:3]], ["put", "put"])
-        self.assertEqual(calls[3], ("post-policy", "12", "22", "automatic", "yes"))
-        self.assertIn("back on automatic posting", result["release"])
+        self.assertEqual([c[0] for c in calls[1:]], ["put", "put"])
         self.assertEqual(result["students_written"], 2)
         self.assertEqual(result["grades_written"], 1)
         self.assertEqual(result["assessments_only"], 1)
@@ -839,13 +840,40 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertIn("student 4", str(caught.exception))
         self.assertIn("0 of 2", str(caught.exception))
 
+    def test_when_every_entry_is_graded_the_assignment_goes_back_to_automatic(self):
+        plan, result, calls = self.run_grade(self.args(definition=self.ALL_GRADED))
+        self.assertEqual(plan["post_policy"], {"before": "automatic", "during": "manual",
+                                               "switched_by_this_run": True, "restored_after": True})
+        self.assertEqual(calls[-1], ("post-policy", "12", "22", "automatic", "yes"))
+        self.assertIn("back on automatic posting", result["release"])
+
+    def test_an_entry_without_a_grade_keeps_the_assignment_manual(self):
+        # Source-confirmed: automatic posting shows an unposted submission with no score.
+        plan, result, calls = self.run_grade(self.args())
+        self.assertFalse(plan["post_policy"]["restored_after"])
+        self.assertIn("1 entry carry criteria but no grade", plan["post_policy"]["left_manual_because"])
+        self.assertNotIn("automatic", [c[3] for c in calls if c[0] == "post-policy"])
+        self.assertIn("stays on manual posting", result["release"])
+
+    def test_a_refused_hide_after_the_switch_is_uncertain_not_a_refusal(self):
+        posted = dict(self.submission(4, score=None), posted_at="2026-09-01T00:00:00Z")
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            self.run_grade(self.args(), submissions={4: posted},
+                           hide_fail=operations.OperationError("API Only guard failed: refused"))
+        self.assertIn("manual posting", str(caught.exception))
+
+    def test_a_refused_first_write_after_the_switch_is_uncertain_not_a_refusal(self):
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            self.run_grade(self.args(), fail_write=1)
+        self.assertIn("now on manual posting", str(caught.exception))
+
     def test_an_already_posted_submission_is_hidden_before_any_write(self):
         posted = dict(self.submission(4, score=None), posted_at="2026-09-01T00:00:00Z")
-        plan, result, calls = self.run_grade(self.args(), submissions={4: posted})
+        plan, result, calls = self.run_grade(self.args(definition=self.ALL_GRADED), submissions={4: posted})
         self.assertEqual(plan["hidden_first"], ["4"])
         self.assertEqual([c[0] for c in calls], ["post-policy", "hide-grades", "put", "put", "post-policy"])
         self.assertEqual(calls[1], ("hide-grades", "12", "22", ["4"], "yes"))
-        self.assertEqual(result["grades_not_yet_visible"], 1)
+        self.assertEqual(result["grades_not_yet_visible"], 2)
         self.assertEqual(result["already_visible"], 0)
 
     def test_nothing_is_hidden_when_the_assignment_stays_automatic(self):
@@ -854,21 +882,25 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertEqual(plan["hidden_first"], [])
         self.assertNotIn("hide-grades", [c[0] for c in calls])
 
-    def test_a_failed_hide_ends_the_run_before_any_write_and_leaves_it_manual(self):
+    def test_a_failed_hide_on_a_manual_assignment_is_a_plain_refusal(self):
         posted = dict(self.submission(4, score=None), posted_at="2026-09-01T00:00:00Z")
-        with self.assertRaises(operations.OperationError):
-            self.run_grade(self.args(), submissions={4: posted},
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_grade(self.args(), assignment=dict(self.ASSIGNMENT, post_manually=True),
+                           submissions={4: posted},
                            hide_fail=operations.OperationError("API Only guard failed: refused"))
+        self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
 
     def test_a_failed_restore_after_every_write_is_uncertain_and_says_it_is_still_manual(self):
         with self.assertRaises(operations.GuardUncertain) as caught:
-            self.run_grade(self.args(), restore=operations.OperationError("API Only guard failed: x"))
+            self.run_grade(self.args(definition=self.ALL_GRADED),
+                           restore=operations.OperationError("API Only guard failed: x"))
         self.assertIn("still manual", str(caught.exception))
         self.assertIn("all 2 students were written", str(caught.exception))
 
     def test_a_dry_run_shows_the_hide_and_the_restore_and_writes_nothing(self):
         posted = dict(self.submission(4, score=None), posted_at="2026-09-01T00:00:00Z")
-        _, result, calls = self.run_grade(self.args(dry_run=True), submissions={4: posted})
+        _, result, calls = self.run_grade(self.args(dry_run=True, definition=self.ALL_GRADED),
+                                          submissions={4: posted})
         self.assertIsNone(result)
         self.assertEqual([c[0] for c in calls], ["post-policy", "hide-grades", "put", "put", "post-policy"])
         self.assertTrue(all(c[-1] == "dry-run" for c in calls))

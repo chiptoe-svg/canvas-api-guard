@@ -455,7 +455,7 @@ class TestHideGrades(GuardTestCase):
         self.assertEqual(json.loads(out)["body"]["query"], guard.HIDE_GRADES_MUTATION)
 
     def test_bad_student_lists_are_refused_before_any_request(self):
-        for students in (["4; x"], ["4", "4"], [str(n) for n in range(1, 52)]):
+        for students in (["4; x"], ["4", "4"], [str(n) for n in range(1, 52)], ["\u0661\u0662"]):
             argv = ["hide-grades", "--course-id", "12", "--assignment-id", "22", "--yes"]
             for student in students:
                 argv += ["--student-id", student]

@@ -90,10 +90,12 @@ which is enough for OCR and reading handwriting. Otherwise render once per page 
   assessment never posts a grade by itself. It refuses an assignment that already has a rubric.
   Without the flag the rubric is created on the course, for reuse.
 - **`grade-with-rubric` writes the whole assignment in one approved run, and nothing it writes
-  is visible to a student until the instructor posts.** Each entry (1-50 students) carries the criteria points and comments
+  is visible to a student during the run.** Each entry (1-50 students) carries the criteria points and comments
   and, optionally, a `grade`. If the assignment posts grades automatically, the run first
   switches it to manual posting, then hides any grade a student in the run can already see
-  (`hidden_first`), writes, and switches it back to automatic; switching posts nothing held.
+  (`hidden_first`), writes, and - only when every entry carries a grade - switches it back to
+  automatic, which posts nothing held. Automatic would show an entry with criteria and no
+  grade, so then it stays manual (`left_manual_because`) until those are graded and posted.
   Each step is an audited guard write, shown in the dry run. The dry run
   reports, per student, the criteria, the total Canvas will show (criteria the rubric marks
   `ignore_for_scoring` are listed in `excluded_from_total`), the stated grade or null, a
@@ -111,8 +113,9 @@ which is enough for OCR and reading handwriting. Otherwise render once per page 
   `grades_not_yet_visible`; their one step is Post grades, then **Graded**, in the gradebook:
   grade, criteria and comments appear together for the students who have a grade, and the rest
   stay hidden for SpeedGrader. Never suggest "Everyone", which also marks ungraded students
-  posted. A grade entered after the run, on an assignment back on automatic, is visible at once.
-  Over 50 students is several runs; tell them to post once, after the last.
+  posted. Back on automatic, a grade or comment added to a held submission (SpeedGrader
+  included) posts that submission at once: post first, then edit. Over 50 students is several
+  runs; tell them to post once, after the last.
 - `regrade-quiz-question` rewrites one classic multiple-choice or true/false question's answer
   key and rescores every completed attempt of that question. It refuses anything that is not a
   graded classic quiz (a New Quizzes quiz is not in this API at all) and any other question

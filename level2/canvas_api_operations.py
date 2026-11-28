@@ -558,16 +558,34 @@ def grade_with_rubric(args):
     # those students are hidden first; under automatic, grading posts it again regardless
     # (source: app/models/abstract_assignment.rb#grade_student), so nothing is hidden then.
     hide = [row["student_id"] for row in rows if row.get("posted_at")] if after_policy == "manual" else []
+    # Back on automatic, Canvas hides an unposted submission only when it has a score (source:
+    # app/models/submission.rb#graded_or_resubmitted_without_posting?), so an entry with criteria
+    # and no grade would show its criteria and comments. Restore only when every entry is graded.
+    ungraded = [row["student_id"] for row in rows if row["grade"] is None]
+    restore = switch and not ungraded
     policy = {"before": before_policy, "during": after_policy, "switched_by_this_run": switch,
-              "restored_after": switch}
+              "restored_after": restore}
+    if switch and ungraded:
+        policy["left_manual_because"] = ("%d entr%s carry criteria but no grade, which automatic "
+                                         "posting would show" % (len(ungraded), "y" if len(ungraded) == 1 else "ies"))
     print(json.dumps({"operation": "grade-with-rubric", "phase": phase,
                       "course_id": args.course_id, "assignment_id": args.assignment_id,
                       "post_policy": policy, "student_visibility": VISIBILITY[after_policy],
                       "hidden_first": hide, "grades": rows}, indent=2, sort_keys=True))
     if switch:                                # before the first student; a refusal or an
         guard_post_policy(args.course_id, args.assignment_id, "manual", phase)   # uncertain ends it
-    if hide:                                  # likewise: a failed hide ends it before any write
-        guard_hide_grades(args.course_id, args.assignment_id, hide, phase)
+    done = ["the assignment is now on manual posting"] if switch else []
+    if hide:                                  # a failed hide ends it before any write
+        try:
+            guard_hide_grades(args.course_id, args.assignment_id, hide, phase)
+        except GuardUncertain:
+            raise
+        except OperationError as err:
+            if not done or phase == "dry-run":
+                raise
+            raise GuardUncertain("hiding grades failed after the switch was made, so %s and no "
+                                 "grade was written: %s" % (done[0], err))
+        done.append("%d previously visible grade(s) are now hidden" % len(hide))
     written = 0
     try:
         for path, body in writes:
@@ -585,12 +603,15 @@ def grade_with_rubric(args):
     except GuardUncertain:
         raise
     except OperationError as err:
-        if not written or phase == "dry-run":
-            raise                      # nothing was written, so this is an ordinary refusal
+        if phase == "dry-run" or not (written or done):
+            raise                      # nothing was sent, so this is an ordinary refusal
+        if not written:
+            raise GuardUncertain("grade-with-rubric stopped before the first student, but %s: %s"
+                                 % ("; ".join(done), err))
         raise GuardUncertain("grade-with-rubric stopped after %d of %d students; the writes "
                              "already made stand and are not retried: %s"
                              % (written, len(writes), err))
-    if switch:                                # after every write: switching posts nothing hidden
+    if restore:                               # after every write: switching posts nothing hidden
         try:                                  # (source: set_assignment_post_policy.rb)
             guard_post_policy(args.course_id, args.assignment_id, "automatic", phase)
         except OperationError as err:         # GuardUncertain included
@@ -612,7 +633,10 @@ def grade_with_rubric(args):
             "release": (("click Post grades, then Graded, in the gradebook to release these grades "
                          "with their criteria and comments"
                          + ("; the assignment is back on automatic posting, so a grade entered "
-                            "from now on is visible as it is entered" if switch else ""))
+                            "from now on is visible as it is entered" if restore else "")
+                         + ("; the assignment stays on manual posting because %s - after you post, "
+                            "it can be switched back to automatic" % policy["left_manual_because"]
+                            if switch and not restore else ""))
                         if hidden else "posted automatically as written")}
 
 

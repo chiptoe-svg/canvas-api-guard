@@ -1170,7 +1170,7 @@ def secure_review_dir():
     return REVIEW_DIR
 
 def numeric_id(value, label):
-    if not str(value).isdigit() or int(value) < 1:
+    if not re.fullmatch(r"[0-9]+", str(value)) or int(value) < 1:
         raise GuardError("%s must be a positive Canvas numeric ID" % label)
     return str(value)
 
@@ -1501,7 +1501,7 @@ def do_hide_grades(cfg, course_id, assignment_id, student_ids):
         return {s: (found[s].get("posted_at") if "posted_at" in found.get(s, {}) else "absent")
                 for s in students}
 
-    before = posted() if not cfg.dry_run else {s: None for s in students}
+    before = posted() if not cfg.dry_run else {s: "not read in a dry run" for s in students}
     lines = ["about to hide the grades of %d student(s) on assignment %s"
              % (len(students), assignment_id)]
     lines += ["  %-22s %s -> null" % ("posted_at " + s, json.dumps(before[s])) for s in students]
