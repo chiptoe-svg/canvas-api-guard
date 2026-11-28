@@ -1438,6 +1438,84 @@ class TestAFailedWriteRequest(GuardTestCase):
         self.assertIn("403", self.last_stderr)
 
 
+class TestThrottleRetry(GuardTestCase):
+    """Canvas's throttle (403 by default, 429 where configured, X-Rate-Limit-Remaining 0.0)
+    applied nothing, so any request is retried. A 5xx is retried only for a read."""
+
+    def setUp(self):
+        GuardTestCase.setUp(self)
+        patcher = mock.patch.object(guard.time, "sleep")
+        self.sleep = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def throttle(self, status=403, remaining="0.0"):
+        headers = {"X-Rate-Limit-Remaining": remaining} if remaining is not None else {}
+        error = urllib.error.HTTPError("https://" + HOST, status, "Forbidden", headers,
+                                       io.BytesIO(b"403 Forbidden (Rate Limit Exceeded)\n"))
+        self.addCleanup(error.close)
+        return error
+
+    def server_error(self):
+        error = urllib.error.HTTPError("https://" + HOST, 500, "Server Error", {}, io.BytesIO(b""))
+        self.addCleanup(error.close)
+        return error
+
+    def get(self, responses):
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as opened:
+            code, _ = self.run_main(["get", "courses/1"])
+        return code, opened.call_count
+
+    def put(self, responses):
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as opened:
+            code, _ = self.run_main(["put", "courses/1/assignments/2", "--yes",
+                                     "-d", '{"assignment": {"name": "New"}}'])
+        return code, opened.call_count
+
+    def test_a_throttled_read_is_retried(self):
+        code, calls = self.get([self.throttle(), FakeResponse(payload={"id": 1})])
+        self.assertEqual((code, calls), (0, 2))
+        self.sleep.assert_called_once_with(guard.RETRY_WAITS[0])
+        self.assertTrue(any(line.get("will_retry") for line in self.log_lines()))
+
+    def test_a_429_throttle_is_retried(self):
+        code, calls = self.get([self.throttle(429), FakeResponse(payload={"id": 1})])
+        self.assertEqual((code, calls), (0, 2))
+
+    def test_a_throttled_write_is_retried_and_verified(self):
+        before, after = {"id": 2, "name": "Old"}, {"id": 2, "name": "New"}
+        code, calls = self.put([FakeResponse(payload=before), self.throttle(),
+                                FakeResponse(payload=after), FakeResponse(payload=after)])
+        self.assertEqual((code, calls), (0, 4))
+
+    def test_a_plain_403_is_a_refusal_and_not_retried(self):
+        code, calls = self.put([FakeResponse(payload={"id": 2, "name": "Old"}),
+                                self.throttle(remaining=None)])
+        self.assertEqual((code, calls), (2, 2))
+        self.sleep.assert_not_called()
+
+    def test_a_403_with_quota_left_is_not_retried(self):
+        code, calls = self.get([self.throttle(remaining="412.5"), FakeResponse(payload={})])
+        self.assertEqual(calls, 1)
+        self.assertNotEqual(code, 0)
+
+    def test_a_write_5xx_is_never_resent(self):
+        code, calls = self.put([FakeResponse(payload={"id": 2, "name": "Old"}),
+                                self.server_error(), FakeResponse(payload={})])
+        self.assertEqual((code, calls), (3, 2))
+        self.sleep.assert_not_called()
+
+    def test_a_read_5xx_is_retried(self):
+        code, calls = self.get([self.server_error(), FakeResponse(payload={"id": 1})])
+        self.assertEqual((code, calls), (0, 2))
+
+    def test_retries_stop_after_the_last_wait(self):
+        throttles = [self.throttle() for _ in range(len(guard.RETRY_WAITS) + 1)]
+        code, calls = self.get(throttles + [FakeResponse(payload={"id": 1})])
+        self.assertEqual(calls, len(guard.RETRY_WAITS) + 1)
+        self.assertNotEqual(code, 0)
+        self.assertEqual([c[0][0] for c in self.sleep.call_args_list], list(guard.RETRY_WAITS))
+
+
 class TestOneVerificationRule(GuardTestCase):
     """One rule for every write, POST and PUT/PATCH alike: a requested leaf the read-back
     object exposes must match; a leaf it does not expose is reported with a null match and

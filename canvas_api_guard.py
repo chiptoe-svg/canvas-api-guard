@@ -56,7 +56,7 @@
 # pinning, refusal before credential, the audit lines, evidence read-back - is shared and must
 # not diverge. tools/replay-probe.py proves the host is unchanged.
 
-import argparse, datetime, getpass, hashlib, json, os, pwd, re, stat, subprocess, sys, tempfile
+import argparse, datetime, getpass, hashlib, json, os, pwd, re, stat, subprocess, sys, tempfile, time
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
@@ -75,6 +75,7 @@ INSTALLED_CONFIG_PATH = CONFIG_PATH          # the offline-test seam: the suite 
 WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 READ_VERBS = ("GET", "DOWNLOAD", "AUDIT")   # evidence verbs already logged as their own single line
 TIMEOUT = 30
+RETRY_WAITS = (2, 4, 8)            # seconds before each retry; Canvas sends no Retry-After
 PAGE_CAP = 200                     # --all-pages: an upper bound, not a promise. A server that
                                    # keeps returning the same rel="next" would otherwise loop.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024   # one response body. --all-pages is bounded separately by
@@ -452,6 +453,24 @@ def open_request(request):
     """The one authenticated request. The installed opener refuses every redirect."""
     return urllib.request.urlopen(request, timeout=TIMEOUT)
 
+def throttled(err):
+    """Canvas's throttle refused the request, so nothing was applied. Canvas answers 403 by
+    default, 429 where configured, and always sets X-Rate-Limit-Remaining to 0.0 (source:
+    app/middleware/request_throttle.rb#rate_limit_exceeded). A 403 without it is a real refusal."""
+    if getattr(err, "code", None) not in (403, 429):
+        return False
+    try:
+        return float((getattr(err, "headers", None) or {}).get("X-Rate-Limit-Remaining")) <= 0
+    except (TypeError, ValueError):
+        return False
+
+def retryable(err, is_write, attempt):
+    """A throttled request is retried, write or read. A 5xx is retried only for a read: a write
+    Canvas answered with a 5xx may already be applied, so it is left to the read-back."""
+    status = getattr(err, "code", None)
+    server_error = isinstance(status, int) and 500 <= status <= 599
+    return attempt < len(RETRY_WAITS) and (throttled(err) or (server_error and not is_write))
+
 def open_attachment_request(request, host, trace):
     """Open a bearer-free Canvas file URL directly, never through a system proxy.
 
@@ -551,32 +570,43 @@ def send_request(cfg, method, path, body=None, graphql=False):
         headers["Authorization"] = "Bearer " + token                       # the only use
     request = urllib.request.Request(url, data=payload, headers=headers, method=method)
     event = "response" if is_write else "read"
-    try:
-        raw = open_request(request)
-        status, head, text = raw.status, dict(raw.headers), raw.read(MAX_RESPONSE_BYTES + 1)
-        raw.close()
-    except Exception as err:                       # HTTPError, DNS, TLS, timeout, ...
-        status = getattr(err, "code", None)
-        log_event(cfg.log_path, {"event": event, "verb": method, "path": npath, "ok": False,
-                                 "status": status, "error": type(err).__name__})
-        if is_write and isinstance(status, int) and 400 <= status < 500 and status != 401:
-            # Canvas refused the write and usually says why in the body ("Can't unpublish if
-            # there are student submissions"). A write 4xx is re-raised as a refusal and never
-            # recorded as evidence, so the body reaches the person on stderr and not the log;
-            # a read 4xx can become an uncertain note in the log, so reads keep the bare line.
-            raise RequestFailure("%s %s failed: %s: %s%s"
-                                 % (method, url, type(err).__name__, err, canvas_explanation(err)),
-                                 status=status)
-        if status == 401:
-            # The token, not the request: expired, revoked, or deleted from Approved
-            # Integrations. Name the one fix, or the agent rewrites the request instead.
-            raise RequestFailure("%s %s failed: Canvas refused the stored token (401): it has "
-                                 "expired or been revoked. Make a new token at https://%s/profile/"
-                                 "settings, then run in Terminal: /usr/local/libexec/"
-                                 "canvas_api_guard.py --set-token" % (method, url, cfg.host),
-                                 status=status)
-        raise RequestFailure("%s %s failed: %s: %s"
-                             % (method, url, type(err).__name__, err), status=status)
+    attempt = 0
+    while True:
+        try:
+            raw = open_request(request)
+            status, head, text = raw.status, dict(raw.headers), raw.read(MAX_RESPONSE_BYTES + 1)
+            raw.close()
+            break
+        except Exception as err:                   # HTTPError, DNS, TLS, timeout, ...
+            status = getattr(err, "code", None)
+            retry = retryable(err, is_write, attempt)
+            log_event(cfg.log_path, dict({"event": event, "verb": method, "path": npath,
+                                          "ok": False, "status": status,
+                                          "error": type(err).__name__},
+                                         **({"will_retry": True} if retry else {})))
+            if retry:
+                err.close()
+                time.sleep(RETRY_WAITS[attempt])
+                attempt += 1
+                continue
+            if is_write and isinstance(status, int) and 400 <= status < 500 and status != 401:
+                # Canvas refused the write and usually says why in the body ("Can't unpublish if
+                # there are student submissions"). A write 4xx is re-raised as a refusal and never
+                # recorded as evidence, so the body reaches the person on stderr and not the log;
+                # a read 4xx can become an uncertain note in the log, so reads keep the bare line.
+                raise RequestFailure("%s %s failed: %s: %s%s"
+                                     % (method, url, type(err).__name__, err, canvas_explanation(err)),
+                                     status=status)
+            if status == 401:
+                # The token, not the request: expired, revoked, or deleted from Approved
+                # Integrations. Name the one fix, or the agent rewrites the request instead.
+                raise RequestFailure("%s %s failed: Canvas refused the stored token (401): it has "
+                                     "expired or been revoked. Make a new token at https://%s/profile/"
+                                     "settings, then run in Terminal: /usr/local/libexec/"
+                                     "canvas_api_guard.py --set-token" % (method, url, cfg.host),
+                                     status=status)
+            raise RequestFailure("%s %s failed: %s: %s"
+                                 % (method, url, type(err).__name__, err), status=status)
     if len(text) > MAX_RESPONSE_BYTES:
         log_event(cfg.log_path, {"event": event, "verb": method, "path": npath, "ok": False,
                                  "status": status, "error": "ResponseTooLarge"})
