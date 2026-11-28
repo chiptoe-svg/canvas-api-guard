@@ -223,6 +223,22 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertEqual(result["no_attachment_submission_count"], 1)
         self.assertNotIn("do not return this", str(result))
 
+    def test_a_batch_over_the_total_size_limit_downloads_nothing(self):
+        args = Args()
+        args.assignment_id = "22"
+        big = 3 * 1024 ** 3
+        submissions = [{"id": 90 + n, "user_id": 30 + n, "attempt": 1,
+                        "attachments": [{"id": n + 1, "display_name": "speech.mp4", "size": big}]}
+                       for n in range(2)]
+        with mock.patch.object(operations, "guard_get", return_value={"object": {"id": 22}}), \
+                mock.patch.object(operations, "all_items", return_value=submissions), \
+                mock.patch.object(operations, "guard_download_attachment") as download:
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.download_assignment_submissions(args)
+        download.assert_not_called()
+        self.assertIn("6.0 GiB", str(caught.exception))
+        self.assertIn("prepare-submission-review", str(caught.exception))
+
     def test_level2_write_delegates_to_the_fixed_guard_with_a_phase(self):
         completed = mock.Mock()
         completed.return_value = mock.Mock(returncode=0,

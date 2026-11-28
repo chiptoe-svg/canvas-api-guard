@@ -2123,6 +2123,45 @@ class TestAttachmentDownload(GuardTestCase):
         logged = [line for line in self.log_lines() if line["event"] == "download-response"][-1]
         self.assertEqual((logged["file_id"], logged["ok"]), ("9", True))
 
+    def download_cfg(self):
+        return type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
+                                   "dry_run": False, "dry_run_request": None})()
+
+    def test_a_file_canvas_reports_over_the_limit_is_refused_before_any_download(self):
+        file_url = "https://%s/files/9/download?verifier=not-for-output" % HOST
+        size = guard.MAX_DOWNLOAD_BYTES + 1
+        with mock.patch.object(guard, "send_request", return_value={"data": {"url": file_url, "size": size}}), \
+                mock.patch.object(guard, "secure_review_dir", return_value=self.state_dir), \
+                mock.patch.object(guard, "open_attachment_request") as open_it, \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(guard.GuardError) as caught:
+                guard.do_download_submission_file(self.download_cfg(), "7", "9", "12", ".mp4")
+        open_it.assert_not_called()
+        self.assertIn("nothing was downloaded", str(caught.exception))
+        self.assertEqual([f for f in os.listdir(self.state_dir) if f.startswith("canvas-submission-")], [])
+
+    def test_a_recorded_speech_of_a_few_hundred_mib_is_within_the_limit(self):
+        file_url = "https://%s/files/9/download?verifier=not-for-output" % HOST
+        with mock.patch.object(guard, "send_request",
+                               return_value={"data": {"url": file_url, "size": 300 * 1024 * 1024}}), \
+                mock.patch.object(guard, "secure_review_dir", return_value=self.state_dir), \
+                mock.patch.object(guard, "open_attachment_request", return_value=io.BytesIO(b"video")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            guard.do_download_submission_file(self.download_cfg(), "7", "9", "12", ".mp4")
+        logged = [line for line in self.log_lines() if line["event"] == "download-response"][-1]
+        self.assertTrue(logged["ok"])
+
+    def test_a_stream_past_the_limit_is_refused_and_its_partial_file_removed(self):
+        file_url = "https://%s/files/9/download?verifier=not-for-output" % HOST
+        with mock.patch.object(guard, "MAX_DOWNLOAD_BYTES", 4), \
+                mock.patch.object(guard, "send_request", return_value={"data": {"url": file_url}}), \
+                mock.patch.object(guard, "secure_review_dir", return_value=self.state_dir), \
+                mock.patch.object(guard, "open_attachment_request", return_value=io.BytesIO(b"too long")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(guard.GuardError):
+                guard.do_download_submission_file(self.download_cfg(), "7", "9", "12", ".mp4")
+        self.assertEqual([f for f in os.listdir(self.state_dir) if f.startswith("canvas-submission-")], [])
+
     def test_download_retries_one_transient_server_error_with_a_fresh_file_url(self):
         cfg = type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
                             "dry_run": False, "dry_run_request": None})()
@@ -3232,7 +3271,7 @@ class TestGuardHeader(unittest.TestCase):
             return handle.read()
 
     def test_the_version_is_1_19_0(self):
-        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.21.0")
+        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.22.0")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):
         """The map must be derived truth, not a copy that can silently go stale."""

@@ -60,7 +60,7 @@ import argparse, datetime, getpass, hashlib, json, os, pwd, re, stat, subprocess
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.21.0"
+USER_AGENT = "canvas-api-guard/1.22.0"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -395,6 +395,7 @@ HIDE_GRADES_MUTATION = ("mutation ($id: ID!, $students: [ID!]) { "
                         "{ progress { state } } }")
 HIDE_WAITS = (1, 2, 3, 4, 5)       # seconds between read-backs while the hide job runs
 MAX_HIDE_STUDENTS = 50
+MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024   # one submitted attachment; a recorded speech fits
 
 def canvas_url(host, path, graphql=False):
     """The only place a URL is built. Pins the scheme and the host. graphql=True builds the one
@@ -1183,6 +1184,10 @@ def submission_download_url(cfg, path, field, kind):
     """Resolve a Canvas-issued file URL through the authenticated, pinned API request path:
     File.url, or the submission-authorized temporary URL after File.url delivery fails."""
     response = send_request(cfg, "GET", path)
+    size = (response.get("data") or {}).get("size")
+    if isinstance(size, int) and size > MAX_DOWNLOAD_BYTES:
+        raise GuardError("submitted attachment is %d MiB, over the %d MiB review limit; nothing "
+                         "was downloaded" % (size // (1024 * 1024), MAX_DOWNLOAD_BYTES // (1024 * 1024)))
     file_url = (response.get("data") or {}).get(field)
     https_parts(file_url, "Canvas did not return a usable HTTPS submission %s URL" % kind)
     return file_url
@@ -1222,8 +1227,9 @@ def do_download_submission_file(cfg, course_id, file_id, submission_id, suffix):
                     if not chunk:
                         break
                     total += len(chunk)
-                    if total > 50 * 1024 * 1024:
-                        raise GuardError("submitted attachment exceeds the 50 MiB review limit")
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise GuardError("submitted attachment exceeds the %d MiB review limit"
+                                         % (MAX_DOWNLOAD_BYTES // (1024 * 1024)))
                     digest.update(chunk)
                     handle.write(chunk)
                 handle.flush(); os.fsync(handle.fileno())

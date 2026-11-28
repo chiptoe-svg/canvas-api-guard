@@ -18,8 +18,9 @@ import sys
 import time
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.18.0"
+USER_AGENT = "canvas-api-operations/0.19.0"
 MAX_REVIEW_ATTACHMENTS = 500
+MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
 SCORE_TOLERANCE = 0.005        # API Only's own tolerance: Canvas rounds a score to two decimals
 
 
@@ -463,6 +464,13 @@ def download_assignment_submissions(args):
     if planned > MAX_REVIEW_ATTACHMENTS:
         raise OperationError("assignment download has %s distinct attachments; the reviewed limit is %s" %
                              (planned, MAX_REVIEW_ATTACHMENTS))
+    sizes = [(record.get("attachment") or {}).get("size") for row in submissions if isinstance(row, dict)
+             for record in submission_attachments(row)]
+    planned_bytes = sum(size for size in sizes if isinstance(size, int))
+    if planned_bytes > MAX_REVIEW_BYTES:
+        raise OperationError("assignment download is %.1f GiB by Canvas's reported sizes; the limit is %d GiB "
+                             "per run - download students one at a time with prepare-submission-review" %
+                             (planned_bytes / 1024 ** 3, MAX_REVIEW_BYTES // 1024 ** 3))
     files, no_attachment = [], 0
     for submission in submissions:
         if not isinstance(submission, dict):

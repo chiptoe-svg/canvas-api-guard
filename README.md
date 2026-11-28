@@ -358,7 +358,7 @@ body. A download copies a student's work onto the disk, so the Codex rules promp
 Specialized Functions can prepare one student's complete attachment set
 (`prepare-submission-review`, capped at 20 files) or download an assignment's complete
 attachment set (`download-assignment-submissions`, including earlier submission attempts,
-capped at 500 files total). The files stay in a user-private local review directory and no
+capped at 500 files and 5 GiB total, 500 MiB per file). The files stay in a user-private local review directory and no
 grade is inferred or written.
 
 Date changes, excusals, assignment/page/announcement authoring and the former analytics
