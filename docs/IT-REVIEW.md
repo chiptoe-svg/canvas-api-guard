@@ -131,6 +131,11 @@ is never printed or logged.
   `/api/v1/`. The result is read back through the REST assignment object. A GraphQL error is
   treated as a refusal (exit 2, a refusal record); a read-back that does not show the requested
   policy is exit 3.
+- The same path is sent by the `hide-grades` verb, with a second embedded mutation
+  (`HIDE_GRADES_MUTATION`) and validated variables: an assignment id and 1-50 student ids. It
+  hides those students' posted grades; Canvas runs it as a background job, so the read-back
+  polls each student's `posted_at` on the REST submissions list until it is null, and exit 3 if
+  it is not after about 15 seconds.
 
 ### Require and record write approval
 

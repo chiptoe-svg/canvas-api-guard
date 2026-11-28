@@ -63,7 +63,7 @@ is 180 days. It reaches no network:
 
 ## post-policy
 
-The guard's one non-REST verb: one fixed GraphQL mutation that sets an assignment's grade post policy, read back from the assignment. `manual` hides new grades and rubric assessments from students until the instructor clicks Post grades; nothing already posted changes. Dry-run and show it, then:
+One of the guard's two non-REST verbs, each one fixed GraphQL mutation: this sets an assignment's grade post policy, read back from the assignment. `manual` hides new grades and rubric assessments from students until the instructor clicks Post grades; nothing already posted changes. The other, `hide-grades --course-id N --assignment-id N --student-id N ...`, hides named students' posted grades; `grade-with-rubric` uses both. Dry-run and show it, then:
 ```sh
 /usr/local/libexec/canvas_api_guard.py post-policy --course-id 123 --assignment-id 20 manual --yes
 ```

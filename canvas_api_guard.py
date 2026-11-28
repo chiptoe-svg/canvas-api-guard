@@ -60,7 +60,7 @@ import argparse, datetime, getpass, hashlib, json, os, pwd, re, stat, subprocess
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.20.0"
+USER_AGENT = "canvas-api-guard/1.21.0"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -379,18 +379,26 @@ def refuse_out_of_scope(npath):
                          "keys are outside its scope" % npath.split("?")[0])
 
 GRAPHQL_PATH = "/api/graphql"
-# The only GraphQL document this program can send: one mutation, two typed variables, no text
-# the caller composes. Canvas has no REST route for an assignment's post policy (source:
+# The only GraphQL documents this program can send: two fixed mutations with typed variables,
+# no text the caller composes. Canvas has no REST route for an assignment's post policy (source:
 # config/routes.rb; lib/api/v1/assignment.rb#API_ALLOWED_ASSIGNMENT_INPUT_FIELDS), and the
 # mutation writes the flag and nothing else (source: app/models/abstract_assignment.rb
 # #ensure_post_policy): switching neither posts nor hides an existing grade.
 POST_POLICY_MUTATION = ("mutation ($id: ID!, $manual: Boolean!) { "
                         "setAssignmentPostPolicy(input: {assignmentId: $id, postManually: $manual}) "
                         "{ postPolicy { postManually } } }")
+# Hide already-posted grades for named students. Canvas runs it as a background job and changes
+# only posted_at (source: app/graphql/mutations/hide_assignment_grades.rb; app/models/
+# abstract_assignment.rb#hide_submissions), so the read-back polls posted_at until it clears.
+HIDE_GRADES_MUTATION = ("mutation ($id: ID!, $students: [ID!]) { "
+                        "hideAssignmentGrades(input: {assignmentId: $id, onlyStudentIds: $students}) "
+                        "{ progress { state } } }")
+HIDE_WAITS = (1, 2, 3, 4, 5)       # seconds between read-backs while the hide job runs
+MAX_HIDE_STUDENTS = 50
 
 def canvas_url(host, path, graphql=False):
     """The only place a URL is built. Pins the scheme and the host. graphql=True builds the one
-    fixed non-REST path, for do_post_policy alone; every other caller goes through
+    fixed non-REST path, for do_post_policy and do_hide_grades alone; every other caller goes through
     normalise_path, which prefixes /api/v1/ and therefore cannot reach it."""
     if not host:
         raise GuardError("no Canvas host configured in %s" % CONFIG_PATH)
@@ -1474,6 +1482,80 @@ def do_post_policy(cfg, course_id, assignment_id, policy):
     evidence["verification"] = "passed"
     emit(cfg, evidence)
 
+def do_hide_grades(cfg, course_id, assignment_id, student_ids):
+    """Hide the posted grades of up to 50 named students on one assignment, through Canvas's
+    GraphQL mutation, the only route that hides a grade. Pre-read and read-back are the REST
+    submissions list; the hide is done when every named student's posted_at is null."""
+    course_id = numeric_id(course_id, "course id")
+    assignment_id = numeric_id(assignment_id, "assignment id")
+    students = [numeric_id(student, "student id") for student in student_ids]
+    if not students or len(students) > MAX_HIDE_STUDENTS or len(set(students)) != len(students):
+        raise GuardError("hide-grades takes 1-%d distinct --student-id values" % MAX_HIDE_STUDENTS)
+    read_path = ("courses/%s/students/submissions?assignment_ids[]=%s&%s&per_page=100"
+                 % (course_id, assignment_id, "&".join("student_ids[]=" + s for s in students)))
+
+    def posted():
+        resp = send_request(cfg, "GET", read_path)
+        rows = resp["data"] if resp and isinstance(resp.get("data"), list) else []
+        found = {str(r.get("user_id")): r for r in rows if isinstance(r, dict)}
+        return {s: (found[s].get("posted_at") if "posted_at" in found.get(s, {}) else "absent")
+                for s in students}
+
+    before = posted() if not cfg.dry_run else {s: None for s in students}
+    lines = ["about to hide the grades of %d student(s) on assignment %s"
+             % (len(students), assignment_id)]
+    lines += ["  %-22s %s -> null" % ("posted_at " + s, json.dumps(before[s])) for s in students]
+    cfg.confirmation = confirm(cfg, lines)
+    body = {"query": HIDE_GRADES_MUTATION, "variables": {"id": assignment_id, "students": students}}
+    evidence = {"verb": "HIDE-GRADES", "path": GRAPHQL_PATH,
+                "url": canvas_url(cfg.host, GRAPHQL_PATH, graphql=True),
+                "confirmation": cfg.confirmation, "status": None,
+                "target": {"course_id": course_id, "assignment_id": assignment_id,
+                           "student_ids": students}}
+    rows = [{"field": "posted_at", "read_field": "posted_at (student %s)" % s, "requested": None,
+             "before": before[s], "after": None, "match": None} for s in students]
+    if cfg.dry_run:
+        send_request(cfg, "POST", GRAPHQL_PATH, body, graphql=True)   # records the request only
+        evidence.update({"changes": rows, "verification": "not-run",
+                         "note": "dry run: nothing was sent"})
+        emit(cfg, evidence)
+        return
+    try:
+        resp = send_request(cfg, "POST", GRAPHQL_PATH, body, graphql=True)
+    except RequestFailure as err:
+        if isinstance(err.status, int) and 400 <= err.status < 500:
+            raise
+        uncertain(cfg, evidence,
+                  "the write itself failed and may or may not have been applied: %s" % err)
+    evidence["status"] = resp["status"]
+    data = resp["data"] if isinstance(resp.get("data"), dict) else {}
+    if data.get("errors"):
+        messages = "; ".join(str(e.get("message", e)) if isinstance(e, dict) else str(e)
+                             for e in data["errors"])
+        log_event(cfg.log_path, {"event": "refusal", "verb": "HIDE-GRADES", "kind": "write",
+                                 "path": GRAPHQL_PATH, "confirmation": "refused-by-canvas"})
+        raise GuardError("Canvas refused to hide the grades and applied nothing: %s" % messages)
+    for wait in HIDE_WAITS + (None,):
+        try:
+            after = posted()
+        except GuardError as err:
+            uncertain(cfg, evidence, "the hide was sent, but read-back failed: %s" % err)
+        if all(after[s] is None for s in students) or wait is None:
+            break
+        time.sleep(wait)                     # Canvas's hide job has not finished yet
+    for row, s in zip(rows, students):
+        got = after[s]
+        row.update({"after": None if got == "absent" else got,
+                    "match": None if got == "absent" else got is None})
+    evidence["changes"] = rows
+    if any(row["match"] is False for row in rows):
+        uncertain(cfg, evidence, "read-back still shows a posted grade for student(s) %s"
+                  % ", ".join(s for row, s in zip(rows, students) if row["match"] is False))
+    if any(row["match"] is None for row in rows):
+        uncertain(cfg, evidence, "read-back did not return posted_at for every named student")
+    evidence["verification"] = "passed"
+    emit(cfg, evidence)
+
 RETENTION_DAYS = 180           # the pilot default, documented in SKILL.md; never automatic
 
 def prune_filter(raw, cutoff):
@@ -1682,6 +1764,14 @@ def build_parser():
     policy.add_argument("--dry-run", action="store_true", help="print the request, send nothing")
     policy.add_argument("--yes", action="store_true", help="confirm the write non-interactively")
     policy.add_argument("-o", "--output", choices=("text", "json"), default=None)
+    hide = subs.add_parser("hide-grades", help="hide the posted grades of named students on one "
+                           "assignment until the instructor posts them again")
+    hide.add_argument("--course-id", required=True)
+    hide.add_argument("--assignment-id", required=True)
+    hide.add_argument("--student-id", action="append", required=True, dest="student_ids")
+    hide.add_argument("--dry-run", action="store_true", help="print the request, send nothing")
+    hide.add_argument("--yes", action="store_true", help="confirm the write non-interactively")
+    hide.add_argument("-o", "--output", choices=("text", "json"), default=None)
     return parser
 
 def log_scoped_or_percent_refusal(cfg, verb, kind, raw_path):
@@ -1735,6 +1825,14 @@ def main(argv=None):
                                      % (numeric_id(args.course_id, "course id"),
                                         numeric_id(args.assignment_id, "assignment id")))
             do_post_policy(cfg, args.course_id, args.assignment_id, args.policy)
+            return 0
+        if args.verb == "hide-grades":
+            cfg = make_config(argparse.Namespace(output=args.output, dry_run=args.dry_run,
+                                                  yes=args.yes, all_pages=False, fields=None))
+            refuse_unconfirmed_write(cfg, "POST", "courses/%s/assignments/%s"
+                                     % (numeric_id(args.course_id, "course id"),
+                                        numeric_id(args.assignment_id, "assignment id")))
+            do_hide_grades(cfg, args.course_id, args.assignment_id, args.student_ids)
             return 0
         body = json.loads(args.data) if args.data else None
         cfg = make_config(args)

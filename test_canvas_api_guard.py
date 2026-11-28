@@ -379,6 +379,93 @@ class TestPostPolicy(GuardTestCase):
                          "https://" + HOST + "/api/graphql")
 
 
+class TestHideGrades(GuardTestCase):
+    """The second fixed GraphQL mutation: hide named students' posted grades. Canvas runs it
+    as a job, so the read-back polls each student's posted_at until it is null."""
+
+    ARGS = ["hide-grades", "--course-id", "12", "--assignment-id", "22",
+            "--student-id", "4", "--student-id", "5"]
+    ACCEPTED = {"data": {"hideAssignmentGrades": {"progress": {"state": "queued"}}}}
+
+    def setUp(self):
+        GuardTestCase.setUp(self)
+        patcher = mock.patch.object(guard.time, "sleep")
+        self.sleep = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def listing(self, four, five="2026-11-07T05:10:53Z"):
+        return FakeResponse(payload=[{"user_id": 4, "posted_at": four},
+                                     {"user_id": 5, "posted_at": five}])
+
+    def run_hide(self, responses, extra=("--yes", "-o", "json")):
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as opened:
+            code, out = self.run_main(self.ARGS + list(extra))
+        return code, out, opened
+
+    def test_the_hide_sends_the_fixed_document_and_reads_posted_at_back(self):
+        code, out, opened = self.run_hide([self.listing("2026-11-07T05:10:53Z"),
+                                           FakeResponse(payload=self.ACCEPTED),
+                                           self.listing(None, None)])
+        self.assertEqual(code, 0, self.last_stderr)
+        evidence = json.loads(out)
+        self.assertEqual((evidence["verb"], evidence["verification"]), ("HIDE-GRADES", "passed"))
+        self.assertEqual([row["match"] for row in evidence["changes"]], [True, True])
+        requests = [call[0][0] for call in opened.call_args_list]
+        self.assertEqual([r.get_method() for r in requests], ["GET", "POST", "GET"])
+        self.assertEqual(requests[1].full_url, "https://" + HOST + "/api/graphql")
+        self.assertEqual(json.loads(requests[1].data.decode("utf-8")),
+                         {"query": guard.HIDE_GRADES_MUTATION,
+                          "variables": {"id": "22", "students": ["4", "5"]}})
+        self.assertIn("/api/v1/courses/12/students/submissions?assignment_ids[]=22"
+                      "&student_ids[]=4&student_ids[]=5", requests[0].full_url)
+        self.sleep.assert_not_called()
+        self.assertNotIn(TOKEN, self.log_text())
+
+    def test_the_read_back_waits_for_canvas_to_finish_the_job(self):
+        code, _, opened = self.run_hide([self.listing("x"), FakeResponse(payload=self.ACCEPTED),
+                                         self.listing(None), self.listing(None, None)])
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertEqual(opened.call_count, 4)
+        self.sleep.assert_called_once_with(guard.HIDE_WAITS[0])
+
+    def test_a_grade_still_posted_after_every_wait_is_uncertain(self):
+        polls = [self.listing(None) for _ in range(len(guard.HIDE_WAITS) + 1)]
+        code, _, _ = self.run_hide([self.listing("x"), FakeResponse(payload=self.ACCEPTED)] + polls)
+        self.assertEqual(code, 3)
+        self.assertIn("student(s) 5", self.last_stderr)
+
+    def test_a_student_missing_from_the_read_back_is_uncertain(self):
+        missing = FakeResponse(payload=[{"user_id": 4, "posted_at": None}])
+        polls = [missing] * (len(guard.HIDE_WAITS) + 1)
+        code, _, _ = self.run_hide([self.listing("x"), FakeResponse(payload=self.ACCEPTED)] + polls)
+        self.assertEqual(code, 3)
+
+    def test_a_graphql_error_is_a_refusal_with_no_read_back(self):
+        code, _, opened = self.run_hide([self.listing("x"),
+                                         FakeResponse(payload={"errors": [{"message": "denied"}]})])
+        self.assertEqual(code, 2)
+        self.assertIn("denied", self.last_stderr)
+        self.assertEqual(opened.call_count, 2)
+
+    def test_a_dry_run_sends_nothing_and_shows_the_document(self):
+        with mock.patch("urllib.request.urlopen") as opened:
+            code, out = self.run_main(self.ARGS + ["--dry-run", "-o", "json"])
+        self.assertEqual(code, 0, self.last_stderr)
+        opened.assert_not_called()
+        self.assertEqual(json.loads(out)["body"]["query"], guard.HIDE_GRADES_MUTATION)
+
+    def test_bad_student_lists_are_refused_before_any_request(self):
+        for students in (["4; x"], ["4", "4"], [str(n) for n in range(1, 52)]):
+            argv = ["hide-grades", "--course-id", "12", "--assignment-id", "22", "--yes"]
+            for student in students:
+                argv += ["--student-id", student]
+            with self.subTest(students=students[:3]):
+                with mock.patch("urllib.request.urlopen") as opened:
+                    code, _ = self.run_main(argv)
+                self.assertEqual(code, 2)
+                opened.assert_not_called()
+
+
 class TestFixedProductionConfig(GuardTestCase):
     """The host and audit destination are fixed outside the agent-controlled arguments."""
 
@@ -3145,7 +3232,7 @@ class TestGuardHeader(unittest.TestCase):
             return handle.read()
 
     def test_the_version_is_1_19_0(self):
-        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.20.0")
+        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.21.0")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):
         """The map must be derived truth, not a copy that can silently go stale."""

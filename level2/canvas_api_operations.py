@@ -18,7 +18,7 @@ import sys
 import time
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.17.0"
+USER_AGENT = "canvas-api-operations/0.18.0"
 MAX_REVIEW_ATTACHMENTS = 500
 SCORE_TOLERANCE = 0.005        # API Only's own tolerance: Canvas rounds a score to two decimals
 
@@ -99,6 +99,15 @@ def guard_post_policy(course_id, assignment_id, policy, phase):
     mutation in the guard, read back through the REST assignment object."""
     return guard_command([GUARD, "post-policy", "--course-id", str(course_id),
                           "--assignment-id", str(assignment_id), policy], phase)
+
+
+def guard_hide_grades(course_id, assignment_id, student_ids, phase):
+    """Hide named students' posted grades through API Only's hide-grades verb: one fixed
+    mutation in the guard, read back through each student's posted_at."""
+    command = [GUARD, "hide-grades", "--course-id", str(course_id), "--assignment-id", str(assignment_id)]
+    for student_id in student_ids:
+        command += ["--student-id", str(student_id)]
+    return guard_command(command, phase)
 
 
 def attachment_suffix(attachment):
@@ -545,13 +554,20 @@ def grade_with_rubric(args):
             body["submission"] = {"posted_grade": grade}
         writes.append((path, body))
     phase = operation_phase(args)
-    policy = {"before": before_policy, "after": after_policy, "switched_by_this_run": switch}
+    # Under manual posting a grade written to an already-posted submission is still visible, so
+    # those students are hidden first; under automatic, grading posts it again regardless
+    # (source: app/models/abstract_assignment.rb#grade_student), so nothing is hidden then.
+    hide = [row["student_id"] for row in rows if row.get("posted_at")] if after_policy == "manual" else []
+    policy = {"before": before_policy, "during": after_policy, "switched_by_this_run": switch,
+              "restored_after": switch}
     print(json.dumps({"operation": "grade-with-rubric", "phase": phase,
                       "course_id": args.course_id, "assignment_id": args.assignment_id,
                       "post_policy": policy, "student_visibility": VISIBILITY[after_policy],
-                      "grades": rows}, indent=2, sort_keys=True))
+                      "hidden_first": hide, "grades": rows}, indent=2, sort_keys=True))
     if switch:                                # before the first student; a refusal or an
         guard_post_policy(args.course_id, args.assignment_id, "manual", phase)   # uncertain ends it
+    if hide:                                  # likewise: a failed hide ends it before any write
+        guard_hide_grades(args.course_id, args.assignment_id, hide, phase)
     written = 0
     try:
         for path, body in writes:
@@ -574,19 +590,30 @@ def grade_with_rubric(args):
         raise GuardUncertain("grade-with-rubric stopped after %d of %d students; the writes "
                              "already made stand and are not retried: %s"
                              % (written, len(writes), err))
+    if switch:                                # after every write: switching posts nothing hidden
+        try:                                  # (source: set_assignment_post_policy.rb)
+            guard_post_policy(args.course_id, args.assignment_id, "automatic", phase)
+        except OperationError as err:         # GuardUncertain included
+            if phase == "dry-run":
+                raise
+            raise GuardUncertain("all %d students were written and stay hidden, but switching the "
+                                 "assignment back to automatic posting failed, so it is still "
+                                 "manual: %s" % (written, err))
     if phase == "dry-run":
         return None
     graded = sum(1 for _, body in writes[:written] if "submission" in body)
     hidden = sum(1 for row, (_, body) in list(zip(rows, writes))[:written]
-                 if "submission" in body and after_policy == "manual" and not row.get("posted_at"))
+                 if "submission" in body and after_policy == "manual")
     return {"operation": "grade-with-rubric", "phase": phase, "students_written": written,
             "grades_written": graded, "assessments_only": written - graded,
             "grades_not_yet_visible": hidden, "post_policy": policy,
             "student_visibility": VISIBILITY[after_policy],
             "already_visible": graded - hidden if after_policy == "manual" else 0,
-            "release": ("click Post grades, then Graded, in the gradebook to release these grades "
-                        "with their criteria and comments" if hidden
-                        else "posted automatically as written")}
+            "release": (("click Post grades, then Graded, in the gradebook to release these grades "
+                         "with their criteria and comments"
+                         + ("; the assignment is back on automatic posting, so a grade entered "
+                            "from now on is visible as it is entered" if switch else ""))
+                        if hidden else "posted automatically as written")}
 
 
 QUIZ_REGRADE_LIMIT = 100       # attempts in one reviewed batch: one section, refused whole
