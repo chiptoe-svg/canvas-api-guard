@@ -226,18 +226,48 @@ class TestLevel2Operations(unittest.TestCase):
     def test_a_batch_over_the_total_size_limit_downloads_nothing(self):
         args = Args()
         args.assignment_id = "22"
-        big = 3 * 1024 ** 3
+        big = 480 * 1024 ** 2                  # under the per-file limit; 13 of them pass 6 GiB
         submissions = [{"id": 90 + n, "user_id": 30 + n, "attempt": 1,
                         "attachments": [{"id": n + 1, "display_name": "speech.mp4", "size": big}]}
-                       for n in range(2)]
+                       for n in range(13)]
         with mock.patch.object(operations, "guard_get", return_value={"object": {"id": 22}}), \
                 mock.patch.object(operations, "all_items", return_value=submissions), \
                 mock.patch.object(operations, "guard_download_attachment") as download:
             with self.assertRaises(operations.OperationError) as caught:
                 operations.download_assignment_submissions(args)
         download.assert_not_called()
-        self.assertIn("6.0 GiB", str(caught.exception))
+        self.assertIn("6.1 GiB", str(caught.exception))
         self.assertIn("prepare-submission-review", str(caught.exception))
+
+    def test_an_oversized_file_is_skipped_and_listed_and_the_rest_downloaded(self):
+        args = Args()
+        args.assignment_id = "22"
+        submissions = [
+            {"id": 90, "user_id": 30, "attempt": 1,
+             "attachments": [{"id": 1, "display_name": "speech.mp4", "size": 600 * 1024 ** 2}]},
+            {"id": 91, "user_id": 31, "attempt": 1,
+             "attachments": [{"id": 2, "display_name": "essay.pdf", "size": 2048}]}]
+        with mock.patch.object(operations, "guard_get", return_value={"object": {"id": 22}}), \
+                mock.patch.object(operations, "all_items", return_value=submissions), \
+                mock.patch.object(operations, "guard_download_attachment", return_value={"path": "/p"}) as download:
+            result = operations.download_assignment_submissions(args)
+        self.assertEqual([call[0][1] for call in download.call_args_list], [2])
+        self.assertEqual((result["downloaded_file_count"], result["skipped_oversized_count"]), (1, 1))
+        skipped = [f for f in result["files"] if "skipped" in f][0]
+        self.assertEqual((skipped["student_id"], skipped["size"]), (30, 600 * 1024 ** 2))
+
+    def test_a_negative_or_boolean_size_cannot_offset_the_total(self):
+        args = Args()
+        args.assignment_id = "22"
+        submissions = [{"id": 90 + n, "user_id": 30 + n, "attempt": 1,
+                        "attachments": [{"id": n + 1, "display_name": "a.mp4", "size": size}]}
+                       for n, size in enumerate([-10 ** 12, True] + [450 * 1024 ** 2] * 12)]
+        with mock.patch.object(operations, "guard_get", return_value={"object": {"id": 22}}), \
+                mock.patch.object(operations, "all_items", return_value=submissions), \
+                mock.patch.object(operations, "guard_download_attachment") as download:
+            with self.assertRaises(operations.OperationError):
+                operations.download_assignment_submissions(args)
+        download.assert_not_called()
 
     def test_level2_write_delegates_to_the_fixed_guard_with_a_phase(self):
         completed = mock.Mock()

@@ -2162,6 +2162,20 @@ class TestAttachmentDownload(GuardTestCase):
                 guard.do_download_submission_file(self.download_cfg(), "7", "9", "12", ".mp4")
         self.assertEqual([f for f in os.listdir(self.state_dir) if f.startswith("canvas-submission-")], [])
 
+    def test_a_download_past_its_deadline_is_refused_and_removed(self):
+        file_url = "https://%s/files/9/download?verifier=not-for-output" % HOST
+        clock = iter([0.0, 0.0, guard.DOWNLOAD_DEADLINE + 1.0] + [guard.DOWNLOAD_DEADLINE + 2.0] * 20)
+        with mock.patch.object(guard.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(guard, "send_request", return_value={"data": {"url": file_url}}), \
+                mock.patch.object(guard, "secure_review_dir", return_value=self.state_dir), \
+                mock.patch.object(guard, "open_attachment_request",
+                                  return_value=io.BytesIO(b"x" * (3 * 1024 * 1024))), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(guard.GuardError) as caught:
+                guard.do_download_submission_file(self.download_cfg(), "7", "9", "12", ".mp4")
+        self.assertIn("minutes", str(caught.exception))
+        self.assertEqual([f for f in os.listdir(self.state_dir) if f.startswith("canvas-submission-")], [])
+
     def test_download_retries_one_transient_server_error_with_a_fresh_file_url(self):
         cfg = type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
                             "dry_run": False, "dry_run_request": None})()
@@ -3270,7 +3284,7 @@ class TestGuardHeader(unittest.TestCase):
         with open(self.SOURCE) as handle:
             return handle.read()
 
-    def test_the_version_is_1_19_0(self):
+    def test_the_version_is_pinned(self):
         self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.22.0")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):

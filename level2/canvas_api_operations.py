@@ -21,6 +21,7 @@ GUARD = "/usr/local/libexec/canvas_api_guard.py"
 USER_AGENT = "canvas-api-operations/0.19.0"
 MAX_REVIEW_ATTACHMENTS = 500
 MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
+MAX_FILE_BYTES = 500 * 1024 ** 2   # API Only's per-attachment limit (MAX_DOWNLOAD_BYTES)
 SCORE_TOLERANCE = 0.005        # API Only's own tolerance: Canvas rounds a score to two decimals
 
 
@@ -372,6 +373,12 @@ def submission_attachments(submission):
     return result
 
 
+def reported_size(attachment):
+    """The byte size Canvas reports for an attachment, or None when it is not a usable count."""
+    size = attachment.get("size")
+    return size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None
+
+
 def download_submission_attachments(course_id, submission, limit):
     """Download an attachment set through API Only; this program never opens a connection."""
     submission_id = canvas_id(str(submission.get("id", "")), "submission ID")
@@ -381,6 +388,13 @@ def download_submission_attachments(course_id, submission, limit):
     downloaded = []
     for item in attachments:
         attachment = item["attachment"]
+        size = reported_size(attachment)
+        if size is not None and size > MAX_FILE_BYTES:      # API Only would refuse it anyway
+            downloaded.append({"file_id": attachment.get("id"), "display_name": attachment.get("display_name"),
+                               "content_type": attachment.get("content-type"), "attempt": item["attempt"],
+                               "size": size, "skipped": "over the %d MiB review limit; open it in "
+                               "SpeedGrader" % (MAX_FILE_BYTES // 1024 ** 2)})
+            continue
         evidence = guard_download_attachment(course_id, attachment["id"], submission_id, attachment_suffix(attachment))
         downloaded.append({"file_id": attachment.get("id"), "display_name": attachment.get("display_name"),
                            "content_type": attachment.get("content-type"), "attempt": item["attempt"],
@@ -464,9 +478,9 @@ def download_assignment_submissions(args):
     if planned > MAX_REVIEW_ATTACHMENTS:
         raise OperationError("assignment download has %s distinct attachments; the reviewed limit is %s" %
                              (planned, MAX_REVIEW_ATTACHMENTS))
-    sizes = [(record.get("attachment") or {}).get("size") for row in submissions if isinstance(row, dict)
+    sizes = [reported_size(record.get("attachment") or {}) for row in submissions if isinstance(row, dict)
              for record in submission_attachments(row)]
-    planned_bytes = sum(size for size in sizes if isinstance(size, int))
+    planned_bytes = sum(size for size in sizes if size is not None and size <= MAX_FILE_BYTES)
     if planned_bytes > MAX_REVIEW_BYTES:
         raise OperationError("assignment download is %.1f GiB by Canvas's reported sizes; the limit is %d GiB "
                              "per run - download students one at a time with prepare-submission-review" %
@@ -485,7 +499,8 @@ def download_assignment_submissions(args):
     return {"operation": "download-assignment-submissions", "course_id": args.course_id,
             "assignment": {"assignment_id": assignment.get("id"), "title": assignment.get("name")},
             "submission_count": len(submissions), "no_attachment_submission_count": no_attachment,
-            "downloaded_file_count": len(files), "files": files,
+            "downloaded_file_count": sum(1 for f in files if "skipped" not in f),
+            "skipped_oversized_count": sum(1 for f in files if "skipped" in f), "files": files,
             "next_step": "Files are private local review copies. Review against the live rubric; no grade has been written."}
 
 

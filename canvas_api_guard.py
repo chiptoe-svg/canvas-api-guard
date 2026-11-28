@@ -396,6 +396,7 @@ HIDE_GRADES_MUTATION = ("mutation ($id: ID!, $students: [ID!]) { "
 HIDE_WAITS = (1, 2, 3, 4, 5)       # seconds between read-backs while the hide job runs
 MAX_HIDE_STUDENTS = 50
 MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024   # one submitted attachment; a recorded speech fits
+DOWNLOAD_DEADLINE = 15 * 60        # seconds for one attachment; TIMEOUT bounds each read only
 
 def canvas_url(host, path, graphql=False):
     """The only place a URL is built. Pins the scheme and the host. graphql=True builds the one
@@ -1185,7 +1186,7 @@ def submission_download_url(cfg, path, field, kind):
     File.url, or the submission-authorized temporary URL after File.url delivery fails."""
     response = send_request(cfg, "GET", path)
     size = (response.get("data") or {}).get("size")
-    if isinstance(size, int) and size > MAX_DOWNLOAD_BYTES:
+    if isinstance(size, int) and not isinstance(size, bool) and size > MAX_DOWNLOAD_BYTES:
         raise GuardError("submitted attachment is %d MiB, over the %d MiB review limit; nothing "
                          "was downloaded" % (size // (1024 * 1024), MAX_DOWNLOAD_BYTES // (1024 * 1024)))
     file_url = (response.get("data") or {}).get(field)
@@ -1220,9 +1221,13 @@ def do_download_submission_file(cfg, course_id, file_id, submission_id, suffix):
             request = urllib.request.Request(file_url, method="GET")
             raw = open_attachment_request(request, cfg.host, redirect_trace)
             final_hop = safe_response_hop(raw)
+            deadline = time.monotonic() + DOWNLOAD_DEADLINE
             with os.fdopen(fd, "wb") as handle:
                 fd = None
                 while True:
+                    if time.monotonic() > deadline:
+                        raise GuardError("submitted attachment took longer than %d minutes to "
+                                         "download" % (DOWNLOAD_DEADLINE // 60))
                     chunk = raw.read(1024 * 1024)
                     if not chunk:
                         break
