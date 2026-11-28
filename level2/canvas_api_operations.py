@@ -7,6 +7,7 @@ same credential isolation, host pinning, and audit record.
 """
 
 import argparse
+import datetime
 import hashlib
 import json
 import os
@@ -391,15 +392,31 @@ def current_grade(submission):
     """What Canvas already holds for this submission, so an already-graded one is never
     re-reviewed or regraded by accident."""
     return {key: submission.get(key) for key in ("workflow_state", "score", "grade", "graded_at",
+                                                 "submitted_at", "late",
                                                  "grade_matches_current_submission")}
 
 
+def instant(value):
+    """A Canvas ISO 8601 timestamp as an aware datetime, or None."""
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
 def stale_score(submission):
-    """A score Canvas itself says predates the work now submitted - an automatic missing-work
-    zero, or a grade from before a resubmission - so Canvas lists the submission as needing
-    grading (source: app/models/submission.rb#needs_grading_conditions)."""
-    return (submission.get("score") is not None and not submission.get("excused")
-            and submission.get("grade_matches_current_submission") is False)
+    """A score that predates the work now submitted, so the work is still to be graded: one
+    Canvas itself says does not match the current submission (an automatic missing-work zero,
+    or a grade from before a resubmission; source: app/models/submission.rb
+    #needs_grading_conditions), or a zero on a late submission recorded before it arrived.
+    A zero entered after the work arrived is a real grade."""
+    if submission.get("score") is None or submission.get("excused"):
+        return False
+    if submission.get("grade_matches_current_submission") is False:
+        return True
+    graded, submitted = instant(submission.get("graded_at")), instant(submission.get("submitted_at"))
+    return (submission.get("score") == 0 and submission.get("late") is True
+            and graded is not None and submitted is not None and graded < submitted)
 
 
 def prepare_submission_review(args):

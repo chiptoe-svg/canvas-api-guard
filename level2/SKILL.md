@@ -39,8 +39,9 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
 - Both report each submission's `current_grade`. A submission Canvas already shows as graded is
   not reviewed or regraded unless the instructor asks for that student by name; say what the
   current grade is and stop. A score with `grade_matches_current_submission: false` (often an
-  automatic missing-work zero) predates the work: Canvas counts it as needing grading, so do
-  too, and tell the instructor which prior score is being replaced and whether a person entered it.
+  automatic missing-work zero), or a zero recorded before a late submission arrived, predates
+  the work: it is still to be graded. Tell the instructor which prior score is being replaced
+  and whether a person entered it.
 - `prepare-submission-review` and every grade result also carry `speedgrader_url`, the
   instructor's own SpeedGrader page for that student.
 

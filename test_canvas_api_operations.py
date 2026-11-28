@@ -166,7 +166,8 @@ class TestLevel2Operations(unittest.TestCase):
             result = operations.prepare_submission_review(args)
         self.assertEqual(result["current_grade"],
                          {"workflow_state": "graded", "score": 5.0, "grade": "5",
-                          "graded_at": "2026-09-08T11:44:18Z", "grade_matches_current_submission": None})
+                          "graded_at": "2026-09-08T11:44:18Z", "submitted_at": None, "late": None,
+                          "grade_matches_current_submission": None})
         self.assertIn("Already graded 5 at 2026-09-08T11:44:18Z", result["next_step"])
         self.assertIn("no grade has been written", result["next_step"])
 
@@ -717,6 +718,26 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         replaced = plan["grades"][0]["replaces_score"]
         self.assertEqual(replaced["grader_id"], 77)
         self.assertIn("a person entered this score", replaced["why"])
+
+    def late_zero(self, graded_at, score=0.0):
+        return dict(self.submission(4, score=score, matches=True), late=True, graded_at=graded_at,
+                    submitted_at="2026-11-10T19:05:03Z")
+
+    def test_a_zero_recorded_before_a_late_submission_is_graded(self):
+        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
+        plan, result, _ = self.run_grade(self.args(definition=definition),
+                                         submissions={4: self.late_zero("2026-11-07T05:10:53Z")})
+        self.assertEqual(result["grades_written"], 1)
+        self.assertEqual(plan["grades"][0]["replaces_score"]["score"], 0.0)
+
+    def test_a_zero_entered_after_the_late_work_arrived_is_refused(self):
+        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
+        for case in (self.late_zero("2026-11-12T09:00:00Z"),            # graded after it arrived
+                     self.late_zero("2026-11-07T05:10:53Z", score=5.0),  # not a zero
+                     dict(self.late_zero("2026-11-07T05:10:53Z"), late=False)):
+            with self.subTest(case=case):
+                with self.assertRaises(operations.OperationError):
+                    self.run_grade(self.args(definition=definition), submissions={4: case})
 
     def test_an_excused_submission_with_a_stale_score_is_still_refused(self):
         excused = dict(self.submission(4, score=0.0, matches=False), excused=True)
