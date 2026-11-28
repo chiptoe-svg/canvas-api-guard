@@ -1498,6 +1498,14 @@ class TestThrottleRetry(GuardTestCase):
         self.assertEqual(calls, 1)
         self.assertNotEqual(code, 0)
 
+    def test_a_403_from_a_request_canvas_ran_is_not_retried(self):
+        # Canvas ran it (X-Request-Cost is set) and the quota went to or below zero anyway.
+        error = self.throttle(remaining="-12.0")
+        error.headers["X-Request-Cost"] = "30.5"
+        code, calls = self.put([FakeResponse(payload={"id": 2, "name": "Old"}), error])
+        self.assertEqual((code, calls), (2, 2))
+        self.sleep.assert_not_called()
+
     def test_a_write_5xx_is_never_resent(self):
         code, calls = self.put([FakeResponse(payload={"id": 2, "name": "Old"}),
                                 self.server_error(), FakeResponse(payload={})])

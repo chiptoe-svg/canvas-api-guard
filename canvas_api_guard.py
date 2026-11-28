@@ -455,12 +455,14 @@ def open_request(request):
 
 def throttled(err):
     """Canvas's throttle refused the request, so nothing was applied. Canvas answers 403 by
-    default, 429 where configured, and always sets X-Rate-Limit-Remaining to 0.0 (source:
-    app/middleware/request_throttle.rb#rate_limit_exceeded). A 403 without it is a real refusal."""
-    if getattr(err, "code", None) not in (403, 429):
+    default, 429 where configured, with no quota left and, unlike every request it ran, no
+    X-Request-Cost (source: app/middleware/request_throttle.rb#call). A request that ran can
+    also leave the quota at or below zero, so the remaining header alone proves nothing."""
+    headers = getattr(err, "headers", None) or {}
+    if getattr(err, "code", None) not in (403, 429) or headers.get("X-Request-Cost") is not None:
         return False
     try:
-        return float((getattr(err, "headers", None) or {}).get("X-Rate-Limit-Remaining")) <= 0
+        return float(headers.get("X-Rate-Limit-Remaining")) <= 0
     except (TypeError, ValueError):
         return False
 
@@ -585,7 +587,10 @@ def send_request(cfg, method, path, body=None, graphql=False):
                                           "error": type(err).__name__},
                                          **({"will_retry": True} if retry else {})))
             if retry:
-                err.close()
+                try:
+                    err.close()
+                except Exception:
+                    pass
                 time.sleep(RETRY_WAITS[attempt])
                 attempt += 1
                 continue
