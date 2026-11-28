@@ -398,7 +398,7 @@ def stale_score(submission):
     """A score Canvas itself says predates the work now submitted - an automatic missing-work
     zero, or a grade from before a resubmission - so Canvas lists the submission as needing
     grading (source: app/models/submission.rb#needs_grading_conditions)."""
-    return (submission.get("score") is not None
+    return (submission.get("score") is not None and not submission.get("excused")
             and submission.get("grade_matches_current_submission") is False)
 
 
@@ -511,8 +511,12 @@ def grade_with_rubric(args):
                "existing_assessment": isinstance(stored, dict) and bool(stored),
                "speedgrader_url": speedgrader_url(assignment, student_id)}
         if grade is not None and stale_score(submission):
+            by_person = submission.get("grader_id") is not None
             row["replaces_score"] = {"score": submission.get("score"), "graded_at": submission.get("graded_at"),
-                                     "why": "Canvas says this score predates the current submission"}
+                                     "grader_id": submission.get("grader_id"),
+                                     "why": ("a person entered this score and the student has resubmitted since"
+                                             if by_person else "Canvas entered this score automatically "
+                                             "(e.g. missing work) before the student submitted")}
         if grade is not None and abs(grade - total) > SCORE_TOLERANCE:
             row["difference"] = grade - total
         rows.append(row)

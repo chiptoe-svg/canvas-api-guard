@@ -708,6 +708,21 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertEqual(result["grades_written"], 1)
         self.assertEqual(plan["grades"][0]["replaces_score"]["score"], 0.0)
         self.assertEqual(plan["grades"][0]["replaces_score"]["graded_at"], "2026-11-07T05:10:53Z")
+        self.assertIn("automatically", plan["grades"][0]["replaces_score"]["why"])
+
+    def test_a_person_entered_score_before_a_resubmission_is_labelled_as_such(self):
+        stale = dict(self.submission(4, score=18.0, matches=False), grader_id=77)
+        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
+        plan, _, _ = self.run_grade(self.args(definition=definition, dry_run=True), submissions={4: stale})
+        replaced = plan["grades"][0]["replaces_score"]
+        self.assertEqual(replaced["grader_id"], 77)
+        self.assertIn("a person entered this score", replaced["why"])
+
+    def test_an_excused_submission_with_a_stale_score_is_still_refused(self):
+        excused = dict(self.submission(4, score=0.0, matches=False), excused=True)
+        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
+        with self.assertRaises(operations.OperationError):
+            self.run_grade(self.args(definition=definition), submissions={4: excused})
 
     def test_a_score_that_matches_the_submission_is_still_refused(self):
         definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
