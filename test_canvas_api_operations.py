@@ -855,6 +855,14 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertNotIn("automatic", [c[3] for c in calls if c[0] == "post-policy"])
         self.assertIn("stays on manual posting", result["release"])
 
+    def test_a_run_with_no_grades_says_everything_is_still_held(self):
+        definition = {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 8}}}]}
+        _, result, _ = self.run_grade(self.args(definition=definition))
+        self.assertEqual((result["grades_not_yet_visible"], result["assessments_not_yet_visible"]), (0, 1))
+        self.assertNotIn("posted automatically", result["release"])
+        self.assertIn("nothing is visible yet", result["release"])
+        self.assertIn("stays on manual posting", result["release"])
+
     def test_a_refused_hide_after_the_switch_is_uncertain_not_a_refusal(self):
         posted = dict(self.submission(4, score=None), posted_at="2026-09-01T00:00:00Z")
         with self.assertRaises(operations.GuardUncertain) as caught:

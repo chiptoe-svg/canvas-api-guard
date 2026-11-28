@@ -578,8 +578,11 @@ def grade_with_rubric(args):
     if hide:                                  # a failed hide ends it before any write
         try:
             guard_hide_grades(args.course_id, args.assignment_id, hide, phase)
-        except GuardUncertain:
-            raise
+        except GuardUncertain as err:
+            if not done:
+                raise
+            raise GuardUncertain("%s, and the hide could not be verified; no grade was written: %s"
+                                 % (done[0], err))
         except OperationError as err:
             if not done or phase == "dry-run":
                 raise
@@ -623,21 +626,35 @@ def grade_with_rubric(args):
     if phase == "dry-run":
         return None
     graded = sum(1 for _, body in writes[:written] if "submission" in body)
-    hidden = sum(1 for row, (_, body) in list(zip(rows, writes))[:written]
-                 if "submission" in body and after_policy == "manual")
+    held = after_policy == "manual"           # every write of this run is held, assessments too
+    hidden = graded if held else 0
     return {"operation": "grade-with-rubric", "phase": phase, "students_written": written,
             "grades_written": graded, "assessments_only": written - graded,
-            "grades_not_yet_visible": hidden, "post_policy": policy,
+            "grades_not_yet_visible": hidden,
+            "assessments_not_yet_visible": written - graded if held else 0, "post_policy": policy,
             "student_visibility": VISIBILITY[after_policy],
             "already_visible": graded - hidden if after_policy == "manual" else 0,
-            "release": (("click Post grades, then Graded, in the gradebook to release these grades "
-                         "with their criteria and comments"
-                         + ("; the assignment is back on automatic posting, so a grade entered "
-                            "from now on is visible as it is entered" if restore else "")
-                         + ("; the assignment stays on manual posting because %s - after you post, "
-                            "it can be switched back to automatic" % policy["left_manual_because"]
-                            if switch and not restore else ""))
-                        if hidden else "posted automatically as written")}
+            "release": release_text(held, hidden, written - graded, restore, policy)}
+
+
+def release_text(held, grades, assessments, restored, policy):
+    """What the instructor does next, from what this run left held."""
+    if not held:
+        return "posted automatically as written"
+    parts = ["click Post grades, then Graded, in the gradebook to release these grades with their "
+             "criteria and comments" if grades else
+             "nothing is visible yet: grade each student in SpeedGrader, then click Post grades, "
+             "then Graded"]
+    if grades and assessments:
+        parts.append("the %d entr%s with criteria and no grade stay held until graded"
+                     % (assessments, "y" if assessments == 1 else "ies"))
+    if restored:
+        parts.append("the assignment is back on automatic posting, so a grade entered from now "
+                     "on is visible as it is entered")
+    elif policy.get("left_manual_because"):
+        parts.append("the assignment stays on manual posting because %s - after you post, it can "
+                     "be switched back to automatic" % policy["left_manual_because"])
+    return "; ".join(parts)
 
 
 QUIZ_REGRADE_LIMIT = 100       # attempts in one reviewed batch: one section, refused whole
