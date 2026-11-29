@@ -95,7 +95,7 @@ class TestLevel2Operations(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("must be a positive Canvas numeric ID", err.getvalue())
                 checked += 1
-        self.assertEqual(checked, 15)
+        self.assertEqual(checked, 16)
 
     def test_rubric_definition_is_converted_to_the_canvas_indexed_shape(self):
         body = operations.rubric_body({"title": "Lab rubric", "criteria": [{
@@ -337,7 +337,7 @@ class TestLevel2Operations(unittest.TestCase):
 
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
-            "class-outlook", "course-check", "course-copy", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
+            "appointment-group", "class-outlook", "course-check", "course-copy", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
             "prepare-submission-review", "regrade-quiz-question", "run-plan", "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
@@ -3269,17 +3269,17 @@ def ag_group(group_id=543, slots=None, state="pending", **extra):
 class AGCanvas(object):
     """Course 12 (America/New_York, published), sections 7012 and 7013, group set 5, and groups by id.
     `ignore` names a stored field Canvas silently drops: limit, slots, publish."""
-    def __init__(self, groups=(), ignore=(), course=None, fail_at=None):
+    def __init__(self, groups=(), ignore=(), course=None, fail_at=None, zone="America/New_York"):
         self.groups = {item["id"]: copy.deepcopy(item) for item in groups}
         self.ignore, self.fail_at, self.writes, self.next_id = set(ignore), fail_at, [], 700
-        self.course = dict({"id": 12, "name": "Bio 102", "workflow_state": "available",
-                            "time_zone": "America/New_York"}, **(course or {}))
+        self.zone = zone
+        self.course = dict({"id": 12, "name": "Bio 102", "workflow_state": "available", "time_zone": zone}, **(course or {}))
 
     def __call__(self, path):
         if path == "courses/12":
             return {"object": self.course}
         if path == "users/self/profile":
-            return {"object": {"time_zone": "America/New_York"}}
+            return {"object": {"time_zone": self.zone}}
         if path == "courses/12/sections?per_page=100":
             return {"items": [{"id": 7012, "name": "001"}, {"id": 7013, "name": "002"}], "next": None}
         if path.startswith("group_categories/"):
@@ -3460,3 +3460,174 @@ class TestAppointmentGroupDefinition(unittest.TestCase):
         self.assertTrue(any("no publish write" in line for line in active["warnings"]))
         lowered = ag_plan_for(AGCanvas([group]), operations.ag_edit, edit(set={"participants_per_appointment": 1}))
         self.assertIn("2 booked, above the new limit 1", lowered["warnings"][0])
+
+
+def run_ag(canvas, definition, yes=False, expect=None):
+    args = mock.Mock(course_id="12", definition="group.json", dry_run=not yes, yes=yes, expect_plan=expect)
+    with mock.patch.object(operations, "definition_file", return_value=copy.deepcopy(definition)), \
+            mock.patch.object(operations, "guard_get", side_effect=canvas), \
+            mock.patch.object(operations, "guard_write", side_effect=canvas.write), \
+            mock.patch.object(operations, "utcnow", return_value=AG_NOW), \
+            mock.patch("sys.stdout", io.StringIO()) as out:
+        try:
+            result = operations.appointment_group(args)
+        finally:
+            lines = out.getvalue().splitlines()
+    return json.loads(lines[0]), result
+
+
+AG_TWO = [ag_slot(9001, "2027-01-12T15:00:00Z", "2027-01-12T15:15:00Z"),
+          ag_slot(9002, "2027-01-12T15:15:00Z", "2027-01-12T15:30:00Z")]
+AG_EDIT = lambda **value: {"edit": dict({"id": 543}, **value)}
+
+
+class TestAppointmentGroupDryRun(unittest.TestCase):
+    def refused(self, canvas, definition, fragment, **kw):
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(canvas, definition, **kw)
+        self.assertIn(fragment, str(caught.exception))
+        return canvas
+
+    def test_a_create_shows_the_calendar_who_limits_slots_notifications_and_the_exact_write(self):
+        canvas = AGCanvas()
+        plan, _ = run_ag(canvas, {"create": AG_CREATE})
+        self.assertEqual(plan["calendar"], {"id": 12, "name": "Bio 102"})
+        self.assertEqual(plan["who"], "Sections: 001, 002")
+        self.assertEqual(plan["limits"], "1 student per slot; each student books at most 1, at least 0")
+        self.assertEqual(plan["visibility"], "private (students cannot see who else signed up)")
+        self.assertEqual(len(plan["slots"]), 8)
+        self.assertEqual(plan["slots"][0], {"id": None, "when": "Tue 2027-01-12 10:00-10:15", "start": "2027-01-12T15:00:00Z",
+                                            "end": "2027-01-12T15:15:00Z", "reserved": 0, "change": "new"})
+        self.assertEqual(plan["time_zone"]["name"], "America/New_York")
+        self.assertEqual(plan["notifications"], [operations.ag_notifications({"workflow_state": "available"}, False, [], False, 0, None)[0]])
+        self.assertIn("nobody is notified", plan["notifications"][0])
+        (step,) = plan["steps"]
+        body = step["body"]["appointment_group"]
+        self.assertEqual((step["verb"], step["path"]), ("post", "appointment_groups"))
+        self.assertEqual(body["context_codes"], ["course_12"])
+        self.assertEqual(body["sub_context_codes"], ["course_section_7012", "course_section_7013"])
+        self.assertEqual(body["new_appointments"]["0"], ["2027-01-12T15:00:00Z", "2027-01-12T15:15:00Z"])
+        self.assertEqual(body["participant_visibility"], "private")
+        self.assertNotIn("publish", body)                    # a group is always created pending
+        self.assertEqual({w[3] for w in canvas.writes}, {"dry-run"})
+        self.assertEqual(canvas.next_id, 700)                # nothing was stored
+
+    def test_unlimited_limits_and_a_group_set_are_said_in_words_and_publishing_is_a_last_pending_step(self):
+        value = dict(AG_CREATE, who={"group_category_id": 5}, participants_per_appointment=None,
+                     max_appointments_per_participant=None, participant_visibility="protected", publish=True)
+        plan, _ = run_ag(AGCanvas(), {"create": value})
+        self.assertEqual(plan["who"], "Group set: Lab teams (groups sign up)")
+        self.assertEqual(plan["limits"], "any number of groups per slot; each group books any number, at least 0")
+        self.assertEqual(plan["visibility"], "protected (groups can see who else signed up)")
+        self.assertEqual([s["what"] for s in plan["steps"]], ["create group", "publish group (cannot be undone)"])
+        publish = plan["steps"][-1]
+        self.assertEqual((publish["path"], publish["body"]), ("appointment_groups/{id}", {"appointment_group": {"publish": "1", "title": "Office hours"}}))
+        self.assertIn("publishing notifies every student who can sign up, and cannot be undone", plan["notifications"])
+        self.assertNotIn("participants_per_appointment", plan["steps"][0]["body"]["appointment_group"])   # null: Canvas's own default
+
+    def test_an_unpublished_course_notifies_nobody_and_a_concluded_one_is_refused(self):
+        plan, _ = run_ag(AGCanvas(course={"workflow_state": "unpublished"}), {"create": dict(AG_CREATE, publish=True)})
+        self.assertEqual(plan["notifications"], ["nobody is notified about the group: the course is not published"])
+        for course in ({"workflow_state": "completed"}, {"concluded": True}):
+            self.refused(AGCanvas(course=course), {"create": AG_CREATE}, "is concluded")
+
+    def test_slot_times_need_a_real_time_zone(self):
+        self.refused(AGCanvas(zone=None), {"create": AG_CREATE}, "no usable time zone")
+
+    def test_the_definition_needs_exactly_one_of_create_duplicate_or_edit(self):
+        self.refused(AGCanvas(), {}, "exactly one of create, duplicate or edit")
+        self.refused(AGCanvas(), {"create": AG_CREATE, "edit": {"id": 1}}, "exactly one of create, duplicate or edit")
+
+    def test_a_duplicate_is_one_create_of_shifted_slots_and_names_the_source_it_read(self):
+        source = ag_group(slots=[ag_slot(9001, "2027-01-12T15:00:00Z", "2027-01-12T15:15:00Z", reserved=2)])
+        plan, _ = run_ag(AGCanvas([source]), {"duplicate": {"source_id": 543, "shift_days": 7}})
+        self.assertEqual(plan["steps"][0]["body"]["appointment_group"]["new_appointments"],
+                         {"0": ["2027-01-19T15:00:00Z", "2027-01-19T15:15:00Z"]})
+        self.assertEqual(plan["group"]["slots"], [{"id": 9001, "start": "2027-01-12T15:00:00Z", "end": "2027-01-12T15:15:00Z",
+                                                   "reserved": 2, "limit": 1}])
+        self.assertEqual(plan["kind"], "duplicate")
+
+    def test_an_edit_sends_title_only_when_set_is_empty_never_context_codes_and_no_empty_adds(self):
+        canvas = AGCanvas([ag_group()])
+        add = {"add_slots": [{"date": "2027-01-12", "from": "10:30", "to": "11:00", "minutes": 15}]}
+        plan, _ = run_ag(canvas, AG_EDIT(**add))
+        (step,) = plan["steps"]
+        self.assertEqual(step["body"], {"appointment_group": {"title": "Office hours", "new_appointments": {
+            "0": ["2027-01-12T15:30:00Z", "2027-01-12T15:45:00Z"], "1": ["2027-01-12T15:45:00Z", "2027-01-12T16:00:00Z"]}}})
+        plan, _ = run_ag(canvas, AG_EDIT(set={"location_name": "Lab 216"}))
+        self.assertEqual(plan["steps"][0]["body"], {"appointment_group": {"location_name": "Lab 216"}})
+        self.assertNotIn("new_appointments", plan["steps"][0]["body"]["appointment_group"])
+        for edit in (AG_EDIT(**add), AG_EDIT(set={"title": "x"}), AG_EDIT(remove_slots=[9002]),
+                     AG_EDIT(publish=True, set={"title": "y"})):
+            self.assertNotIn("context_codes", json.dumps(run_ag(canvas, edit)[0]["steps"]))
+
+    def test_an_edit_that_only_removes_or_only_publishes_sends_no_group_put(self):
+        canvas = AGCanvas([ag_group()])
+        plan, _ = run_ag(canvas, AG_EDIT(remove_slots=[9002]))
+        self.assertEqual([(s["verb"], s["path"], s["body"]) for s in plan["steps"]],
+                         [("delete", "calendar_events/9002", {})])
+        plan, _ = run_ag(canvas, AG_EDIT(publish=True))
+        self.assertEqual([(s["verb"], s["path"]) for s in plan["steps"]], [("put", "appointment_groups/543")])
+        self.assertEqual(plan["steps"][0]["body"], {"appointment_group": {"publish": "1", "title": "Office hours"}})
+
+    def test_the_step_order_removes_overlapped_unbooked_slots_first_and_booked_ones_last(self):
+        # 15-minute slots become 20-minute slots: the new ones overlap the old, so the old go first
+        canvas = AGCanvas([ag_group(slots=AG_TWO + [ag_slot(9003, "2027-01-12T16:00:00Z", "2027-01-12T16:15:00Z", reserved=1)])])
+        edit = AG_EDIT(remove_slots=[9001, 9002, 9003], cancel_reason="New times", add_slots=[
+            {"date": "2027-01-12", "from": "10:00", "to": "10:40", "minutes": 20}])
+        plan, _ = run_ag(canvas, edit)
+        self.assertEqual([(s["verb"], s["path"]) for s in plan["steps"]],
+                         [("delete", "calendar_events/9001"), ("delete", "calendar_events/9002"),
+                          ("put", "appointment_groups/543"), ("delete", "calendar_events/9003")])
+        self.assertEqual(plan["steps"][0]["body"], {"cancel_reason": "New times"})
+        self.assertEqual([row["change"] for row in plan["slots"]], ["remove", "add", "remove", "add", "remove"])
+
+    def test_a_step_that_would_overlap_or_empty_the_group_is_refused_naming_it(self):
+        booked = ag_group(slots=[ag_slot(9001, "2027-01-12T15:00:00Z", "2027-01-12T15:15:00Z", reserved=2)])
+        add = [{"date": "2027-01-12", "from": "10:00", "to": "10:30"}]
+        self.refused(AGCanvas([booked]), AG_EDIT(remove_slots=[9001], cancel_reason="r", add_slots=add),
+                     "remove the booked slot in one run, then add the new one in a second")
+        self.refused(AGCanvas([ag_group()]), AG_EDIT(add_slots=add), "new slot Tue 2027-01-12 10:00-10:30 overlaps slot 9001")
+        # every old slot overlapped by the new one goes first: the group would hold no slot between the steps
+        self.refused(AGCanvas([ag_group(slots=AG_TWO[:1])]), AG_EDIT(remove_slots=[9001], add_slots=add),
+                     "remove every slot before the new ones are added")
+        self.refused(AGCanvas([ag_group()]), AG_EDIT(remove_slots=[9001, 9002]), "remove every slot")
+
+    def test_the_digest_binds_the_definition_and_the_bookings_read_and_not_the_phase(self):
+        canvas = AGCanvas([ag_group()])
+        first, _ = run_ag(canvas, AG_EDIT(remove_slots=[9002]))
+        again, _ = run_ag(canvas, AG_EDIT(remove_slots=[9002]))
+        self.assertEqual(first["plan_digest"], again["plan_digest"])
+        self.assertNotEqual(first["plan_digest"], run_ag(canvas, AG_EDIT(remove_slots=[9001]))[0]["plan_digest"])
+        canvas.groups[543]["appointments"][1]["child_events_count"] = 1       # a student books after the dry run
+        self.assertNotEqual(first["plan_digest"], run_ag(canvas, AG_EDIT(remove_slots=[9002], cancel_reason="r"))[0]["plan_digest"])
+        # the booking alone, same definition, moves the digest too
+        canvas = AGCanvas([ag_group()])
+        quiet, _ = run_ag(canvas, AG_EDIT(set={"title": "New"}))
+        canvas.groups[543]["appointments"][0]["child_events_count"] = 1
+        self.assertNotEqual(quiet["plan_digest"], run_ag(canvas, AG_EDIT(set={"title": "New"}))[0]["plan_digest"])
+
+    def test_the_notifications_say_who_is_told_what(self):
+        active = ag_group(state="active", slots=AG_TWO[:1] + [ag_slot(9002, "2027-01-12T15:15:00Z", "2027-01-12T15:30:00Z", reserved=3)])
+        plan, _ = run_ag(AGCanvas([active]), AG_EDIT(remove_slots=[9002], cancel_reason="Room closed", add_slots=[
+            {"date": "2027-01-19", "from": "10:00", "to": "10:15"}]))
+        self.assertEqual(plan["notifications"], ["adding slots to a published group notifies every student who can sign up",
+                                                 "removing booked slots notifies their 3 student(s), with the reason: Room closed"])
+        plan, _ = run_ag(AGCanvas([ag_group()]), AG_EDIT(set={"participants_per_appointment": 3}))
+        self.assertIn("nobody is notified", plan["notifications"][0])
+        self.assertEqual(plan["limits"], "3 students per slot; each student books at most 1, at least 0")
+
+    def test_a_dry_run_sends_each_write_to_the_guard_as_a_dry_run_and_no_yes_without_a_plan(self):
+        canvas = AGCanvas([ag_group()])
+        run_ag(canvas, AG_EDIT(remove_slots=[9002], set={"title": "x"}))
+        self.assertEqual([(w[0], w[3]) for w in canvas.writes], [("put", "dry-run"), ("delete", "dry-run")])
+        canvas = AGCanvas()
+        run_ag(canvas, {"create": dict(AG_CREATE, publish=True)})
+        self.assertEqual([(w[0], w[3]) for w in canvas.writes], [("post", "dry-run")])   # the publish needs an id not yet known
+        self.refused(AGCanvas(), {"create": AG_CREATE}, "--yes is refused without it", yes=True, expect=None)
+        self.refused(AGCanvas(), {"create": AG_CREATE}, "not the plan that was approved", yes=True, expect="0" * 64)
+
+    def test_the_operation_is_a_prompted_write_with_a_definition(self):
+        args = operations.parser().parse_args(["appointment-group", "--course-id", "12", "--definition", "g.json", "--dry-run"])
+        self.assertTrue(args.dry_run)
+        self.assertIs(operations.OPERATIONS["appointment-group"], operations.appointment_group)

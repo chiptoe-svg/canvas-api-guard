@@ -20,7 +20,7 @@ import time
 import zoneinfo
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.21.0"
+USER_AGENT = "canvas-api-operations/0.22.0"
 MAX_REVIEW_ATTACHMENTS = 500
 MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
 MAX_FILE_BYTES = 500 * 1024 ** 2   # API Only's per-attachment limit (MAX_DOWNLOAD_BYTES)
@@ -2029,8 +2029,155 @@ def ag_edit(value, course_id, zone, now):
     if not (fields or adds or removing or (publish and group["workflow_state"] == "pending")):
         raise OperationError("the edit changes nothing")
     return {"fields": fields, "who": ag_who(ag_group_who(group), course_id), "group": (group, existing),
-            "warnings": warnings, "adds": adds, "removing": removing, "reason": reason,
+            "warnings": warnings, "slots": adds, "removing": removing, "reason": reason,
             "publish": bool(publish) and group["workflow_state"] == "pending"}
+
+
+def ag_iso(moment):
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def ag_appointments(slots):
+    return {str(index): [ag_iso(start), ag_iso(end)] for index, (start, end) in enumerate(slots)}
+
+
+def ag_order(existing, removing, adds, zone):
+    """(removals before the adds, removals after them). An unbooked slot a new one overlaps goes first
+    (Canvas refuses overlapping slots); booked slots go last. Every step is simulated: an overlap, or a
+    step that leaves the group with no slot (Canvas then deletes the group), is refused, naming it."""
+    clash = lambda one, other: one[0] < other[1] and other[0] < one[1]
+    span = lambda row: (row["start"], row["end"])
+    by_id = {row["id"]: row for row in existing}
+    first = [item for item in removing
+             if by_id[item]["reserved"] == 0 and any(clash(span(by_id[item]), new) for new in adds)]
+    left = [row for row in existing if row["id"] not in first]
+    if not left:
+        raise OperationError("this would remove every slot before the new ones are added, and Canvas deletes a "
+                             "group when its last slot goes; add the new slots in one run, then remove the old ones in a second")
+    for new in adds:
+        for row in left:
+            if clash(span(row), new):
+                raise OperationError("new slot %s overlaps slot %d (%s)%s" % (
+                    ag_when(new, zone), row["id"], ag_when(span(row), zone),
+                    ", which has bookings and is being removed: remove the booked slot in one run, then add the "
+                    "new one in a second" if row["id"] in removing else ", which stays"))
+    if len(left) + len(adds) > AG_MAX_SLOTS:
+        raise OperationError("a group is limited to %d slots; this edit would hold %d" % (AG_MAX_SLOTS, len(left) + len(adds)))
+    if not adds and len(removing) == len(existing):
+        raise OperationError("this would remove every slot, and Canvas deletes a group when its last slot goes; to "
+                             "delete the group, use the guard's delete with a cancel_reason")
+    return first, [item for item in removing if item not in first]
+
+
+def ag_words(fields, unit):
+    per, high, low = (fields.get(key) for key in ("participants_per_appointment", "max_appointments_per_participant",
+                                                  "min_appointments_per_participant"))
+    return "%s per slot; each %s books %s, at least %d" % (
+        "any number of %ss" % unit if per is None else "%d %s%s" % (per, unit, "" if per == 1 else "s"), unit,
+        "any number" if high is None else "at most %d" % high, low or 0)
+
+
+def ag_notifications(course, active, adds, publishing, booked, reason):
+    lines = []
+    if course.get("workflow_state") != "available":
+        lines.append("nobody is notified about the group: the course is not published")
+    else:
+        if publishing:
+            lines.append("publishing notifies every student who can sign up, and cannot be undone")
+        if active and adds:
+            lines.append("adding slots to a published group notifies every student who can sign up")
+    if booked:
+        lines.append("removing booked slots notifies their %d student(s), with the reason: %s" % (booked, reason))
+    return lines or ["nobody is notified: a group that is not published, or a change of settings only, tells no student"]
+
+
+def ag_plan(args):
+    """Everything this depends on, read and checked; the document the instructor approves, its steps
+    (the writes, in order, with their exact bodies), and what the group must read back as afterwards."""
+    definition = exact_object(definition_file(args.definition), (), ("create", "duplicate", "edit"))
+    if len(definition) != 1:
+        raise OperationError("the definition needs exactly one of create, duplicate or edit")
+    kind, value = next(iter(definition.items()))
+    course = guard_get("courses/%s" % args.course_id).get("object") or {}
+    if course.get("workflow_state") == "completed" or course.get("concluded") is True:
+        raise OperationError("course %s is concluded; Canvas refuses a new group there, and an edit is not checked "
+                             "by Canvas, so it is refused here" % args.course_id)
+    zone, zone_source = instructor_zone(course.get("time_zone"))
+    if not isinstance(zone, zoneinfo.ZoneInfo):
+        raise OperationError("no usable time zone in your Canvas profile or the course; set your profile's time "
+                             "zone first, because slot times are read in it")
+    plan = {"create": ag_create, "duplicate": ag_duplicate, "edit": ag_edit}[kind](value, args.course_id, zone, utcnow())
+    fields, (codes, who_words, kind_of_who), group = plan["fields"], plan["who"], plan["group"]
+    existing = group[1] if group else []
+    adds, removing = plan["slots"], plan.get("removing", [])
+    if kind == "edit":
+        first, last = ag_order(existing, removing, adds, zone)
+        current = group[0]
+        limits = dict({key: current.get(key) for key in ("participants_per_appointment", "min_appointments_per_participant",
+                                                        "max_appointments_per_participant")}, **fields)
+        title = fields.get("title", current.get("title"))
+        put = dict(fields, **({"new_appointments": ag_appointments(adds)} if adds else {}))
+        if put and not fields:         # the guard needs one field it can compare; the group read-back is the real proof
+            put["title"] = title
+        gone = {"body": {"cancel_reason": plan["reason"]} if plan["reason"] else {}}
+        steps = [dict(what="remove slot", verb="delete", path="calendar_events/%d" % item, **gone) for item in first]
+        steps += [{"what": "edit group", "verb": "put", "path": "appointment_groups/%s" % current["id"],
+                   "body": {"appointment_group": put}}] if put else []
+        steps += [dict(what="remove slot", verb="delete", path="calendar_events/%d" % item, **gone) for item in last]
+        path = "appointment_groups/%s" % current["id"]
+        expected = dict({key: limits[key] for key in limits}, **fields, workflow_state=current["workflow_state"],
+                        context_codes=current["context_codes"], participant_type=current.get("participant_type"),
+                        sub_context_codes=set(current.get("sub_context_codes") or []))
+        stored = {(row["start"], row["end"]) for row in existing if row["id"] not in removing} | set(adds)
+        state = current["workflow_state"]
+    else:
+        title, limits, path, state = fields["title"], fields, "appointment_groups/{id}", "pending"
+        body = dict({key: item for key, item in fields.items() if item is not None},
+                    context_codes=["course_%s" % args.course_id], new_appointments=ag_appointments(adds))
+        if codes:
+            body["sub_context_codes"] = codes
+        steps = [{"what": "create group", "verb": "post", "path": "appointment_groups", "body": {"appointment_group": body}}]
+        expected = dict({"participants_per_appointment": None, "max_appointments_per_participant": None}, **fields,
+                        workflow_state="pending", context_codes=["course_%s" % args.course_id],
+                        participant_type=kind_of_who, sub_context_codes=set(codes))
+        stored = set(adds)
+    if plan["publish"]:
+        steps.append({"what": "publish group (cannot be undone)", "verb": "put", "path": path,
+                      "body": {"appointment_group": {"publish": "1", "title": title}}})
+    unit = "group" if kind_of_who == "Group" else "student"
+    rows = sorted([{"id": row["id"], "when": ag_when((row["start"], row["end"]), zone), "start": ag_iso(row["start"]),
+                    "end": ag_iso(row["end"]), "reserved": row["reserved"],
+                    "change": "remove" if row["id"] in removing else "keep"} for row in existing]
+                  + [{"id": None, "when": ag_when(slot, zone), "start": ag_iso(slot[0]), "end": ag_iso(slot[1]),
+                      "reserved": 0, "change": "add" if kind == "edit" else "new"} for slot in adds],
+                  key=lambda row: row["start"])
+    booked = sum(row["reserved"] for row in rows if row["change"] == "remove")
+    look = fields.get("participant_visibility") or (group[0].get("participant_visibility") if group else None) or "private"
+    document = {"operation": "appointment-group", "phase": operation_phase(args), "course_id": args.course_id,
+                "kind": kind, "calendar": {"id": course.get("id"), "name": course.get("name")}, "title": title,
+                "who": who_words, "limits": ag_words(limits, unit),
+                "visibility": "%s (%ss %s see who else signed up)" % (look, unit, "can" if look == "protected" else "cannot"),
+                "time_zone": {"name": str(zone), "source": zone_source}, "slots": rows,
+                "notifications": ag_notifications(course, state == "active", adds, plan["publish"], booked, plan.get("reason")),
+                "warnings": plan["warnings"], "steps": steps,
+                "group": {"id": group[0].get("id"), "title": group[0].get("title"), "workflow_state": group[0].get("workflow_state"),
+                          "sub_context_codes": group[0].get("sub_context_codes"),
+                          "slots": [{"id": row["id"], "start": ag_iso(row["start"]), "end": ag_iso(row["end"]),
+                                     "reserved": row["reserved"], "limit": row["limit"]} for row in existing]} if group else None}
+    return document, steps, expected, stored
+
+
+def appointment_group(args):
+    document, steps, expected, stored = ag_plan(args)
+    digest = plan_digest(document)
+    bind(args, digest)
+    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+    if operation_phase(args) == "dry-run":
+        for step in steps:         # the guard checks each write's path and body now; a created group's id is not yet known
+            if "{id}" not in step["path"]:
+                guard_write(step["verb"], step["path"], step["body"], "dry-run")
+        return None
+    raise OperationError("--yes is not implemented yet")
 
 
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
@@ -2038,7 +2185,7 @@ OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-
               "download-assignment-submissions": download_assignment_submissions,
               "student-attention": student_attention, "class-outlook": class_outlook,
               "course-check": course_check, "course-copy": course_copy,
-              "regrade-quiz-question": regrade_quiz_question}
+              "regrade-quiz-question": regrade_quiz_question, "appointment-group": appointment_group}
 
 
 def parser():
@@ -2087,6 +2234,7 @@ def parser():
     subs.add_parser("course-copy", parents=[write])
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
+    subs.add_parser("appointment-group", parents=[write])
     return result
 
 
