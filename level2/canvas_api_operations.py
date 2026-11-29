@@ -10,6 +10,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -1363,7 +1364,9 @@ def run_plan(args):
 # course-check: every date in a course against its term, before a term starts or after a copy.
 DATE_FIELDS = ("due_at", "unlock_at", "lock_at", "peer_reviews_assign_at", "delayed_post_at", "todo_date",
                "publish_at", "start_at", "end_at")   # peer_reviews_assign_at is Canvas's peer_reviews_due_at
-CHECK_READS = (("assignments", "courses/%s/assignments?include[]=all_dates&per_page=100"),
+# override_assignment_dates=false: the base dates, not a teacher view with overrides applied
+# (source: app/controllers/assignments_api_controller.rb#index; docs: assignments.html)
+CHECK_READS = (("assignments", "courses/%s/assignments?include[]=all_dates&override_assignment_dates=false&per_page=100"),
                ("quizzes", "courses/%s/quizzes?per_page=100"),
                ("discussion_topics", "courses/%s/discussion_topics?per_page=100"),
                ("announcements", "courses/%s/discussion_topics?only_announcements=true&per_page=100"),
@@ -1372,7 +1375,8 @@ CHECK_READS = (("assignments", "courses/%s/assignments?include[]=all_dates&per_p
                ("pages", "courses/%s/pages?per_page=100"))
 NOT_CHECKED = ["dates typed into page, assignment, announcement and syllabus text",
                "New Quizzes and LTI tool dates: only the Canvas assignment's own dates are checked",
-               "file and folder availability dates, and page lock and unlock dates, which the page API does not show"]
+               "file and folder availability dates, and page lock and unlock dates, which the page API does not show",
+               "quiz show_correct_answers_at and hide_correct_answers_at, which a copy also shifts"]
 
 
 def instructor_zone(course):
@@ -1420,8 +1424,10 @@ def date_problems(kind, obj, start, end):
     """Each date of one object outside the term or out of order, and work due unpublished in
     the first two weeks. An assignment's override dates (all_dates) are checked beside its own."""
     rows, early = [], start + datetime.timedelta(days=14)
-    for dates in [obj] + [d for d in obj.get("all_dates") or [] if not d.get("base")]:
-        label = "" if dates is obj else " (%s)" % dates.get("title")
+    if kind == "quizzes" and obj.get("assignment_id"):
+        return rows                    # a graded quiz's dates are its assignment's, checked there
+    for dates in [dict(obj, **d) if d.get("base") else d for d in obj.get("all_dates") or []] or [obj]:
+        label = "" if dates is obj or dates.get("base") else " (%s)" % dates.get("title")
         at = {field: instant(dates.get(field)) for field in DATE_FIELDS if instant(dates.get(field))}
         due = at.get("due_at")
         issues = [(field, "outside the term") for field, when in at.items() if when < start or when > end]
@@ -1431,7 +1437,7 @@ def date_problems(kind, obj, start, end):
             issues.append(("lock_at", "closes before it is due"))
         if due and obj.get("published") is False and start <= due < early:
             issues.append(("due_at", "due in the first two weeks and not published"))
-        if dates is obj and obj.get("all_dates_count"):   # over 25 overrides Canvas lists none of them
+        if label == "" and obj.get("all_dates_count"):    # over 25 overrides Canvas lists none of them
             issues.append(("all_dates_count", "has too many section and student dates for Canvas to list; not checked"))
         rows += [{"type": kind, "id": obj.get("id", obj.get("page_id")), "name": obj.get("name") or obj.get("title"),
                   "field": field + label, "value": dates.get(field), "problem": problem} for field, problem in issues]
@@ -1459,6 +1465,10 @@ def course_check(args):
 # course-copy: last term's course into an empty one, every date moved the way Canvas moves it.
 COPY_EMPTY = ("assignments", "quizzes", "discussion_topics", "pages", "modules")
 WEEKDAYS = set("0123456")      # Canvas's day numbers, 0 is Sunday
+SOURCE_ASSIGNMENTS = "courses/%s/assignments?include[]=all_dates&override_assignment_dates=false&per_page=100"
+UNFINISHED = "a course copy is already under way in course %s (%s); wait for it and run course-check, or check Settings > Import Course Content"
+OVERRIDES_UNKNOWN = ("override information is not visible from the source course; check each assignment's Assign "
+                     "To before the term")
 OVERRIDES_HEADING = ("Canvas does not copy section or student due dates: these assignments have them "
                      "and get only their 'Everyone' dates; re-create the others in the new course")
 
@@ -1484,6 +1494,22 @@ def copy_definition(value, target_id):
     return source, dates, {key: int(day) for key, day in subs.items()}, definition.get("into_nonempty", False)
 
 
+def ruby_round(value):
+    """Ruby's Float#round: half away from zero, decided on the exact float (floor, then compare)."""
+    whole = math.floor(abs(value))
+    return int(whole + (abs(value) - whole >= 0.5)) * (1 if value >= 0 else -1)
+
+
+def overridden(assignment):
+    """True when it has section or student dates, False when not, None when Canvas shows neither
+    all_dates nor has_overrides (has_overrides needs manage rights, which a concluded course lacks;
+    source: lib/api/v1/assignment.rb#assignment_json)."""
+    if isinstance(assignment.get("all_dates"), list):
+        listed = assignment["all_dates"]
+        return any(not d.get("base") for d in listed) or number(assignment.get("all_dates_count")) > len(listed)
+    return assignment.get("has_overrides")
+
+
 def shifted(when, dates, subs, zone):
     """Where a course copy moves one instant (source: app/models/importers/course_content_importer.rb#shift_date):
     the local day is scaled from the old term onto the new one, rounded half away from zero as
@@ -1493,7 +1519,7 @@ def shifted(when, dates, subs, zone):
     old_span = (dates["old_end"] - dates["old_start"]).days
     fraction = (local.date() - dates["old_start"]).days / old_span if old_span > 0 else 0
     offset = (dates["new_end"] - dates["new_start"]).days * fraction
-    new = dates["new_start"] + datetime.timedelta(days=int(abs(offset) + 0.5) * (1 if offset >= 0 else -1))
+    new = dates["new_start"] + datetime.timedelta(days=ruby_round(offset))
     weekday = lambda day: day.isoweekday() % 7
     target = subs.get(str(weekday(local.date())), weekday(local.date()))
     if weekday(new) != target:
@@ -1513,13 +1539,20 @@ def copy_plan(args):
     if not isinstance(zone, zoneinfo.ZoneInfo):
         raise OperationError("no usable time zone in your Canvas profile or the course; set your profile's "
                              "time zone first, because Canvas decides each copied date's day in it")
+    copies = [{"id": m.get("id"), "workflow_state": m.get("workflow_state")} for m in all_items(
+        "courses/%s/content_migrations?per_page=100" % args.course_id) if m.get("migration_type") == "course_copy_importer"]
+    pending = ["copy %s is %r" % (m["id"], m["workflow_state"]) for m in copies if m["workflow_state"] not in ("completed", "failed")]
+    if pending:
+        raise OperationError(UNFINISHED % (args.course_id, "; ".join(pending)))
     counts = {kind: len(all_items("courses/%s/%s?per_page=100" % (args.course_id, kind))) for kind in COPY_EMPTY}
-    if any(counts.values()) and not into:
+    held = ["%s %d" % item for item in counts.items() if item[1]] + [
+        "completed copy %s" % m["id"] for m in copies if m["workflow_state"] == "completed"]
+    if held and not into:
         raise OperationError("course %s already has %s; a copy adds to what is there and can duplicate it, so it "
-                             "is refused unless the definition sets into_nonempty: true" % (args.course_id, ", ".join(
-                                 "%s %d" % item for item in counts.items() if item[1])))
-    assignments = all_items("courses/%s/assignments?per_page=100" % source_id)
+                             "is refused unless the definition sets into_nonempty: true" % (args.course_id, ", ".join(held)))
+    assignments = all_items(SOURCE_ASSIGNMENTS % source_id)
     dated = sorted((a for a in assignments if instant(a.get("due_at"))), key=lambda a: instant(a["due_at"]))
+    unknown = sum(1 for a in assignments if overridden(a) is None)
     options = dict({"shift_dates": True, "time_zone": str(zone)},
                    **{"%s_date" % key: day.isoformat() for key, day in dates.items()})
     if subs:
@@ -1531,8 +1564,9 @@ def copy_plan(args):
                 "target": {"id": target.get("id"), "name": target.get("name"), "term": (target.get("term") or {}).get("name")},
                 "dates": {key: day.isoformat() for key, day in dates.items()}, "day_substitutions": subs,
                 "time_zone": {"name": str(zone), "source": zone_source}, "target_counts": counts, "into_nonempty": into,
-                "not_copied_overrides": {"heading": OVERRIDES_HEADING, "assignments": [
-                    {"id": a.get("id"), "name": a.get("name")} for a in assignments if a.get("has_overrides")]},
+                "target_copies": copies, "not_copied_overrides": dict({"heading": OVERRIDES_HEADING, "assignments": [
+                    {"id": a.get("id"), "name": a.get("name")} for a in assignments if overridden(a)],
+                    "overrides_unknown": unknown}, **({"warning": OVERRIDES_UNKNOWN} if unknown else {})),
                 "samples": [{"id": a.get("id"), "name": a.get("name"), "due_at": instant(a["due_at"]).astimezone(zone).isoformat(),
                              "copied_due_at": shifted(instant(a["due_at"]), dates, subs, zone).astimezone(zone).isoformat()}
                             for a in dated[::max(1, len(dated) // 5)][:5]],
@@ -1547,16 +1581,24 @@ def course_copy(args):
     digest = plan_digest(document)
     bind(args, digest)
     print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
-    evidence = guard_write("post", "courses/%s/content_migrations" % args.course_id, body, operation_phase(args))
+    try:
+        evidence = guard_write("post", "courses/%s/content_migrations" % args.course_id, body, operation_phase(args))
+    except GuardUncertain as err:
+        raise GuardUncertain("a course copy into course %s was sent but API Only could not prove it, so its id is "
+                             "not known here: %s. %s" % (args.course_id, err, LOOK % args.course_id))
     if operation_phase(args) == "dry-run":
         return None
+    migration_id = str(((evidence or {}).get("object") or {}).get("id") or "")
     try:                       # the copy is sent and running: from here, anything unproved is exit 3
-        return copy_outcome(args, evidence, body, dates, zone)
-    except GuardUncertain:
-        raise
-    except OperationError as err:
-        raise GuardUncertain("the copy was sent, and then %s; inspect the course in Canvas rather than "
-                             "running this again" % err)
+        return copy_outcome(args, canvas_id(migration_id, "content migration ID"), body, dates, zone)
+    except Exception as err:   # GuardUncertain, a failed read, or anything unexpected: never a traceback
+        raise GuardUncertain("copy %s into course %s was sent: %s. %s"
+                             % (migration_id or "(no id)", args.course_id, err, LOOK % args.course_id))
+
+
+LOOK = "Look under Settings > Import Course Content in course %s, and do not run this again"
+NOT_SHOWN = "not shown by this Canvas; the course-check below is the only check of the dates"
+NOT_SHIFTED = ("Couldn't adjust the due dates.", "Couldn't adjust dates on assignment ")   # source: #adjust_dates
 
 
 COPY_POLL, COPY_WAIT = 10, 15 * 60      # seconds
@@ -1572,45 +1614,49 @@ def watch_progress(path):
         time.sleep(COPY_POLL)
 
 
-def copy_outcome(args, evidence, body, dates, zone):
+def copy_outcome(args, migration_id, body, dates, zone):
     """What Canvas stored, the copy's end, its issues, then course-check on the new term. The guard
     proved migration_type; the source and date options are read back here, where Canvas shows them
     (audit_info; source: lib/api/v1/content_migration.rb#content_migration_json)."""
-    migration_id = canvas_id(str(((evidence or {}).get("object") or {}).get("id", "")), "content migration ID")
     path = "courses/%s/content_migrations/%s" % (args.course_id, migration_id)
     migration = guard_get(path + "?include[]=audit_info").get("object") or {}
     sent, source = body["date_shift_options"], str(body["settings"]["source_course_id"])
-    stored = ((migration.get("audit_info") or {}).get("migration_settings") or {}).get("date_shift_options")
+    audit = migration.get("audit_info", {})
+    settings = audit.get("migration_settings", {}) if isinstance(audit, dict) else None
+    stored = settings.get("date_shift_options") if isinstance(settings, dict) else None
+    if not isinstance(settings, dict) or not isinstance(stored, (dict, type(None))):
+        raise GuardUncertain("Canvas returned an audit_info this cannot read: %s" % json.dumps(audit)[:200])
     plain = lambda options: {key: ({str(k): str(v) for k, v in value.items()} if isinstance(value, dict)
                                    else str(value).lower()) for key, value in options.items()}
     copied_from = str((migration.get("settings") or {}).get("source_course_id"))
     if copied_from not in ("None", source):
-        raise GuardUncertain("Canvas started copy %s from source course %s, not %s" % (migration_id, copied_from, source))
-    if isinstance(stored, dict) and plain({key: stored.get(key) for key in sent}) != plain(sent):
-        raise GuardUncertain("Canvas stored date options other than the ones approved for copy %s, so its dates "
-                             "may not shift as planned: %s" % (migration_id, json.dumps(stored, sort_keys=True)))
+        raise GuardUncertain("Canvas started it from source course %s, not %s" % (copied_from, source))
+    if stored is not None and plain({key: stored.get(key) for key in sent}) != plain(sent):
+        raise GuardUncertain("Canvas stored date options other than the ones approved, so its dates may not shift "
+                             "as planned: %s" % json.dumps(stored, sort_keys=True))
     read_back = {"source_course_id": copied_from == source or None,
-                 "date_shift_options": True if isinstance(stored, dict) else None}
+                 "date_shift_options": True if stored is not None else NOT_SHOWN}
     progress = re.search(r"/api/v1/progress/(\d+)$", str(migration.get("progress_url") or ""))
     if not progress:
-        raise GuardUncertain("Canvas started copy %s but gave no progress to watch; run course-check when "
-                             "Canvas shows it finished" % migration_id)
+        raise GuardUncertain("Canvas gave no progress to watch; run course-check when Canvas shows it finished")
     state = watch_progress("progress/%s" % progress.group(1))
     issues = lambda: [{"issue_type": i.get("issue_type"), "description": i.get("description")}
                       for i in all_items(path + "/migration_issues?per_page=100")]
     if state in ("queued", "running"):
         raise GuardUncertain("the copy was started and is still running; run course-check when Canvas shows it finished")
     if state == "failed":
-        raise GuardUncertain("copy %s failed in Canvas: %s" % (migration_id, json.dumps(issues()[:10])))
+        raise GuardUncertain("it failed in Canvas: %s" % json.dumps(issues()[:10]))
     final = (guard_get(path).get("object") or {}).get("workflow_state")
     if state != "completed" or final != "completed":
-        raise GuardUncertain("Canvas reports copy %s as %r (progress %r), which is not treated as success; "
-                             "check it in Canvas" % (migration_id, final, state))
+        raise GuardUncertain("Canvas reports it as %r (progress %r), which is not treated as success" % (final, state))
     found = issues()
     errors = [issue for issue in found if issue["issue_type"] == "error"]
     if errors:
-        raise GuardUncertain("copy %s completed with %d error issue(s): %s"
-                             % (migration_id, len(errors), json.dumps(errors[:10])))
+        raise GuardUncertain("it completed with %d error issue(s): %s" % (len(errors), json.dumps(errors[:10])))
+    unshifted = [issue for issue in found if str(issue["description"]).startswith(NOT_SHIFTED)]
+    if unshifted:
+        raise GuardUncertain("the copy completed but Canvas reports its dates were not shifted: %s"
+                             % json.dumps(unshifted[:10]))
     return {"operation": "course-copy", "phase": "yes", "migration_id": migration_id, "workflow_state": final,
             "read_back": read_back, "issues": cap(found, 50),
             "course_check": check_course(args.course_id, whole_days(dates["new_start"], dates["new_end"], zone))}

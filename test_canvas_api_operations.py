@@ -2140,6 +2140,33 @@ class TestCourseCheck(unittest.TestCase):
                          [("assignments", 1, "due in the first two weeks and not published"),
                           ("quizzes", 5, "due in the first two weeks and not published")])
 
+    def test_a_base_date_outside_the_term_is_checked_beside_a_section_date_inside_it(self):
+        # the review's fix_overridden: the teacher view's top-level due_at is the section's date
+        report = checked(CheckCanvas(assignments=[assignment(1, "2027-02-01T04:59:00Z", all_dates=[
+            {"base": True, "title": "Everyone else", "due_at": "2026-12-10T04:59:00Z"},
+            {"title": "Section 2", "due_at": "2027-02-01T04:59:00Z"}])]))
+        self.assertEqual(found(report), [("assignments", "due_at", "outside the term")])
+        self.assertEqual(report["problems"]["items"][0]["value"], "2026-12-10T04:59:00Z")
+        # read with override_assignment_dates=false the top level is the base: still one row, not two
+        report = checked(CheckCanvas(assignments=[assignment(1, "2026-12-10T04:59:00Z", all_dates=[
+            {"base": True, "title": "Everyone else", "due_at": "2026-12-10T04:59:00Z"}])]))
+        self.assertEqual(found(report), [("assignments", "due_at", "outside the term")])
+
+    def test_assignments_are_read_with_their_base_dates_not_the_teachers_overridden_view(self):
+        self.assertIn("override_assignment_dates=false", operations.CHECK_READS[0][1])
+        self.assertIn("include[]=all_dates", operations.CHECK_READS[0][1])
+        self.assertIn("override_assignment_dates=false", operations.SOURCE_ASSIGNMENTS)
+        self.assertIn("include[]=all_dates", operations.SOURCE_ASSIGNMENTS)
+
+    def test_a_graded_quiz_is_reported_once_through_its_assignment(self):
+        report = checked(CheckCanvas(
+            assignments=[assignment(1, "2026-12-01T15:00:00Z")],
+            quizzes=[{"id": 5, "title": "Quiz 1", "assignment_id": 1, "due_at": "2026-12-01T15:00:00Z"},
+                     {"id": 6, "title": "Practice", "due_at": "2026-12-01T15:00:00Z"}]))
+        self.assertEqual([(row["type"], row["id"]) for row in report["problems"]["items"]],
+                         [("assignments", 1), ("quizzes", 6)])
+        self.assertTrue(any("show_correct_answers_at" in line for line in report["not_checked"]))
+
     def test_an_override_date_outside_the_term_names_its_section(self):
         report = checked(CheckCanvas(assignments=[assignment(1, "2027-02-01T04:59:00Z", all_dates=[
             {"base": True, "due_at": "2027-02-01T04:59:00Z"},
@@ -2232,7 +2259,8 @@ def copy_dates(definition=COPY):
 
 def copy_canvas(target=None, source_assignments=(), zone="America/New_York", **extra):
     rows = {"courses/12/%s?per_page=100" % kind: {"items": [], "next": None} for kind in operations.COPY_EMPTY}
-    rows["courses/7/assignments?per_page=100"] = {"items": list(source_assignments), "next": None}
+    rows[operations.SOURCE_ASSIGNMENTS % 7] = {"items": list(source_assignments), "next": None}
+    rows["courses/12/content_migrations?per_page=100"] = {"items": [], "next": None}
     for kind, items in (target or {}).items():
         rows["courses/12/%s?per_page=100" % kind] = {"items": items, "next": None}
     rows.update(extra)
@@ -2277,6 +2305,20 @@ class TestCourseCopyShift(unittest.TestCase):
         moved = operations.shifted(utc("2026-01-06T12:00:00Z"), dates, {}, datetime.timezone.utc)
         self.assertEqual(moved.isoformat(), "2026-01-27T12:00:00+00:00")
 
+    def test_rounding_is_rubys_float_round_exactly(self):
+        for value, rounded in ((0.49999999999999994, 0), (0.5, 1), (-0.5, -1), (2.5, 3), (-2.5, -3),
+                               (-0.49999999999999994, 0), (6.4, 6), (-6.6, -7)):
+            self.assertEqual(operations.ruby_round(value), rounded, repr(value))
+
+    def test_the_reviews_compressed_term_case_matches_canvas(self):
+        # 98 days onto 49, one day before the old start: 49 * (-1/98) = -0.49999999999999994, which
+        # Ruby rounds to 0: Mon May 18, forward to Sun May 24 (back a week is before the start).
+        # int(abs(x) + 0.5) gives -1: Sun May 17, a week early.
+        dates = {"old_start": datetime.date(2026, 1, 12), "old_end": datetime.date(2026, 4, 20),
+                 "new_start": datetime.date(2026, 5, 18), "new_end": datetime.date(2026, 7, 6)}
+        moved = operations.shifted(utc("2026-01-12T04:59:00Z"), dates, {}, NEW_YORK)
+        self.assertEqual(moved.astimezone(NEW_YORK).isoformat(), "2026-05-24T23:59:00-04:00")
+
     def test_a_shorter_term_compresses_the_dates(self):
         # Mon Apr 27: 105 of 116 days in; 53 * 105/116 = 47.97 -> 48 days into Jun 1 - Jul 24: Sun
         # Jul 19, forward to Mon Jul 20, back a week to Mon Jul 13. A constant offset is September.
@@ -2320,6 +2362,55 @@ class TestCourseCopyPlan(unittest.TestCase):
                                    "new_start_date": "2026-08-19", "new_end_date": "2026-12-11",
                                    "day_substitutions": {"1": 2}, "time_zone": "America/New_York"}}))
         self.assertEqual(plan["body"], write.call_args[0][2])
+
+    def test_section_and_student_dates_are_decided_from_all_dates(self):
+        both = [{"base": True, "due_at": "2026-02-03T04:59:00Z"}, {"title": "Section 2", "due_at": "2026-02-05T04:59:00Z"}]
+        rows = [dict(assignment(41, "2026-02-03T04:59:00Z", all_dates=both), has_overrides=False),
+                dict(assignment(42, "2026-02-03T04:59:00Z", all_dates=[], all_dates_count=30)),
+                dict(assignment(43, "2026-02-03T04:59:00Z", all_dates=[{"title": "Only Ana", "due_at": None}])),
+                dict(assignment(44, "2026-02-03T04:59:00Z", all_dates=both[:1]), has_overrides=True)]
+        plan, _, _ = run_copy(copy_canvas(source_assignments=rows))
+        self.assertEqual([a["id"] for a in plan["not_copied_overrides"]["assignments"]], [41, 42, 43])
+        self.assertEqual(plan["not_copied_overrides"]["overrides_unknown"], 0)
+        self.assertNotIn("warning", plan["not_copied_overrides"])
+
+    def test_a_concluded_source_that_shows_neither_field_is_warned_about_not_listed_as_empty(self):
+        # what Canvas returns a teacher of a concluded course: no has_overrides (it needs manage
+        # rights; source: lib/api/v1/assignment.rb#assignment_json) and here no all_dates either
+        rows = [{key: value for key, value in assignment(n, "2026-02-03T04:59:00Z").items() if key != "has_overrides"}
+                for n in (51, 52)]
+        plan, write, _ = run_copy(copy_canvas(source_assignments=rows))
+        overrides = plan["not_copied_overrides"]
+        self.assertEqual((overrides["assignments"], overrides["overrides_unknown"]), ([], 2))
+        self.assertEqual(overrides["warning"], "override information is not visible from the source course; "
+                                               "check each assignment's Assign To before the term")
+        write.assert_called_once()                     # still allowed
+
+    def test_an_unfinished_copy_into_the_target_is_refused_naming_it(self):
+        for state in ("pre_processing", "running", "queued", "waiting_for_select", None):
+            canvas = copy_canvas(**{"courses/12/content_migrations?per_page=100": {"items": [
+                {"id": 55, "migration_type": "course_copy_importer", "workflow_state": state}], "next": None}})
+            with mock.patch.object(operations, "guard_write") as write:
+                with self.assertRaises(operations.OperationError) as caught:
+                    run_copy(canvas, dict(COPY, into_nonempty=True))
+            write.assert_not_called()
+            self.assertIn("55", str(caught.exception))
+            self.assertIn(repr(state), str(caught.exception))
+
+    def test_a_completed_earlier_copy_counts_as_content_and_is_in_the_digest(self):
+        earlier = {"courses/12/content_migrations?per_page=100": {"items": [
+            {"id": 54, "migration_type": "course_copy_importer", "workflow_state": "completed"},
+            {"id": 53, "migration_type": "course_copy_importer", "workflow_state": "failed"},
+            {"id": 52, "migration_type": "zip_file_importer", "workflow_state": "running"}], "next": None}}
+        with mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError) as caught:
+                run_copy(copy_canvas(**earlier))
+        write.assert_not_called()
+        self.assertIn("54", str(caught.exception))
+        plan, _, _ = run_copy(copy_canvas(**earlier), dict(COPY, into_nonempty=True))
+        self.assertEqual(plan["target_copies"], [{"id": 54, "workflow_state": "completed"},
+                                                 {"id": 53, "workflow_state": "failed"}])
+        self.assertNotEqual(plan["plan_digest"], run_copy(copy_canvas(), dict(COPY, into_nonempty=True))[0]["plan_digest"])
 
     def test_no_substitutions_sends_none(self):
         _, write, _ = run_copy(copy_canvas())
@@ -2435,7 +2526,7 @@ def copied(canvas, definition=COPY):
 
 class TestCourseCopyYes(unittest.TestCase):
     def test_a_completed_copy_is_watched_then_checked_against_the_new_term(self):
-        warning = {"issue_type": "warning", "description": "Couldn't adjust dates on assignment Lab 1 (ID 4)"}
+        warning = {"issue_type": "warning", "description": "Missing links found in imported content"}
         result, write, clock = copied(migration_canvas(states=("queued", "running", "completed"), issues=[warning]))
         write.assert_called_once()
         self.assertEqual(write.call_args[0][3], "yes")
@@ -2501,10 +2592,86 @@ class TestCourseCopyYes(unittest.TestCase):
 
     def test_stored_options_canvas_does_not_show_are_reported_unproved_not_assumed(self):
         result, _, _ = copied(migration_canvas(stored=None))
-        self.assertEqual(result["read_back"], {"source_course_id": True, "date_shift_options": None})
+        self.assertEqual(result["read_back"], {"source_course_id": True, "date_shift_options":
+                                               "not shown by this Canvas; the course-check below is the only check of the dates"})
         stored = dict(STORED_OPTIONS, shift_dates="true", day_substitutions={"1": "2"})
         result, _, _ = copied(migration_canvas(stored=stored), dict(COPY, day_substitutions={"1": 2}))
         self.assertTrue(result["read_back"]["date_shift_options"])
+
+    def test_an_unknown_progress_state_exits_at_once_without_waiting(self):
+        clock, canvas = Clock(), migration_canvas(states=("paused",))
+        plan, _, _ = run_copy(canvas)
+        with mock.patch.object(operations, "time", clock), self.assertRaises(operations.GuardUncertain):
+            run_copy(canvas, yes=True, expect=plan["plan_digest"], evidence={"verification": "passed", "object": {"id": 55}})
+        self.assertEqual(clock.sleeps, [])
+
+    def test_canvas_saying_the_dates_were_not_adjusted_is_exit_3(self):
+        for text in ("Couldn't adjust the due dates.", "Couldn't adjust dates on assignment Lab 1 (ID 4)"):
+            with self.assertRaises(operations.GuardUncertain) as caught:
+                copied(migration_canvas(issues=[{"issue_type": "warning", "description": text}]))
+            self.assertIn("the copy completed but Canvas reports its dates were not shifted", str(caught.exception))
+            self.assertIn(text, str(caught.exception))
+
+    def test_an_audit_info_that_is_not_an_object_is_exit_3_not_a_traceback(self):
+        for audit in ("oops", False, {"migration_settings": "oops"}, {"migration_settings": {"date_shift_options": []}}):
+            canvas = migration_canvas()
+            canvas.rows[MIGRATION + "?include[]=audit_info"]["object"]["audit_info"] = audit
+            with self.assertRaises(operations.GuardUncertain) as caught:
+                copied(canvas)
+            self.assertIn("audit_info", str(caught.exception))
+
+    def test_every_exit_3_after_the_post_names_the_migration_and_where_to_look(self):
+        for canvas in (migration_canvas(states=("running",)), migration_canvas(states=("failed",)),
+                       migration_canvas(source=8), migration_canvas(progress_url=None),
+                       migration_canvas(issues=[{"issue_type": "error", "description": "x"}])):
+            with self.assertRaises(operations.GuardUncertain) as caught:
+                copied(canvas)
+            self.assertIn("copy 55", str(caught.exception))
+            self.assertIn("Settings > Import Course Content", str(caught.exception))
+        canvas = migration_canvas()
+        plan, _, _ = run_copy(canvas)
+        with mock.patch.object(operations, "guard_write", side_effect=operations.GuardUncertain("read-back failed")):
+            with self.assertRaises(operations.GuardUncertain) as caught:
+                args = mock.Mock(course_id="12", definition="c.json", dry_run=False, yes=True, expect_plan=plan["plan_digest"])
+                with mock.patch.object(operations, "definition_file", return_value=dict(COPY)), \
+                        mock.patch.object(operations, "guard_get", side_effect=canvas), mock.patch("sys.stdout", io.StringIO()):
+                    operations.course_copy(args)
+        self.assertIn("course copy into course 12 was sent", str(caught.exception))
+        self.assertIn("Settings > Import Course Content", str(caught.exception))
+
+    def test_a_second_run_while_the_first_copy_is_queued_sends_nothing(self):
+        """The review's two-POST reproduction: the first --yes times out with the copy queued, then
+        the copy is tried again, with a fresh dry run or the same approved digest. Only one POST
+        may reach Canvas."""
+        canvas = migration_canvas(states=("queued",))
+        listing = canvas.rows["courses/12/content_migrations?per_page=100"]
+        posts = []
+
+        def post(verb, path, body, phase):
+            if phase == "yes":
+                posts.append(path)
+                listing["items"].append({"id": 55, "migration_type": "course_copy_importer", "workflow_state": "running"})
+            return {"verification": "passed", "object": {"id": 55}}
+
+        def attempt(digest):
+            args = mock.Mock(course_id="12", definition="c.json", dry_run=digest is None, yes=digest is not None,
+                             expect_plan=digest)
+            with mock.patch.object(operations, "definition_file", return_value=dict(COPY)), \
+                    mock.patch.object(operations, "guard_get", side_effect=canvas), \
+                    mock.patch.object(operations, "guard_write", side_effect=post), \
+                    mock.patch.object(operations, "time", Clock()), mock.patch("sys.stdout", io.StringIO()) as out:
+                try:
+                    operations.course_copy(args)
+                except operations.OperationError as err:
+                    return err
+            return json.loads(out.getvalue().splitlines()[0])["plan_digest"]
+        approved = attempt(None)
+        self.assertIsInstance(attempt(approved), operations.GuardUncertain)      # sent, still queued
+        again = attempt(None)                                                   # a fresh dry run
+        self.assertIsInstance(again, operations.OperationError)
+        self.assertIn("copy 55 is 'running'", str(again))
+        self.assertIsInstance(attempt(approved), operations.OperationError)     # the old approval
+        self.assertEqual(len(posts), 1)
 
     def test_no_progress_to_watch_is_exit_3(self):
         with self.assertRaises(operations.GuardUncertain) as caught:
