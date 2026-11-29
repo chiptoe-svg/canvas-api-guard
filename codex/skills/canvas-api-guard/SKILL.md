@@ -126,4 +126,4 @@ Once per conversation compare them; if they differ, say what changed and give th
 - **Canvas answered another 4xx (exit 2):** nothing was written. The line quotes Canvas's reason after
   "Canvas says:" when it gave one; tell the instructor that reason, fix the request, propose a new dry run.
 - **The guard refused (exit 2):** it says why. Fix the cause and propose again; quote it if it is the instructor's call.
-- **Exit 3:** a write was sent and not proven. Read the object back, report, ask. Never resend it as is.
+- **Exit 3:** a write was sent and not proven. Read the object back, report, ask. Never resend it as is. Three writes always end so even when they worked (a booking for a student, deleting an appointment group or a graded quiz): the `canvas-api-operations` skill says how to confirm each.
