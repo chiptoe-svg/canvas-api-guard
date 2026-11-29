@@ -431,6 +431,17 @@ for each Specialized Functions write and for each of the two operations that dow
 work. An API Only exit status of 3 - a write that was sent and could not be verified -
 propagates out of these operations unchanged and is never retried.
 
+`course-reschedule` changes dates students see, so it is written to move less rather than more. It
+reads one course (assignments, quizzes, ungraded discussions, modules; never submissions, grades
+or the roster), computes every new date locally, and sends one guard `put` per changed object,
+each read back by the guard. It never writes a date that is already past, never writes an item
+with section or student dates, a closed grading period, checkpoints or a blueprint lock, and
+moves an item whole or not at all. Its dry run lists what it will not touch and whether Canvas
+will email students; `--yes` is refused unless `--expect-plan` is the digest of that dry run, run
+again against live Canvas first, so a changed course or definition is refused with nothing sent.
+Its writes are at most 200 objects, and an uncertain one stops the run, is reported with the
+steps already made, and is never retried. It reuses the `run-plan` executor.
+
 ## Residual risks
 
 - This is not a mandatory network proxy. Users and sufficiently privileged approved processes

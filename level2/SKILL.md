@@ -105,6 +105,7 @@ otherwise render each page with `pdftoppm -png -scale-to 2048`. Go larger only i
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --dry-run
 /usr/local/libexec/canvas_api_operations.py run-plan --course-id 123 --definition plan.json --dry-run
 /usr/local/libexec/canvas_api_operations.py course-copy --course-id 124 --definition copy.json --dry-run
+/usr/local/libexec/canvas_api_operations.py course-reschedule --course-id 124 --definition schedule.json --dry-run
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --expect-plan DIGEST --yes
 ```
 
@@ -179,7 +180,24 @@ nothing: fix the request and propose a new dry run.
   instructor's to fix. If it says the copy is still running, never run it again: run `course-check`
   once Canvas shows it finished. Exit 3, or a `--yes` command cut off before it ended, means the
   copy was sent: never run it again, and point the instructor to Settings > Import Course Content. On a Canvas not set to English an unshifted-dates
-  warning may not be recognised, but `course_check` still lists the dates.
+  warning may not be recognised, but `course_check` still lists the dates. A copy knows nothing of
+  holidays or the new class time: its result's `next_step` and the next bullet are what to offer.
+- `course-reschedule` plans around holidays and a new class meeting time, on the dates Canvas holds:
+  right after a copy, or mid-term for a snow day or a changed class time. Ask the instructor for the
+  holidays (from the academic calendar; `guard get courses/123/blackout_dates` may suggest some), the
+  new meeting days (0 is Sunday) and start and end times, and the old class start and end if the
+  time changed. The definition is `{"meetings": {"days": [2, 4], "start": "09:30", "end": "10:45"},
+  "from_time": {"start": "10:10", "end": "11:00"}, "holidays": [{"start": "2027-03-15", "end":
+  "2027-03-19", "name": "Spring break"}]}`; `from_time` or `holidays` is needed, and no time may be
+  00:00. Dates already past are never touched. An item moves whole or not at all. Show the `moves`
+  (local and UTC), and **always say what `flagged` and `notifications` say before asking for
+  approval**: flagged items are not written and stay the instructor's to change by hand (section or
+  student dates, checkpoints, blueprint, closed grading periods, a date on a holiday alone); a
+  published course in term emails students a due-date-changed notice for each moved published
+  assignment. Announcements and calendar events are not changed or checked (`notes`). A course with
+  course pacing is refused. At most 200 objects a run; split by holidays. After `--yes` read
+  `course_check` ("check not run" is not a failed reschedule). Exit 3 means some PUTs were sent:
+  read the objects back and ask; never run it again.
 
 Definitions are deliberately narrow, and any other field is refused. A rubric:
 `{"title": "Lab report", "criteria": [{"description": "Method", "points": 10, "ratings": [{"description":

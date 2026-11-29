@@ -348,8 +348,9 @@ The read operations are `student-attention`, which reports Canvas activity, not 
 attendance, `class-outlook` (today's to-do or last week's wrap-up) and `course-check` (every
 date against the term). The write operations are rubric creation and rubric grading for up to 50 students, with the grade optional per
 student and the assignment switched to manual posting so nothing is visible until the instructor
-posts, a classic quiz question regrade, `run-plan` for several writes approved once, and
-`course-copy` into a new, empty term. They accept a reviewed, allowlisted JSON definition and require
+posts, a classic quiz question regrade, `run-plan` for several writes approved once,
+`course-copy` into a new, empty term, and `course-reschedule` for holidays and a new class time.
+They accept a reviewed, allowlisted JSON definition and require
 `--dry-run` followed by explicit approval for `--yes`. See
 [level2/README.md](level2/README.md) for the exact boundary.
 

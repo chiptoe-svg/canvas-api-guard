@@ -3086,6 +3086,10 @@ def copied(canvas, definition=COPY):
 
 
 class TestCourseCopyYes(unittest.TestCase):
+    def test_the_result_points_to_course_reschedule_as_the_next_step(self):
+        result, _, _ = copied(migration_canvas())
+        self.assertIn("course-reschedule", result["next_step"])
+
     def test_a_completed_copy_is_watched_then_checked_against_the_new_term(self):
         warning = {"issue_type": "warning", "description": "Missing links found in imported content"}
         result, write, clock = copied(migration_canvas(states=("queued", "running", "completed"), issues=[warning]))

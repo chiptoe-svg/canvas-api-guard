@@ -1787,6 +1787,7 @@ def copy_outcome(args, migration_id, body, dates, zone):
                              % json.dumps(unshifted[:10]))
     return {"operation": "course-copy", "phase": "yes", "migration_id": migration_id, "workflow_state": final,
             "read_back": read_back, "issues": cap(found, 50),
+            "next_step": "holidays and a new class time are not applied by a copy: ask the instructor, then run course-reschedule",
             "course_check": check_course(args.course_id, whole_days(dates["new_start"], dates["new_end"], zone))}
 
 

@@ -209,6 +209,7 @@ params:
 fetched: 2026-11-29
 endpoints:
 - GET /api/v1/courses/:course_id/assignments
+- PUT /api/v1/courses/:course_id/assignments/:id
 params:
 - all_dates
 
@@ -1403,8 +1404,36 @@ params:
 fetched: 2026-11-29
 endpoints:
 - GET /api/v1/courses/:course_id/assignments
+- PUT /api/v1/courses/:course_id/assignments/:id
 params:
 - all_dates
 - has_overrides
 - published
 - override_assignment_dates
+- due_at
+- unlock_at
+- lock_at
+- peer_reviews_assign_at
+- has_submitted_submissions
+- in_closed_grading_period
+- only_visible_to_overrides
+
+### https://canvas.instructure.com/doc/api/quizzes.html
+fetched: 2026-11-29
+endpoints:
+- PUT /api/v1/courses/:course_id/quizzes/:id
+params:
+- due_at
+- unlock_at
+- lock_at
+- show_correct_answers_at
+- assignment_id
+- quiz_type
+
+### https://canvas.instructure.com/doc/api/modules.html
+fetched: 2026-11-29
+endpoints:
+- PUT /api/v1/courses/:course_id/modules/:id
+params:
+- unlock_at
+- published
