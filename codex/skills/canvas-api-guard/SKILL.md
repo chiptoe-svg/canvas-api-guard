@@ -13,7 +13,7 @@ every write back so what Canvas stored is printed beside what was asked for. It 
 and it is the ONLY way you talk to Canvas: never curl, urllib, or a browser against the host; never read
 the credential store (`security`, `secret-tool`); never ask for or write a token anywhere.
 Every documented Canvas endpoint works through it as documented, with `get`, `put`, `post`, `patch`
-and `delete`; the Canvas API documentation is your reference, and a named operation is never required.
+and `delete`; the Canvas API documentation is your reference, and a named operation is never required. When the `canvas-api-operations` skill is installed and names an operation for the task (a course copy, a class outlook, a course date check, rubric grading, a quiz regrade, a build of several writes), use that operation instead.
 Every documented Canvas endpoint is reachable except `accounts/...`, developer keys, and any path with a literal `%`, all refused by the program itself for every verb, not a rule here; encode only query parameters, never the path.
 
 ## How to call it

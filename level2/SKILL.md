@@ -1,6 +1,6 @@
 ---
 name: canvas-api-operations
-description: Use named Canvas Specialized Functions for rubric creation and rubric grading, bulk submission review, and course participation analysis; use the API Only guard for every other Canvas request.
+description: Named Canvas operations - today's or this week's class outlook, a course date check, copying a course into a new term, rubric create and rubric grading, quiz question regrade, building anything that takes several writes (one approval), submission review and download, students needing attention. Use one whenever it fits; use the API Only guard for everything else.
 ---
 
 # Canvas specialized operations
