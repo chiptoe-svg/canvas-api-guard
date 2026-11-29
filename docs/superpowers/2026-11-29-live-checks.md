@@ -40,7 +40,7 @@ Each item below was confirmed only from Canvas source or docs, or modelled in a 
 **course-reschedule.**
 24. A date PUT on an unpublished ungraded discussion that also sends `"published": false` leaves it unpublished, and the delayed-post job Canvas schedules does not publish it later.
 25. A date write on a discussion closed for comments by hand (`locked: true`) reopens it. That confirms the skip is needed.
-26. An assignment PUT with only base dates reads back base dates. A due or lock time never lands on local 00:00; one that would is flagged.
+26. An assignment PUT with only base dates reads back base dates. A due or lock time never lands on local 00:00; one that would is flagged, and a graded classic quiz's dates follow its assignment after the write.
 27. In a published course, students get a "due date changed" notice for each moved published assignment, matching the dry run's `notifications`.
 28. A 200-step run completes within a Codex command's time, and a stop at an uncertain step reports which steps ran.
 
@@ -52,6 +52,6 @@ Each item below was confirmed only from Canvas source or docs, or modelled in a 
 33. A group-set create: groups sign up (`participant_type: Group`).
 
 **class-outlook prep.**
-34. On a course using modules by week, `covering` names the right module today and this week. A course without modules falls back to calendar events, then `syllabus_has_text`.
+34. On a course using modules by week, `covering` names the right module today and this week. A course without modules falls back to calendar events, then `syllabus_has_text`, and a New Quiz is recognised by `is_quiz_lti_assignment`.
 35. `get "courses/N?include[]=syllabus_body" --fields syllabus_body` returns the syllabus.
 36. Section-specific calendar events appear once, Scheduler slots do not appear, and a hidden Quizzes tab gives `not_available`, not a dropped course.

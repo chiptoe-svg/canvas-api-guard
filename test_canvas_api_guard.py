@@ -2874,6 +2874,12 @@ class TestSkillDocuments(unittest.TestCase):
         with open(self.GUARD_SKILL) as handle:
             self.assertLess(len(handle.read().splitlines()), 130)  # was 90, then 120; audit prune earned its nine
 
+    def test_the_level_1_skill_routes_date_moves_and_scheduler_groups_to_their_operations(self):
+        with open(self.GUARD_SKILL) as handle:
+            text = handle.read()
+        self.assertIn("moving a course's dates around holidays or a new class time, Scheduler appointment groups "
+                      "(office hours, sign-up slots)", text)
+
     def test_the_level_1_skill_shows_only_verbs_the_guard_has(self):
         known = set(subcommand_names(guard.build_parser()))
         shown = self.shown(self.GUARD_SKILL, "canvas_api_guard.py")

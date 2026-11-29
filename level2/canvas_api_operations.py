@@ -1787,10 +1787,9 @@ def whole_days(first, last, zone):
             datetime.datetime.combine(last, datetime.time.max, zone))
 
 
-def term_bounds(course, zone, start, end):
+def term_bounds(course, zone, start, end, flags="pass --term-start YYYY-MM-DD --term-end YYYY-MM-DD"):
     """The given days, else the course's own dates when enrollment is restricted to them, else
     its term's, else its own: the first pair with both ends."""
-    flags = "pass --term-start YYYY-MM-DD --term-end YYYY-MM-DD"
     if start or end:
         if not (start and end):
             raise OperationError("give both --term-start and --term-end, or neither")
@@ -2143,13 +2142,6 @@ def ag_instant(naive, zone, label):
     return early.astimezone(UTC)
 
 
-def ag_clock(value, label):
-    match = re.fullmatch(r"(\d\d):(\d\d)", value) if isinstance(value, str) else None
-    if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
-        raise OperationError("%s must be a time written HH:MM" % label)
-    return datetime.time(int(match.group(1)), int(match.group(2)))
-
-
 def ag_slots(items, zone):
     """Blocks and single slots as (start, end) UTC pairs. {date, from, to, minutes}: the block is cut
     into consecutive slots and must divide exactly; without minutes it is one slot."""
@@ -2159,7 +2151,7 @@ def ag_slots(items, zone):
     for number_, item in enumerate(items, 1):
         item = exact_object(item, ("date", "from", "to"), ("minutes",))
         day = local_day(item["date"], "slot %d date" % number_)
-        start, end = (datetime.datetime.combine(day, ag_clock(item[key], "slot %d %s" % (number_, key))) for key in ("from", "to"))
+        start, end = (datetime.datetime.combine(day, clock(item[key], "slot %d %s" % (number_, key))) for key in ("from", "to"))
         if end <= start:
             raise OperationError("slot %d: `to` must be after `from`" % number_)
         step = (end - start if "minutes" not in item
@@ -2169,6 +2161,8 @@ def ag_slots(items, zone):
                                  % (number_, item["from"], item["to"], item["minutes"]))
         edges = [ag_instant(start + step * index, zone, "slot %d" % number_) for index in range((end - start) // step + 1)]
         slots += zip(edges, edges[1:])        # every boundary is checked, so a block over a clock change is refused
+        if len(slots) > AG_MAX_SLOTS:         # refused here, before the rest of a huge definition is expanded
+            raise OperationError("a group is limited to %d slots; this has more" % AG_MAX_SLOTS)
     return slots
 
 
@@ -2297,12 +2291,8 @@ def ag_edit(value, course_id, zone, now):
             "publish": bool(publish) and group["workflow_state"] == "pending"}
 
 
-def ag_iso(moment):
-    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def ag_appointments(slots):
-    return {str(index): [ag_iso(start), ag_iso(end)] for index, (start, end) in enumerate(slots)}
+    return {str(index): [utc_text(start), utc_text(end)] for index, (start, end) in enumerate(slots)}
 
 
 def ag_order(existing, removing, adds, zone):
@@ -2405,10 +2395,10 @@ def ag_plan(args):
     publish = [{"what": "publish group (cannot be undone)", "verb": "put", "path": path,
                 "body": {"appointment_group": {"publish": "1", "title": title}}}] if plan["publish"] else []
     unit = "group" if kind_of_who == "Group" else "student"
-    rows = sorted([{"id": row["id"], "when": ag_when((row["start"], row["end"]), zone), "start": ag_iso(row["start"]),
-                    "end": ag_iso(row["end"]), "reserved": row["reserved"],
+    rows = sorted([{"id": row["id"], "when": ag_when((row["start"], row["end"]), zone), "start": utc_text(row["start"]),
+                    "end": utc_text(row["end"]), "reserved": row["reserved"],
                     "change": "remove" if row["id"] in removing else "keep"} for row in existing if kind == "edit"]
-                  + [{"id": None, "when": ag_when(slot, zone), "start": ag_iso(slot[0]), "end": ag_iso(slot[1]),
+                  + [{"id": None, "when": ag_when(slot, zone), "start": utc_text(slot[0]), "end": utc_text(slot[1]),
                       "reserved": 0, "change": "add" if kind == "edit" else "new"} for slot in adds],
                   key=lambda row: row["start"])
     booked = sum(row["reserved"] for row in rows if row["change"] == "remove")
@@ -2422,7 +2412,7 @@ def ag_plan(args):
                 "warnings": plan["warnings"], "steps": steps + publish,
                 "group": {"id": group[0].get("id"), "title": group[0].get("title"), "workflow_state": group[0].get("workflow_state"),
                           "sub_context_codes": group[0].get("sub_context_codes"),
-                          "slots": [{"id": row["id"], "start": ag_iso(row["start"]), "end": ag_iso(row["end"]),
+                          "slots": [{"id": row["id"], "start": utc_text(row["start"]), "end": utc_text(row["end"]),
                                      "reserved": row["reserved"], "limit": row["limit"]} for row in existing]} if group else None}
     return document, steps, publish, expected, stored, current.get("id")
 
@@ -2441,7 +2431,7 @@ def ag_check(group_id, expected, stored):
     rows = group.get("appointments")
     have = {(instant(row.get("start_at")), instant(row.get("end_at"))) for row in rows} if isinstance(rows, list) else None
     if have != stored:
-        shown = lambda slots: sorted(ag_iso(slot[0]) if slot[0] else "?" for slot in slots or ())
+        shown = lambda slots: sorted(utc_text(slot[0]) if slot[0] else "?" for slot in slots or ())
         problems.append("the slots read back differently: missing %s, unexpected %s"
                         % (shown(stored - (have or set())), shown((have or set()) - stored)))
     if problems:
@@ -2644,7 +2634,8 @@ def reschedule_plan(args):
     zone, source = instructor_zone(course.get("time_zone"))
     if not isinstance(zone, zoneinfo.ZoneInfo):
         raise OperationError("no usable time zone in your Canvas profile or the course; set your profile's time zone first")
-    bounds = term_bounds(course, zone, None, None)
+    bounds = term_bounds(course, zone, None, None, "set the course's start and end dates in Course Settings "
+                         "(or its term's), then run the dry run again")
     now = utcnow()
     reads = dict(CHECK_READS)
     assignments, quizzes = all_items(RESCHEDULE_ASSIGNMENTS % args.course_id), all_items(reads["quizzes"] % args.course_id)

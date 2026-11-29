@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -3796,6 +3797,16 @@ class TestCourseRescheduleDefinition(unittest.TestCase):
             run_reschedule(canvas)
         self.assertIn("has no term or course dates", str(caught.exception))
 
+    def test_the_no_dates_refusal_does_not_advise_flags_course_reschedule_does_not_take(self):
+        canvas = reschedule_canvas()
+        canvas.courses["12"] = {"id": 12, "name": "Bio 102", "workflow_state": "available"}
+        with self.assertRaises(operations.OperationError) as caught:
+            run_reschedule(canvas)
+        text_ = str(caught.exception)
+        self.assertNotIn("--term-start", text_)
+        self.assertIn("Course Settings", text_)
+        self.assertIn("dry run again", text_)
+
     def test_a_course_with_no_usable_zone_is_refused(self):
         canvas = reschedule_canvas()
         canvas.zone = None                               # no profile zone, and the course names none
@@ -4965,6 +4976,18 @@ class TestAppointmentGroupFixRound1(unittest.TestCase):
                          AG_EDIT(remove_slots=[9001], cancel_reason="Closed"))
         self.assertEqual(plan["notifications"], ["removing booked slots notifies their 2 group(s), with the reason: Closed"])
 
+
+class TestAppointmentGroupSlotCap(unittest.TestCase):
+    def test_a_definition_expanding_past_the_cap_is_refused_before_it_is_expanded(self):
+        zone = zoneinfo.ZoneInfo("America/New_York")
+        block = lambda day: {"date": "2027-01-%02d" % day, "from": "00:00", "to": "23:59", "minutes": 1}
+        started = time.time()
+        with mock.patch.object(operations, "ag_instant", wraps=operations.ag_instant) as calls:
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.ag_slots([block(day) for day in range(1, 29)] * 40, zone)
+        self.assertIn("limited to 200 slots", str(caught.exception))
+        self.assertLess(calls.call_count, 3000)          # not the ~1.6 million edges the definition spells out
+        self.assertLess(time.time() - started, 2)
 
 class TestAppointmentGroupFixRound2(unittest.TestCase):
     def test_the_exit_3_message_claims_only_what_this_run_sent_and_last_read(self):

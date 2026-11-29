@@ -403,7 +403,7 @@ nothing.
 announcements, calendar events, modules and pages and reports their dates against the term; it
 writes nothing. It reads course content, not submissions, grades or the roster, but it does read
 and print the titles of section and student date overrides, and an instructor may have named one
-after a student. `class-outlook`, `course-check`, `course-copy` and `appointment-group` also read the instructor's own
+after a student. `class-outlook`, `course-check`, `course-copy`, `course-reschedule` and `appointment-group` also read the instructor's own
 profile (`users/self/profile`) and use only its time zone.
 
 It also provides named rubric, rubric-grading, and submission-review workflows. Each accepts

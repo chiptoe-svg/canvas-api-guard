@@ -200,8 +200,8 @@ nothing: fix the request and propose a new dry run.
   new meeting days (0 is Sunday) and start and end times, and the old class start and end if the
   time changed. The definition is `{"meetings": {"days": [2, 4], "start": "09:30", "end": "10:45"},
   "from_time": {"start": "10:10", "end": "11:00"}, "holidays": [{"start": "2027-03-15", "end":
-  "2027-03-19", "name": "Spring break"}]}`; `from_time` or `holidays` is needed, and no time may be
-  00:00. Dates already past are never touched. An item moves whole or not at all. Show the `moves`
+  "2027-03-19", "name": "Spring break"}]}`; `from_time` or `holidays` is needed; `meetings` times may not be
+  00:00, and a move that would land a due or lock time at 00:00 is flagged. Dates already past are never touched. An item moves whole or not at all. Show the `moves`
   (local and UTC), and **always say what `flagged` and `notifications` say before asking for
   approval**: flagged items are not written and stay the instructor's to change by hand (section or
   student dates, checkpoints, blueprint, closed grading periods, a topic closed for comments, a date

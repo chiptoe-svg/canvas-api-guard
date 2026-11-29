@@ -1250,7 +1250,7 @@ params:
 - lock_at
 
 ### https://canvas.instructure.com/doc/api/modules.html
-fetched: 2026-09-10
+fetched: 2026-11-29
 endpoints:
 - GET /api/v1/courses/:course_id/modules
 - GET /api/v1/courses/:course_id/modules/:id
@@ -1305,6 +1305,8 @@ params:
 - include[]
 - content_details
 - items_count
+- unlock_at
+- published
 
 ### https://canvas.instructure.com/doc/api/pages.html
 fetched: 2026-09-10
@@ -1483,14 +1485,6 @@ params:
 - show_correct_answers_at
 - assignment_id
 - quiz_type
-
-### https://canvas.instructure.com/doc/api/modules.html
-fetched: 2026-11-29
-endpoints:
-- PUT /api/v1/courses/:course_id/modules/:id
-params:
-- unlock_at
-- published
 
 ### https://canvas.instructure.com/doc/api/blackout_dates.html
 fetched: 2026-11-29
