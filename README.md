@@ -30,10 +30,12 @@ and help are byte-identical before and after a change; it runs on every change t
   separate, token-free request, described under "Optional Specialized Functions" below.
 
 **Specialized Functions** are an additive layer, not a second transport, an allow-list, or a
-more privileged token. They leave API Only available for all general API work and add the eight
+more privileged token. They leave API Only available for all general API work and add the ten
 operations that compute across several Canvas calls or validate structured input: participation
-and activity analysis, submission-file review for one student or a whole assignment, and rubric
-creation and rubric grading with a hidden review window. An operation that would be a single documented API call is
+and activity analysis, a today or week outlook across courses, a course date check, a course
+copy into a new term, submission-file review for one student or a whole assignment, rubric
+creation and rubric grading with a hidden review window, a quiz question regrade, and multi-write
+plans approved once. An operation that would be a single documented API call is
 deliberately absent - API Only does those, with the Canvas documentation. These writes use the
 same dry-run, explicit approval, and verified read-back as API Only.
 
@@ -342,10 +344,12 @@ reviewed immutable checkout:
 sudo ./install.sh --profile specialized-functions --host school.instructure.com
 ```
 
-The read operation is `student-attention`, which reports Canvas activity, not verified
-attendance. The write operations are rubric creation and rubric grading for up to 50 students, with the grade optional per
+The read operations are `student-attention`, which reports Canvas activity, not verified
+attendance, `class-outlook` (today's to-do or last week's wrap-up) and `course-check` (every
+date against the term). The write operations are rubric creation and rubric grading for up to 50 students, with the grade optional per
 student and the assignment switched to manual posting so nothing is visible until the instructor
-posts. They accept a reviewed, allowlisted JSON definition and require
+posts, a classic quiz question regrade, `run-plan` for several writes approved once, and
+`course-copy` into a new, empty term. They accept a reviewed, allowlisted JSON definition and require
 `--dry-run` followed by explicit approval for `--yes`. See
 [level2/README.md](level2/README.md) for the exact boundary.
 

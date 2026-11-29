@@ -2820,10 +2820,10 @@ class TestRulesCoverage(unittest.TestCase):
         self.assertEqual(sorted(classified), subcommand_names(load_operations().parser()))
         self.assertEqual(len(classified), len(set(classified)))
 
-    def test_only_the_four_unprompted_commands_are_allowed_without_a_prompt(self):
+    def test_only_the_unprompted_commands_are_allowed_without_a_prompt(self):
         """Classifying every subcommand exactly once (the tests above) still accepts a write
-        landing in the wrong list, as long as it lands in some list. Pin the allow side: these
-        are the only three names the rules may allow, and every other subcommand and operation
+        landing in the wrong list, as long as it lands in some list. Pin the allow side: the
+        names in ALLOWED_WITHOUT_PROMPT are the only ones the rules may allow, and every other subcommand and operation
         must appear in a prompt list, so a promotion to allow fails offline too."""
         lists = rule_lists(self.RULES)
         self.assertEqual(lists["READS"], ALLOWED_WITHOUT_PROMPT[:1])

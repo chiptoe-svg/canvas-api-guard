@@ -398,7 +398,10 @@ that parameter, those fields would reach the program but still never the output.
 nothing.
 `course-check` also only calls `get`: it reads one course's assignments, quizzes, discussions,
 announcements, calendar events, modules and pages and reports their dates against the term; it
-reads no student data and writes nothing.
+writes nothing. It reads course content, not submissions, grades or the roster, but it does read
+and print the titles of section and student date overrides, and an instructor may have named one
+after a student. `class-outlook`, `course-check` and `course-copy` also read the instructor's own
+profile (`users/self/profile`) and use only its time zone.
 
 It also provides named rubric, rubric-grading, and submission-review workflows. Each accepts
 only an allowlisted JSON definition, resolves the live Canvas target before acting, requires a
