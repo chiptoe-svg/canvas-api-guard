@@ -3825,6 +3825,18 @@ class TestCourseRescheduleDefinition(unittest.TestCase):
         two = run_reschedule(canvas, term=("2027-01-11", "2027-05-21"))[0]["plan_digest"]
         self.assertNotEqual(one, two)
 
+    def test_a_yes_run_with_another_term_is_refused_before_any_write(self):
+        canvas = reschedule_canvas()
+        canvas.courses["12"] = {"id": 12, "name": "Bio 102", "workflow_state": "available"}
+        digest = run_reschedule(canvas, term=("2027-01-11", "2027-05-14"))[0]["plan_digest"]
+        with self.assertRaises(operations.OperationError) as caught:
+            run_reschedule(canvas, yes=True, expect=digest, term=("2027-01-11", "2027-05-21"))
+        self.assertIn("not the plan that was approved", str(caught.exception))
+
+    def test_the_term_flags_win_over_the_dates_canvas_holds(self):
+        plan = run_reschedule(reschedule_canvas(), term=("2027-02-01", "2027-03-01"))[0]
+        self.assertEqual((plan["term"]["start"][:10], plan["term"]["end"][:10]), ("2027-02-01", "2027-03-01"))
+
     def test_one_term_flag_alone_is_refused(self):
         canvas = reschedule_canvas()
         with self.assertRaises(operations.OperationError) as caught:
@@ -4087,12 +4099,12 @@ class TestCourseRescheduleWrites(unittest.TestCase):
                        dated(3, unlock_at=ny("2027-03-30 08:00")), dated(4, due_at=ny("2027-02-09 10:10")),
                        dated(5, due_at=ny("2027-03-02 14:00"), unlock_at=ny("2027-02-09 10:10"))]    # unlock moves, due does not
         said = lambda **kw: plan_for(reschedule_canvas(assignments, **kw), now=at_ny("2027-02-01 12:00"))["notifications"]
-        self.assertEqual(said(), "course published and in term: students get a due-date-changed notice for each of "
+        self.assertEqual(said(), "course published and current in Canvas: students get a due-date-changed notice for each of "
                                  "these 2 published assignments")
         self.assertEqual(said(workflow_state="unpublished"), "course not published: nobody is notified")
         self.assertEqual(said(workflow_state="completed"), "course concluded: nobody is notified")
         past_term = plan_for(reschedule_canvas(assignments), now=at_ny("2027-06-01 12:00"))
-        self.assertEqual(past_term["notifications"], "course published but not in term: Canvas sends no due-date notices")
+        self.assertEqual(past_term["notifications"], "course published but past its Canvas dates: Canvas sends no due-date notices")
 
     def test_the_digest_changes_with_a_flagged_item_the_published_state_and_the_definition(self):
         assignments = [dated(1, due_at=self.DUE)]

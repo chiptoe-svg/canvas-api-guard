@@ -2689,10 +2689,10 @@ def reschedule_plan(args):
     elif course.get("workflow_state") != "available":
         notifications = "course not published: nobody is notified"
     elif in_term(course, now):
-        notifications = ("course published and in term: students get a due-date-changed notice for each of these "
+        notifications = ("course published and current in Canvas: students get a due-date-changed notice for each of these "
                          "%d published assignments" % notified)
     else:
-        notifications = "course published but not in term: Canvas sends no due-date notices"
+        notifications = "course published but past its Canvas dates: Canvas sends no due-date notices"
     document = {"operation": "course-reschedule", "phase": operation_phase(args), "course_id": args.course_id,
                 "time_zone": {"name": str(zone), "source": source},
                 "term": {"start": bounds[0].isoformat(), "end": bounds[1].isoformat()}, "meetings": definition["meetings"],
