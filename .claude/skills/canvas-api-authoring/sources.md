@@ -187,6 +187,13 @@ params:
 - speedgrader_url
 - assignment_id
 
+### https://canvas.instructure.com/doc/api/conversations.html
+fetched: 2026-11-29
+endpoints:
+- GET /api/v1/conversations/unread_count
+params:
+- unread_count
+
 ## references/assignments.md
 
 ### https://canvas.instructure.com/doc/api/assignments.html

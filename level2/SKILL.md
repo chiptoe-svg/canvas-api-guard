@@ -20,11 +20,25 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
 ```sh
 /usr/local/libexec/canvas_api_operations.py student-attention --course-id 123 --limit 20
 /usr/local/libexec/canvas_api_operations.py class-outlook --period today --all-current
+/usr/local/libexec/canvas_api_operations.py class-outlook --period week --course-id 123 --course-id 456
 ```
 
 - `student-attention` joins Canvas’s analytics summaries with a name lookup for only the
   students it flagged, so the report names people without retrieving the whole roster. It is
   transparent signals - missing, late, participations, page views - not a risk score.
+- `class-outlook` is the answer to "what is on my plate today" (`--period today`) and "how did
+  last week go" (`--period week`). It is read-only and runs on request; name the courses with
+  `--course-id` (repeatable), or `--all-current` for every course the instructor teaches that is
+  available and inside its dates (at most 10; more is refused with the course list, so ask which).
+  Dates are in the instructor's own time zone, which the result names. Lead with the to-do:
+  grading waiting (oldest first, with its SpeedGrader link), what is due today and tomorrow, what
+  to fix before it is due, then late work and student comments waiting. Every list has a `more`
+  count: say so rather than imply the list is complete. `courses_skipped` names a course Canvas
+  refused; report it. Canvas may not count New Quizzes' items needing grading, so say that when
+  grading is shown. The week report's `students_to_contact` is a list of facts to check (missing
+  work, no activity, current score), with its thresholds, not a risk rating or a prediction. Name
+  students only when the instructor asked who to contact; otherwise give counts. `activity: not
+  available` means Canvas did not report last activity: never say a student is inactive then.
 
 ## Reading student work (a local copy is made)
 
