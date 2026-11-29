@@ -4397,9 +4397,40 @@ class TestGuard124(GuardTestCase):
         code, _, urlopen = self.post("courses/1/assignments", {"name": "A"}, {"id": 4, "name": "A"})
         self.assertEqual(urlopen.call_args[0][0].full_url,
                          "https://" + HOST + "/api/v1/courses/1/assignments/4")
-        code, _, urlopen = self.post("courses/1/group_categories/5/x", {"name": "A"}, {"id": 4, "name": "A"})
-        self.assertEqual(urlopen.call_args[0][0].full_url,
-                         "https://" + HOST + "/api/v1/courses/1/group_categories/5/x/4")
+        for path in ("courses/1/group_categories/5/x", "group_categories/9/groups/x", "courses/1/late_policy/x",
+                     "users/1/courses/1/group_categories", "group_categories/9/x/groups",
+                     "courses/1/late_policy/x/groups"):
+            with self.subTest(path=path):
+                code, _, urlopen = self.post(path, {"name": "A"}, {"id": 4, "name": "A"})
+                self.assertEqual(urlopen.call_args[0][0].full_url,
+                                 "https://" + HOST + "/api/v1/" + path + "/4")
+
+    def test_a_late_policy_post_reads_the_bare_path_and_refuses_created_id(self):
+        wrapped = {"late_policy": self.POLICY}
+        code, _, urlopen = self.post("courses/1/late_policy?x=1", self.POLICY_BODY, wrapped)
+        self.assertEqual(urlopen.call_args[0][0].full_url, "https://" + HOST + "/api/v1/courses/1/late_policy")
+        with mock.patch("urllib.request.urlopen", side_effect=[FakeResponse(status=201, payload=wrapped),
+                                                                FakeResponse(payload=wrapped)]):
+            code, _ = self.run_main(["post", "courses/1/late_policy", "--yes", "-o", "json", "--created-id",
+                                     "nope", "-d", json.dumps(self.POLICY_BODY)], stdout_is_tty=False)
+        self.assertEqual(code, 3)
+
+    def test_a_wrapped_patch_shows_canvas_current_value_before_it_is_sent(self):
+        wrapped = {"late_policy": dict(self.POLICY, missing_submission_deduction=50.0)}
+        responses = [FakeResponse(payload=wrapped), FakeResponse(payload=wrapped),
+                     FakeResponse(payload={"late_policy": dict(self.POLICY)})]
+        with mock.patch("urllib.request.urlopen", side_effect=responses):
+            code, out = self.run_main(["patch", "courses/1/late_policy", "--yes",
+                                       "-d", json.dumps(self.POLICY_BODY)])
+        self.assertIn("missing_submission_deduction 50.0 -> 100\n", self.last_stderr + out)    # the prompt
+
+    def test_the_unwrap_never_applies_to_a_rubric_assessment(self):
+        body = {"rubric_assessment": {"_1": {"points": 8}, "points": 8}}
+        rows = guard.compare_fields(body, None, {"rubric_assessment": {"_1": {"points": 3}, "points": 8}})
+        self.assertIn(False, [row["match"] for row in rows])
+        rows = guard.compare_fields({"rubric_assessment": {"_2": {"points": 8}}}, None,
+                                    {"rubric_assessment": {"_1": {"points": 8}}})
+        self.assertEqual([row["match"] for row in rows], [False])
 
     POLICY = {"id": 3, "missing_submission_deduction_enabled": True, "missing_submission_deduction": 100.0,
               "late_submission_deduction_enabled": False, "late_submission_deduction": 0.0,

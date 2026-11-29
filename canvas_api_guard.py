@@ -918,14 +918,18 @@ def compare_fields(body, before, after):
     anything: its match is null, and the caller treats that as unverified, never as failed.
     A key in RESPONSE_FIELDS is not a wrapper: one row per sub-key, resolved at "key.sub".
     A sub-key missing from an exposed parent is disproved; a parent the read-back does not
-    expose at all proves nothing."""
+    expose at all proves nothing. An object Canvas wraps in one key (a late policy is
+    {"late_policy": {...}}) is compared inside that key when the body names only that key."""
     rows, plain = [], {}
-    if isinstance(after, dict) and len(after) == 1 and len(body or {}) == 1:
-        key = next(iter(after))         # Canvas's wrapped object: GET courses/:id/late_policy
-        if key in body and isinstance(after[key], dict) and isinstance(body[key], dict):
+    shape = after if after is not None else before     # the confirmation has no read-back yet
+    if isinstance(shape, dict) and len(shape) == 1 and len(body or {}) == 1:
+        key = next(iter(shape))     # Canvas's wrapped object: GET courses/:id/late_policy
+        if key in body and key not in RESPONSE_FIELDS and isinstance(shape[key], dict) \
+                and isinstance(body[key], dict):
             # returns {"late_policy": {...}} (LatePolicySerializer: root :late_policy)
             before = before.get(key) if isinstance(before, dict) else before
-            body, after = body[key], after[key]
+            after = after[key] if after is not None else None
+            body = body[key]
     after_obj = after if isinstance(after, dict) else {}
     before_obj = before if isinstance(before, dict) else {}
     for key in (body or {}):
@@ -1351,6 +1355,8 @@ def post_read_path(cfg, path, response):
     posted = normalise_path(path).split("?")[0]
     elsewhere = next((where for pattern, where in READ_ELSEWHERE if pattern.match(posted)), False)
     if elsewhere is None:
+        if cfg.created_id:
+            raise GuardError("--created-id does not apply: %s is a singular resource with no id" % posted)
         return posted
     new_id = created_object_id(response["data"], cfg.created_id or "id")
     if new_id is not None:

@@ -1,6 +1,6 @@
 # Sandbox checks for linda-pi (Chip's agent)
 
-Run these through the NanoClaw Canvas tools, once the edge carries guard 1.23.0 and Level 2 0.22.0.
+Run these through the NanoClaw Canvas tools, once the edge carries guard 1.24.0 and Level 2 0.22.0.
 They replace running docs/superpowers/2026-11-29-live-checks.md by hand; each step names the
 check numbers it covers.
 
