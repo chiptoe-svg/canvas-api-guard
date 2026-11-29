@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+import zoneinfo
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
 USER_AGENT = "canvas-api-operations/0.20.0"
@@ -1038,6 +1039,76 @@ def student_attention(args):
             "students": candidates}
 
 
+# class-outlook: a read-only to-do (today) or wrap-up (week) across the instructor's courses.
+OUTLOOK_COURSES = 10
+THRESHOLDS = {"missing": "2 or more assignments due in the last 28 days",
+              "no_activity": "7 or more days since last activity",
+              "current_score": "under 70"}
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def local_zone(profile_name, course_name):
+    """The instructor's zone: Canvas profile, then the course, then UTC; the source is named."""
+    for source, name in (("your Canvas profile", profile_name), ("the course", course_name)):
+        try:
+            return zoneinfo.ZoneInfo(name), source
+        except (KeyError, ValueError, TypeError, OSError):
+            pass
+    return datetime.timezone.utc, "UTC (no usable time zone was found)"
+
+
+def day_start(zone, now, offset):
+    """Local midnight `offset` days from today, as an aware datetime."""
+    day = now.astimezone(zone).date() + datetime.timedelta(days=offset)
+    return datetime.datetime.combine(day, datetime.time(), zone)
+
+
+def in_term(course, now):
+    """Inside the course's own dates when it restricts to them, else its term's; no dates is current."""
+    dates = course if course.get("restrict_enrollments_to_course_dates") else course.get("term") or {}
+    start, end = instant(dates.get("start_at")), instant(dates.get("end_at"))
+    return (start is None or start <= now) and (end is None or now <= end)
+
+
+def outlook_courses(args, now):
+    """(courses to read, courses skipped with a reason), from one read of the user's courses."""
+    rows = all_items("courses?enrollment_type=teacher&include[]=term&per_page=100")
+    teaching = {str(row["id"]): row for row in rows if any(
+        e.get("type") == "teacher" and e.get("enrollment_state") == "active"
+        for e in row.get("enrollments") or [])}
+    skipped = []
+    if args.all_current:
+        chosen = [row for row in teaching.values() if row.get("workflow_state") == "available" and in_term(row, now)]
+    else:
+        chosen = []
+        for course_id in dict.fromkeys(args.course_id):
+            if course_id in teaching:
+                chosen.append(teaching[course_id])
+            else:
+                skipped.append({"course_id": course_id, "reason": "not a course you teach as an active teacher"})
+    if len(chosen) > OUTLOOK_COURSES:
+        raise OperationError("%d courses is more than the %d one run covers; choose with --course-id: %s" % (
+            len(chosen), OUTLOOK_COURSES, "; ".join("%s %s" % (row["id"], row.get("name")) for row in chosen)))
+    return chosen, skipped
+
+
+def class_outlook(args):
+    now = utcnow()
+    chosen, skipped = outlook_courses(args, now)
+    try:
+        profile_zone = (guard_get("users/self/profile").get("object") or {}).get("time_zone")
+    except OperationError:
+        profile_zone = None
+    zone, source = local_zone(profile_zone, next((c.get("time_zone") for c in chosen if c.get("time_zone")), None))
+    return {"operation": "class-outlook", "period": args.period, "generated_at": now.isoformat(),
+            "time_zone": {"name": str(zone), "source": source},
+            "courses": [{"course_id": str(c["id"]), "name": c.get("name")} for c in chosen],
+            "courses_skipped": skipped}
+
+
 # Each of these computes across several Canvas calls or validates structured input. An
 # operation that is one API call belongs in API Only, with the Canvas documentation.
 PLAN_STEP_LIMIT = 50
@@ -1133,7 +1204,7 @@ def run_plan(args):
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
-              "student-attention": student_attention,
+              "student-attention": student_attention, "class-outlook": class_outlook,
               "regrade-quiz-question": regrade_quiz_question}
 
 
@@ -1171,6 +1242,11 @@ def parser():
     grade.add_argument("--replace-existing", action="store_true",
                        help="also replace a score a person entered, or an existing rubric "
                             "assessment, which the dry run shows; an excused student is never replaced")
+    outlook = subs.add_parser("class-outlook")
+    outlook.add_argument("--period", choices=("today", "week"), required=True)
+    which = outlook.add_mutually_exclusive_group(required=True)
+    which.add_argument("--course-id", action="append", type=lambda value: canvas_id(value, "course ID"))
+    which.add_argument("--all-current", action="store_true")
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     return result

@@ -9,7 +9,7 @@ description: Use named Canvas Specialized Functions for rubric creation and rubr
 token and opens no network connection. Every Canvas request it makes goes through the
 root-owned API Only guard, with the same host pinning, approval, and audit record.
 
-There are seven operations, and each one exists because it computes something across several
+There are eight operations, and each one exists because it computes something across several
 Canvas calls or validates structured input. **Anything else - any documented Canvas endpoint,
 any one-off read, any write these do not cover - belongs to the `canvas-api-guard` skill, which
 can do all of it.** A missing named operation is never a reason to decline a Canvas task.
@@ -19,6 +19,7 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
 
 ```sh
 /usr/local/libexec/canvas_api_operations.py student-attention --course-id 123 --limit 20
+/usr/local/libexec/canvas_api_operations.py class-outlook --period today --all-current
 ```
 
 - `student-attention` joins Canvas’s analytics summaries with a name lookup for only the

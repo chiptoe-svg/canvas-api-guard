@@ -2,11 +2,13 @@
 """Offline behavior tests for the optional Level 2 analysis program."""
 
 import copy
+import datetime
 import importlib.util
 import io
 import json
 import os
 import unittest
+import zoneinfo
 from unittest import mock
 
 from test_canvas_api_guard import HOST, FakeResponse, GuardTestCase
@@ -309,9 +311,9 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertNotIn("--yes", command)
         self.assertEqual(command[-3:], ["-o", "json", "--dry-run"])
 
-    def test_only_the_seven_operations_remain(self):
+    def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
-            "create-rubric", "download-assignment-submissions", "grade-with-rubric",
+            "class-outlook", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
             "prepare-submission-review", "regrade-quiz-question", "run-plan", "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
@@ -1698,3 +1700,75 @@ class TestGuardWriteContract(GuardTestCase):
         self.assertEqual(sorted(row["field"] for row in evidence["changes"]),
                          ["posted_grade", "rubric_assessment._1"])
         self.assertTrue(all(row["match"] is True for row in evidence["changes"]))
+
+
+NOW = datetime.datetime(2026, 12, 1, 15, 0, tzinfo=datetime.timezone.utc)    # Tue 10:00 in New York
+
+
+def term(start, end):
+    return {"start_at": start, "end_at": end}
+
+
+def teaching(course_id, **fields):
+    course = {"id": course_id, "name": "Course %s" % course_id, "workflow_state": "available",
+              "enrollments": [{"type": "teacher", "enrollment_state": "active"}]}
+    course.update(fields)
+    return course
+
+
+class TestOutlookSelection(unittest.TestCase):
+    def test_the_day_starts_at_local_midnight_not_utc_midnight(self):
+        zone = zoneinfo.ZoneInfo("America/New_York")
+        start = operations.day_start(zone, NOW, 0)
+        self.assertEqual(start.astimezone(datetime.timezone.utc).isoformat(), "2026-12-01T05:00:00+00:00")
+        late = datetime.datetime(2026, 12, 2, 3, 30, tzinfo=datetime.timezone.utc)   # 22:30 Dec 1 local
+        self.assertEqual(operations.day_start(zone, late, 0), start)
+        self.assertEqual(operations.day_start(zone, NOW, -7).day, 24)     # Nov 24 local midnight
+
+    def test_the_zone_falls_back_from_profile_to_course_to_utc_and_says_which(self):
+        self.assertEqual(operations.local_zone("America/Chicago", "Asia/Tokyo")[1], "your Canvas profile")
+        zone, source = operations.local_zone("Not/AZone", "Asia/Tokyo")
+        self.assertEqual((str(zone), source), ("Asia/Tokyo", "the course"))
+        zone, source = operations.local_zone(None, "Eastern Time (US & Canada)")
+        self.assertEqual(zone, datetime.timezone.utc)
+        self.assertIn("UTC", source)
+
+    def test_all_current_keeps_available_courses_inside_their_dates(self):
+        courses = [teaching(1, term=term("2026-08-20T00:00:00Z", "2026-12-20T00:00:00Z")),
+                   teaching(2, term=term("2026-01-10T00:00:00Z", "2026-05-01T00:00:00Z")),
+                   teaching(3),                                                   # no dates: current
+                   teaching(4, workflow_state="unpublished"),
+                   teaching(5, restrict_enrollments_to_course_dates=True,
+                            start_at="2026-12-10T00:00:00Z", term=term(None, None)),
+                   teaching(6, enrollments=[{"type": "student", "enrollment_state": "active"}])]
+        args = mock.Mock(all_current=True, course_id=None)
+        with mock.patch.object(operations, "all_items", return_value=courses):
+            chosen, skipped = operations.outlook_courses(args, NOW)
+        self.assertEqual([course["id"] for course in chosen], [1, 3])
+        self.assertEqual(skipped, [])
+
+    def test_a_named_course_the_user_does_not_teach_is_skipped_with_a_reason(self):
+        args = mock.Mock(all_current=False, course_id=["1", "9"])
+        with mock.patch.object(operations, "all_items", return_value=[teaching(1)]):
+            chosen, skipped = operations.outlook_courses(args, NOW)
+        self.assertEqual([course["id"] for course in chosen], [1])
+        self.assertEqual(skipped[0]["course_id"], "9")
+        self.assertIn("teach", skipped[0]["reason"])
+
+    def test_more_than_ten_courses_is_refused_naming_them(self):
+        args = mock.Mock(all_current=True, course_id=None)
+        with mock.patch.object(operations, "all_items", return_value=[teaching(n) for n in range(1, 12)]):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.outlook_courses(args, NOW)
+        self.assertIn("Course 11", str(caught.exception))
+        self.assertIn("10", str(caught.exception))
+
+    def test_exactly_one_way_of_choosing_courses(self):
+        parse = operations.parser().parse_args
+        self.assertEqual(parse(["class-outlook", "--period", "week", "--course-id", "1",
+                                "--course-id", "2"]).course_id, ["1", "2"])
+        self.assertTrue(parse(["class-outlook", "--period", "today", "--all-current"]).all_current)
+        for bad in (["--period", "today"], ["--period", "today", "--all-current", "--course-id", "1"],
+                    ["--course-id", "1"], ["--period", "month", "--course-id", "1"]):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+                parse(["class-outlook"] + bad)
