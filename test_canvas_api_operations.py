@@ -624,6 +624,18 @@ class TestLevel2Operations(unittest.TestCase):
                         with self.assertRaises(operations.GuardUncertain):    # the first step of a plan
                             operations.run_plan(self.plan_args(dry_run=False))
 
+    def test_guard_output_that_is_json_but_not_an_object_is_never_a_traceback(self):
+        for stdout in ("[]\n", "[1]\n", '"passed"\n', "7\n", "null\n"):
+            with self.subTest(stdout=stdout):
+                sent = mock.Mock(returncode=0, stdout=stdout, stderr="")
+                with mock.patch.object(operations.subprocess, "run", return_value=sent), \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    with self.assertRaises(operations.GuardUncertain):
+                        operations.guard_write("put", "courses/12/x", {"a": 1}, "yes")
+                    with self.assertRaises(operations.OperationError) as caught:
+                        operations.guard_write("put", "courses/12/x", {"a": 1}, "dry-run")
+                    self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+
     def test_a_rubric_that_was_created_but_cannot_be_read_back_is_uncertain_not_a_refusal(self):
         definition = {"title": "Lab", "criteria": [
             {"description": "Craft", "points": 10,
@@ -773,7 +785,7 @@ class GradeFixtures(object):
         return str(caught.exception)
 
     def run_grade(self, args, assignment=None, submissions=None, switch=None, fail_write=None,
-                  restore=None, hide_fail=None):
+                  restore=None, hide_fail=None, fail_with=None):
         if args.yes and getattr(args, "expect_plan", None) is None:
             self.approve(args, assignment, submissions)
         calls = self.calls = []
@@ -792,7 +804,7 @@ class GradeFixtures(object):
         def put(verb, path, body, phase, extra=None):
             calls.append((verb, path, body, phase))
             if fail_write and len([c for c in calls if c[0] == "put"]) == fail_write:
-                raise operations.OperationError("API Only guard failed: 500")
+                raise fail_with or operations.OperationError("API Only guard failed: 500")
             return None if phase == "dry-run" else {"verification": "passed",
                 "changes": [{"field": "posted_grade", "match": True},
                             {"field": "rubric_assessment._1", "match": True}]}
@@ -1046,7 +1058,7 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
                 self.assertEqual(result["grades_written"], 1)
                 self.assertIn("Canvas entered it", plan["grades"][0]["replaces_score"]["why"])
                 self.assertNotIn("replaces", plan["grades"][0])
-        for person in (1, 77, 7.0, "42", True, {"id": 7}, float("nan")):
+        for person in (1, 77, 7.0, "42", True, False, {"id": 7}, float("nan")):
             with self.subTest(person=person):
                 with self.assertRaises(operations.OperationError):
                     self.run_grade(self.args(definition=definition),
@@ -1179,6 +1191,32 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         with self.assertRaises(operations.GuardUncertain) as caught:
             self.run_grade(self.args(), fail_write=2)
         self.assertIn("1 of 2", str(caught.exception))
+
+    def test_an_unproved_write_part_way_through_still_says_how_far_it_got_and_what_was_done(self):
+        """The guard exits 0 without proof (GuardUncertain from guard_command) on the 2nd student."""
+        unproved = operations.GuardUncertain("API Only sent the write but did not prove it")
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            self.run_grade(self.args(), fail_write=2, fail_with=unproved)
+        message = str(caught.exception)
+        self.assertIn("stopped after 1 of 2 students", message)
+        self.assertIn("now on manual posting", message)
+        self.assertIn("did not prove it", message)
+        with self.assertRaises(operations.GuardUncertain) as caught:      # the very first write
+            self.run_grade(self.args(), fail_write=1, fail_with=unproved)
+        self.assertIn("stopped after 0 of 2 students", str(caught.exception))
+        self.assertIn("now on manual posting", str(caught.exception))
+
+    def test_a_criterion_the_live_rubric_no_longer_has_sends_the_instructor_to_speedgrader(self):
+        stale = {"_1": {"points": 1.0}, "_9": {"points": 2.0}}
+        definition = {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 9}}}]}
+        args = self.args(dry_run=True, definition=definition, replace=True)
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_grade(args, submissions={4: self.submission(4, stale)})
+        message = str(caught.exception)
+        self.assertIn("student 4", message)
+        self.assertIn("rubric changed since", message)
+        self.assertIn("SpeedGrader", message)
+        self.assertNotIn("name every criterion", message)
 
     def test_a_grade_the_guard_did_not_prove_is_uncertain(self):
         seen = []

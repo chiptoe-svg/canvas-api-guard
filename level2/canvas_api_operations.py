@@ -79,6 +79,12 @@ def guard_command(command, phase):
     if result.returncode:
         raise OperationError("API Only guard failed: %s" % guard_failure(result.stderr))
     if phase == "dry-run":
+        try:
+            parsed = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict):
+            raise OperationError("API Only guard returned JSON that is not an object: %.80s" % result.stdout.strip())
         return None
     # exit 0 means the request was sent, so from here a failure to prove it is exit 3, not a refusal
     try:
@@ -89,6 +95,8 @@ def guard_command(command, phase):
     # checked. It does not promise a PARTICULAR field was proved: a leaf the read-back object
     # does not expose is reported null. A caller that needs a specific field proved reads it
     # back itself - create_rubric does.
+    if not isinstance(evidence, dict):
+        raise GuardUncertain("API Only sent the write but returned evidence that is not an object")
     if evidence.get("verification") != "passed":
         raise GuardUncertain("API Only sent the write but did not prove it; inspect Canvas and the "
                              "audit log rather than running this again")
@@ -599,11 +607,17 @@ def refuse_dropping(dropped):
     """Canvas replaces the whole assessment, building it only from the criteria sent (source:
     app/models/rubric_association.rb#assess), so a criterion the entry leaves out is deleted."""
     if dropped:
+        gone = [student_id for student_id, ids, stale in dropped if stale]
+        if gone:
+            raise OperationError(
+                "the rubric changed since student %s was assessed: that assessment holds a criterion the "
+                "live rubric no longer has, which this tool cannot name, so Canvas would delete it; "
+                "grade that student in SpeedGrader" % ", ".join(map(str, gone)))
         raise OperationError(
             "%s; Canvas replaces the whole assessment, so each criterion an entry leaves out is "
             "deleted with its points and comments; name every criterion the student holds"
             % "; ".join("student %s would lose %s" % (student_id, ", ".join(ids))
-                        for student_id, ids in dropped))
+                        for student_id, ids, _ in dropped))
 
 
 def refuse_replacing(args, protected):
@@ -671,7 +685,7 @@ def grade_with_rubric(args):
             protected.append((student_id, submission.get("excused"), held))
             lost = [str(key) for key in (stored or {}) if str(key) not in criteria]
             if lost:
-                dropped.append((student_id, lost))
+                dropped.append((student_id, lost, any(key not in limits for key in lost)))
             row["replaces"] = {"score": submission.get("score"), "grade": submission.get("grade"),
                                "graded_at": submission.get("graded_at"),
                                "entered_by_person": is_person(submission.get("grader_id")),
@@ -739,17 +753,17 @@ def grade_with_rubric(args):
                                          % (path.split("/submissions/")[1].split("?")[0],
                                             written, len(writes)))
             written += 1
-    except GuardUncertain:
-        raise
-    except OperationError as err:
-        if phase == "dry-run" or not (written or done):
+    except OperationError as err:         # GuardUncertain included: an unproved write ends here too
+        if phase == "dry-run" or str(err).startswith("WRITE STATUS UNCERTAIN: the grade for student"):
+            raise                      # its own message already says how far it got
+        if not isinstance(err, GuardUncertain) and not (written or done):
             raise                      # nothing was sent, so this is an ordinary refusal
         if not written:
-            raise GuardUncertain("grade-with-rubric stopped before the first student, but %s: %s"
-                                 % ("; ".join(done), err))
+            raise GuardUncertain("grade-with-rubric stopped after 0 of %d students%s: %s"
+                                 % (len(writes), ", but " + "; ".join(done) if done else "", err))
         raise GuardUncertain("grade-with-rubric stopped after %d of %d students; the writes "
-                             "already made stand and are not retried: %s"
-                             % (written, len(writes), err))
+                             "already made stand and are not retried%s: %s"
+                             % (written, len(writes), "; " + "; ".join(done) if done else "", err))
     if restore:                               # after every write: switching posts nothing hidden
         try:                                  # (source: set_assignment_post_policy.rb)
             guard_post_policy(args.course_id, args.assignment_id, "automatic", phase)
