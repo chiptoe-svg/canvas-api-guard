@@ -184,7 +184,7 @@ def write_plan(operation, args, target, body):
     guard_get("courses/%s" % args.course_id)
     print(json.dumps({"operation": operation, "phase": operation_phase(args),
                       "course_id": args.course_id, "target": target, "body": body},
-                     indent=2, sort_keys=True))
+                     separators=(",", ":"), sort_keys=True))
 
 
 def criterion(value):
@@ -598,7 +598,7 @@ def grade_with_rubric(args):
     print(json.dumps({"operation": "grade-with-rubric", "phase": phase,
                       "course_id": args.course_id, "assignment_id": args.assignment_id,
                       "post_policy": policy, "student_visibility": VISIBILITY[after_policy],
-                      "hidden_first": hide, "grades": rows}, indent=2, sort_keys=True))
+                      "hidden_first": hide, "grades": rows}, separators=(",", ":"), sort_keys=True))
     if switch:                                # before the first student; a refusal or an
         guard_post_policy(args.course_id, args.assignment_id, "manual", phase)   # uncertain ends it
     done = ["the assignment is now on manual posting"] if switch else []
@@ -897,7 +897,7 @@ def regrade_quiz_question(args):
                       "attempts_changed": len(changed), "rows": rows, "plan_digest": digest,
                       "warning": "every answer not listed is now worth 0; a student who picked "
                                  "one of those loses the points, shown as a negative delta"},
-                     indent=2, sort_keys=True))
+                     separators=(",", ":"), sort_keys=True))
     path = "courses/%s/quizzes/%s/questions/%s" % (args.course_id, quiz_id, question_id)
     body = {"question": {"answers": regrade_answer_key(question, answer_ids)}}
     write_plan("regrade-quiz-question", args, path, body)
@@ -920,7 +920,7 @@ def regrade_quiz_question(args):
                              % (len(written), len(changed), err))
     print(json.dumps({"operation": "regrade-quiz-question", "phase": operation_phase(args),
                       "attempts_written": len(written), "attempts_changed": len(changed),
-                      "rows": changed}, indent=2, sort_keys=True))
+                      "rows": changed}, separators=(",", ":"), sort_keys=True))
 
 
 def all_items(path):
@@ -1043,7 +1043,7 @@ def run_plan(args):
     steps = plan_steps(definition_file(args.definition))
     phase = operation_phase(args)
     print(json.dumps({"operation": "run-plan", "phase": phase, "course_id": args.course_id,
-                      "steps": steps}, indent=2, sort_keys=True))
+                      "steps": steps}, separators=(",", ":"), sort_keys=True))
     captured, done = {}, []
     try:
         for step in steps:
@@ -1069,7 +1069,7 @@ def run_plan(args):
         raise GuardUncertain("plan stopped after %d of %d steps; the writes already made stand "
                              "and are not retried: %s" % (len(done), len(steps), err))
     print(json.dumps({"operation": "run-plan", "phase": phase, "steps_written": len(done),
-                      "steps_total": len(steps), "captured": captured}, indent=2, sort_keys=True))
+                      "steps_total": len(steps), "captured": captured}, separators=(",", ":"), sort_keys=True))
 
 
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
@@ -1122,7 +1122,7 @@ def main(argv=None):
             raise OperationError("--limit must be between 1 and 1000")
         result = OPERATIONS[args.operation](args)
         if result is not None:        # a grading operation prints its own evidence as it goes
-            print(json.dumps(result, indent=2, sort_keys=True))
+            print(json.dumps(result, separators=(",", ":"), sort_keys=True))
         return 0
     except GuardUncertain as err:      # the write was sent; only a person resolves this
         sys.stderr.write("canvas-api-operations: %s\n" % err)

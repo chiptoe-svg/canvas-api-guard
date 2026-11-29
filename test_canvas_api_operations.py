@@ -445,8 +445,8 @@ class TestLevel2Operations(unittest.TestCase):
             operations.run_plan(self.plan_args(dry_run=True))
         self.assertEqual([call[0][3] for call in write.call_args_list], ["dry-run"] * 3)
         self.assertEqual(write.call_args_list[1][0][1], "courses/12/quizzes/{quiz}/questions")
-        self.assertIn('"steps_total": 3', out.getvalue())
-        self.assertIn('"steps_written": 0', out.getvalue())
+        self.assertIn('"steps_total":3', out.getvalue())
+        self.assertIn('"steps_written":0', out.getvalue())
 
     def test_an_approved_plan_runs_in_order_and_later_steps_use_what_earlier_ones_created(self):
         def write(verb, path, body, phase, extra=None):
@@ -458,8 +458,8 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertEqual([call[0][1] for call in written.call_args_list],
                          ["courses/12/quizzes", "courses/12/quizzes/77/questions", "courses/12/quizzes/77"])
         self.assertEqual([call[0][3] for call in written.call_args_list], ["yes"] * 3)
-        self.assertIn('"steps_written": 3', out.getvalue())
-        self.assertIn('"quiz": 77', out.getvalue())
+        self.assertIn('"steps_written":3', out.getvalue())
+        self.assertIn('"quiz":77', out.getvalue())
 
     def test_a_plan_stops_at_the_first_uncertain_step_and_says_which_ran(self):
         def write(verb, path, body, phase, extra=None):
@@ -649,7 +649,7 @@ class GradeFixtures(object):
                 mock.patch.object(operations, "guard_write", side_effect=put), \
                 mock.patch("sys.stdout", io.StringIO()) as out:
             result = operations.grade_with_rubric(args)
-        plan = json.loads(out.getvalue().split("\n}\n")[0] + "\n}")
+        plan = json.loads(out.getvalue().splitlines()[0])
         return plan, result, calls
 
 
@@ -1192,7 +1192,7 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
         """An approver sees N attempts; if one arrives in between, the --yes run must not score
         it unseen. The digest names exactly the (submission, attempt, new points) rows."""
         self.run_regrade(dry_run=True)
-        first_document = self.out[:self.out.index("\n}\n") + 2]      # the plan, printed first
+        first_document = self.out.splitlines()[0]      # the plan, printed first
         digest = json.loads(first_document)["plan_digest"]
         self.assertEqual(len(digest), 64)
         _, written = self.run_regrade(expect_plan=digest)          # same plan: proceeds
@@ -1231,7 +1231,7 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
         read_backs = [call[0][0] for call in get.call_args_list if "?attempt=" in call[0][0]]
         self.assertEqual(read_backs, ["courses/12/quizzes/5/submissions/55?attempt=1",
                                       "courses/12/quizzes/5/submissions/56?attempt=2"])
-        self.assertIn('"verified": true', self.out)
+        self.assertIn('"verified":true', self.out)
 
     def test_a_score_that_does_not_read_back_is_uncertain_and_stops_the_batch(self):
         with self.assertRaises(operations.GuardUncertain) as caught:
@@ -1254,8 +1254,8 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
         self.assertEqual([call[0][3] for call in written.call_args_list], ["dry-run"] * 3)
         self.assertEqual([call[0][0] for call in get.call_args_list
                           if "?attempt=" in call[0][0]], [])
-        self.assertIn('"phase": "dry-run"', self.out)
-        self.assertIn('"attempts_written": 0', self.out)
+        self.assertIn('"phase":"dry-run"', self.out)
+        self.assertIn('"attempts_written":0', self.out)
 
     def test_a_refusal_after_the_first_written_attempt_becomes_uncertain(self):
         calls = []

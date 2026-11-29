@@ -1051,7 +1051,7 @@ def emit(cfg, ev):
         # run folds in the exact request it did not send, so stdout is still one JSON object.
         if cfg.dry_run:
             ev = dict(ev, **(cfg.dry_run_request or {}))
-        print(json.dumps(dict(sorted(ev.items())), indent=2, default=str))
+        print(json.dumps(dict(sorted(ev.items())), separators=(",", ":"), default=str))
         return
     for key in ("verb", "path", "url", "confirmation", "status", "verification", "note",
                 "count", "pages", "next"):
