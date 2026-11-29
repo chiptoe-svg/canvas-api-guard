@@ -18,7 +18,7 @@ import sys
 import time
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.20.0"
+USER_AGENT = "canvas-api-operations/0.21.0"
 MAX_REVIEW_ATTACHMENTS = 500
 MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
 MAX_FILE_BYTES = 500 * 1024 ** 2   # API Only's per-attachment limit (MAX_DOWNLOAD_BYTES)
@@ -80,16 +80,18 @@ def guard_command(command, phase):
         raise OperationError("API Only guard failed: %s" % guard_failure(result.stderr))
     if phase == "dry-run":
         return None
+    # exit 0 means the request was sent, so from here a failure to prove it is exit 3, not a refusal
     try:
         evidence = json.loads(result.stdout)
     except ValueError as err:
-        raise OperationError("API Only guard did not return write evidence: %s" % err)
+        raise GuardUncertain("API Only sent the write but did not return write evidence: %s" % err)
     # "passed" means every requested leaf API Only could see matched, and at least one was
     # checked. It does not promise a PARTICULAR field was proved: a leaf the read-back object
     # does not expose is reported null. A caller that needs a specific field proved reads it
     # back itself - create_rubric does.
     if evidence.get("verification") != "passed":
-        raise OperationError("API Only guard did not prove the write")
+        raise GuardUncertain("API Only sent the write but did not prove it; inspect Canvas and the "
+                             "audit log rather than running this again")
     return evidence
 
 
@@ -277,32 +279,43 @@ def create_rubric(args):
     evidence = guard_write("post", path, body, operation_phase(args),
                            ["--created-id", "rubric.id"])
     if evidence:
-        rubric_id = (evidence.get("object") or {}).get("id")
-        if rubric_id is None:
-            raise OperationError("Canvas created a rubric but did not return its ID for validation")
-        created = guard_get("courses/%s/rubrics/%s" % (args.course_id, rubric_id)).get("object") or {}
-        actual = created.get("data") or []
-        expected = list(body["rubric"]["criteria"].values())
-        if len(actual) != len(expected):
-            raise GuardUncertain("WRITE STATUS UNCERTAIN: rubric criterion count did not read back")
-        for expected_row, actual_row in zip(expected, actual):
-            if (actual_row.get("description") != expected_row["description"]
-                    or number(actual_row.get("points")) != expected_row["points"]):
-                raise GuardUncertain("WRITE STATUS UNCERTAIN: rubric criterion did not read back")
-            wanted = list(expected_row["ratings"].values())
-            got = actual_row.get("ratings") or []
-            if len(got) != len(wanted) or any(
-                    row.get("description") != want["description"] or number(row.get("points")) != want["points"]
-                    for row, want in zip(got, wanted)):
-                raise GuardUncertain("WRITE STATUS UNCERTAIN: rubric ratings did not read back")
-        result = {"rubric_id": rubric_id, "assignment_id": assignment_id, "speedgrader_url": None}
-        if assignment_id:
-            assignment = guard_get("courses/%s/assignments/%s" % (args.course_id, assignment_id)).get("object") or {}
-            if str((assignment.get("rubric_settings") or {}).get("id")) != str(rubric_id):
-                raise GuardUncertain("WRITE STATUS UNCERTAIN: assignment %s did not read back rubric %s"
-                                     % (assignment_id, rubric_id))
-            result["speedgrader_url"] = speedgrader_url(assignment)
-        return {"result": result}
+        try:
+            return created_rubric_result(args, body, assignment_id, evidence)
+        except GuardUncertain:
+            raise
+        except OperationError as err:         # the write was sent: this is not a refusal
+            raise GuardUncertain("WRITE STATUS UNCERTAIN: the rubric was created but could not be "
+                                 "read back; inspect Canvas rather than running this again: %s" % err)
+
+
+def created_rubric_result(args, body, assignment_id, evidence):
+    """Read the created rubric (and, with --assignment-id, the assignment) back and compare."""
+    rubric_id = (evidence.get("object") or {}).get("id")
+    if rubric_id is None:
+        raise OperationError("Canvas created a rubric but did not return its ID for validation")
+    created = guard_get("courses/%s/rubrics/%s" % (args.course_id, rubric_id)).get("object") or {}
+    actual = created.get("data") or []
+    expected = list(body["rubric"]["criteria"].values())
+    if len(actual) != len(expected):
+        raise GuardUncertain("WRITE STATUS UNCERTAIN: rubric criterion count did not read back")
+    for expected_row, actual_row in zip(expected, actual):
+        if (actual_row.get("description") != expected_row["description"]
+                or number(actual_row.get("points")) != expected_row["points"]):
+            raise GuardUncertain("WRITE STATUS UNCERTAIN: rubric criterion did not read back")
+        wanted = list(expected_row["ratings"].values())
+        got = actual_row.get("ratings") or []
+        if len(got) != len(wanted) or any(
+                row.get("description") != want["description"] or number(row.get("points")) != want["points"]
+                for row, want in zip(got, wanted)):
+            raise GuardUncertain("WRITE STATUS UNCERTAIN: rubric ratings did not read back")
+    result = {"rubric_id": rubric_id, "assignment_id": assignment_id, "speedgrader_url": None}
+    if assignment_id:
+        assignment = guard_get("courses/%s/assignments/%s" % (args.course_id, assignment_id)).get("object") or {}
+        if str((assignment.get("rubric_settings") or {}).get("id")) != str(rubric_id):
+            raise GuardUncertain("WRITE STATUS UNCERTAIN: assignment %s did not read back rubric %s"
+                                 % (assignment_id, rubric_id))
+        result["speedgrader_url"] = speedgrader_url(assignment)
+    return {"result": result}
 
 
 def live_rubric(args):
@@ -447,7 +460,7 @@ def current_grade(submission):
     re-reviewed or regraded by accident."""
     return {key: submission.get(key) for key in ("workflow_state", "score", "grade", "graded_at",
                                                  "submitted_at", "late",
-                                                 "grade_matches_current_submission")}
+                                                 "grade_matches_current_submission", "grader_id")}
 
 
 def instant(value):
@@ -460,8 +473,12 @@ def instant(value):
 
 
 def is_person(grader_id):
-    """Only a positive integer id names a person; Canvas's own entries carry null or a negative id."""
-    return isinstance(grader_id, int) and not isinstance(grader_id, bool) and grader_id > 0
+    """Fail closed: a score is Canvas's own only when grader_id is null or a number (not a bool)
+    that is zero or negative, which is how Canvas marks its automatic entries. Anything else,
+    including a value of a type Canvas never sends, is treated as a person's."""
+    canvas = grader_id is None or (isinstance(grader_id, (int, float))
+                                   and not isinstance(grader_id, bool) and grader_id <= 0)
+    return not canvas
 
 
 def stale_score(submission):
@@ -491,7 +508,8 @@ def prepare_submission_review(args):
         raise OperationError("submission review requires at least one Canvas file attachment")
     downloaded = download_submission_attachments(args.course_id, submission, 20)
     grade = current_grade(submission)
-    if grade["workflow_state"] == "graded" and not stale_score(submission):
+    # a resubmission leaves a person's score with workflow_state "submitted", so the score decides
+    if grade["score"] is not None and not stale_score(submission):
         next_step = ("Already graded %s at %s: ask the instructor before reviewing or regrading; "
                      "no grade has been written." % (grade["grade"], grade["graded_at"]))
     else:
@@ -565,6 +583,29 @@ def refuse_auto_grading(args, assignment):
         % (args.assignment_id, args.course_id, rubric_id, args.course_id))
 
 
+def refuse_group_grading(args, assignment):
+    """On a group assignment that is not graded individually Canvas gives the grade, and the
+    assessment, to every member of the group (source: app/models/abstract_assignment.rb#grade_student
+    and app/models/rubric_association.rb#assess), and this run reads only the named student."""
+    if assignment.get("group_category_id") and assignment.get("grade_group_students_individually") is not True:
+        raise OperationError(
+            "assignment %s is a group assignment that is not graded individually, so Canvas would "
+            "give each grade and assessment to every member of the group, including members this "
+            "run never read; grade it in SpeedGrader, or turn on \"Assign grades to each student "
+            "individually\" in Canvas first" % args.assignment_id)
+
+
+def refuse_dropping(dropped):
+    """Canvas replaces the whole assessment, building it only from the criteria sent (source:
+    app/models/rubric_association.rb#assess), so a criterion the entry leaves out is deleted."""
+    if dropped:
+        raise OperationError(
+            "%s; Canvas replaces the whole assessment, so each criterion an entry leaves out is "
+            "deleted with its points and comments; name every criterion the student holds"
+            % "; ".join("student %s would lose %s" % (student_id, ", ".join(ids))
+                        for student_id, ids in dropped))
+
+
 def refuse_replacing(args, protected):
     """A grade, an assessment or an excusal a person may have entered is replaced only when the
     instructor asked (--replace-existing), and an excusal never: it is undone in Canvas first."""
@@ -592,11 +633,12 @@ def grade_with_rubric(args):
     guard_get("courses/%s" % args.course_id)
     assignment, rubric = live_rubric(args)
     refuse_auto_grading(args, assignment)
+    refuse_group_grading(args, assignment)
     limits = criterion_limits(rubric)
     before_policy = "manual" if assignment.get("post_manually") else "automatic"
     switch = before_policy == "automatic" and not getattr(args, "keep_post_policy", False)
     after_policy = "manual" if switch else before_policy
-    rows, writes, protected = [], [], []
+    rows, writes, protected, dropped = [], [], [], []
     for entry in grades:                                      # every entry, before any write
         student_id, criteria, total, excluded, grade = grade_entry(entry, limits)
         path = submission_path(args, student_id, ("rubric_assessment", "user"))
@@ -627,6 +669,9 @@ def grade_with_rubric(args):
                            "a person" if is_person(submission.get("grader_id")) else "Canvas"))
         if held:
             protected.append((student_id, submission.get("excused"), held))
+            lost = [str(key) for key in (stored or {}) if str(key) not in criteria]
+            if lost:
+                dropped.append((student_id, lost))
             row["replaces"] = {"score": submission.get("score"), "grade": submission.get("grade"),
                                "graded_at": submission.get("graded_at"),
                                "entered_by_person": is_person(submission.get("grader_id")),
@@ -640,6 +685,7 @@ def grade_with_rubric(args):
             body["submission"] = {"posted_grade": grade}
         writes.append((path, body))
     refuse_replacing(args, protected)
+    refuse_dropping(dropped)
     phase = operation_phase(args)
     # Under manual posting a grade written to an already-posted submission is still visible, so
     # those students are hidden first; under automatic, grading posts it again regardless
@@ -945,6 +991,7 @@ def regrade_quiz_question(args):
                           "key": {"question_id": question_id, "correct_answer_ids": sorted(answer_ids),
                                   "body": body},
                           "rows": sorted((str(row["submission_id"]), int(row["attempt"]),
+                                          float(number(row["old_points"])),
                                           float(number(row["new_points"]))) for row in changed)})
     bind(args, digest)
     print(json.dumps({"operation": "regrade-quiz-question", "phase": operation_phase(args),
@@ -959,21 +1006,20 @@ def regrade_quiz_question(args):
     write_plan("regrade-quiz-question", args, path, body)
     guard_write("put", path, body, operation_phase(args))
     written = []
-    if operation_phase(args) != "dry-run":
-        verify_answer_key(args.course_id, quiz_id, question_id, answer_ids)
     try:
+        if operation_phase(args) != "dry-run":
+            verify_answer_key(args.course_id, quiz_id, question_id, answer_ids)
         for row in changed:
             write_attempt_score(args, quiz_id, question_id, row)
             if operation_phase(args) != "dry-run":
                 written.append(row["submission_id"])
-    except GuardUncertain:
-        raise
     except OperationError as err:
-        if not written or operation_phase(args) == "dry-run":
-            raise                 # nothing was written, so this is an ordinary refusal
-        raise GuardUncertain("regrade stopped after %d of %d attempts; the scores already "
-                             "written stand and are not retried: %s"
-                             % (len(written), len(changed), err))
+        if operation_phase(args) == "dry-run":
+            raise
+        # the answer key is the first write, so from here nothing is an ordinary refusal
+        raise GuardUncertain("regrade stopped after %d of %d attempts; the answer key was already "
+                             "rewritten, and the scores already written stand and are not "
+                             "retried: %s" % (len(written), len(changed), err))
     print(json.dumps({"operation": "regrade-quiz-question", "phase": operation_phase(args),
                       "attempts_written": len(written), "attempts_changed": len(changed),
                       "rows": changed}, separators=(",", ":"), sort_keys=True))

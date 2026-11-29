@@ -113,7 +113,10 @@ names the dry run the instructor read, and nothing else.
   student resubmitted). The run is refused, listing each student and what they hold. With
   `--replace-existing` the dry run shows what each row replaces (`replaces`: score, grade,
   whether a person entered it, the old criteria) and the instructor approves that; an excused
-  student is never replaced, so they un-excuse in Canvas first. Changing one grade is a guard
+  student is never replaced, so they un-excuse in Canvas first. Canvas replaces the whole
+  assessment, so an entry over an existing one must name every criterion it holds, or the run is
+  refused naming what would be deleted. A group assignment that is not graded individually is
+  refused too, because Canvas would grade every member of the group. Changing one grade is a guard
   `put`. An entry with criteria and no grade on a scored student with no assessment is fine: it
   leaves the score alone. A score Canvas itself entered that predates the submission (missing
   work) is replaced without the flag, listed as `replaces_score`. `--keep-post-policy` leaves an automatic assignment automatic, and

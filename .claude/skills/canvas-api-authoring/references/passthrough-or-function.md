@@ -87,9 +87,10 @@ has to rescore every completed attempt of that question - a computation `run-pla
 because the set of attempts to rescore and each one's new score depend on live quiz data, not on a
 fixed step list. Each attempt's new score is read back at `?attempt=N`, because the assignment
 submission's history lags it - evidence a plain read-back does not reach. And the dry run's
-`plan_digest`, refused by `--expect-plan` if the attempts that would change are no longer exactly
-those, is a safety invariant across the whole job: the set of attempts approved must be the set of
-attempts actually rescored.
+`plan_digest` is a safety invariant across the whole job: the `--yes` run must pass it as
+`--expect-plan` and is refused unless the attempts that would change, their old and new points, and
+the answer key as it will be written are exactly what was approved. Every operation that takes a
+`--definition` binds its `--yes` run to its dry run the same way; a new one does too.
 
 ### A new guard verb
 
@@ -123,10 +124,10 @@ this file - run the CodeGraph query in `SKILL.md` for what exists now.
 | `student-attention` | joins analytics summaries with a name lookup for only the flagged students; transparent signals, not a risk score or a roster dump |
 | `prepare-submission-review` | resolves one submission, deduplicates files across attempts, downloads each through API Only, reports provenance and SHA-256 |
 | `download-assignment-submissions` | the same across one assignment, up to 500 files, with file/student/attempt provenance and no submission text |
-| `run-plan` | an ordered list of writes shown as one dry run and approved once; each step is its own audited, read-back write; a post may capture a field of what it created for later steps' `{name}` placeholders; stops at the first uncertain result and reports which steps ran; up to 50 steps |
-| `create-rubric` | converts a flat criteria list into Canvas's indexed shape and reads every criterion back; with `--assignment-id`, the same write attaches it to that assignment with "use this rubric for grading" off, proven by reading the assignment back |
-| `grade-with-rubric` | reads the live rubric, rejects criterion IDs absent from it, switches an automatic-posting assignment to manual posting through the guard's `post-policy` verb, then writes each student's criteria and comments - and the stated grade, when the entry carries one - as an individually audited write the guard proves criterion by criterion; up to 50 students; releasing the grades is the instructor's Post grades click, never the tool's |
-| `regrade-quiz-question` | rewrites a classic quiz question's answer key and rescores every completed attempt of that question: one write for the key, then one audited, individually read-back write per attempt, with the attempt's score read at ?attempt=N because the assignment submission's history lags it; the dry run prints a `plan_digest` and `--expect-plan DIGEST` on the `--yes` run refuses if the attempts that would change are no longer exactly those |
+| `run-plan` | an ordered list of writes shown as one dry run and approved once; each step is its own audited, read-back write; a post may capture a field of what it created for later steps' `{name}` placeholders; stops at the first uncertain result and reports which steps ran; up to 50 steps; the `--yes` run needs `--expect-plan` from the dry run's `plan_digest` |
+| `create-rubric` | converts a flat criteria list into Canvas's indexed shape and reads every criterion back; with `--assignment-id`, the same write attaches it to that assignment with "use this rubric for grading" off, proven by reading the assignment back; the `--yes` run needs `--expect-plan` from the dry run's `plan_digest` |
+| `grade-with-rubric` | reads the live rubric, rejects criterion IDs absent from it, switches an automatic-posting assignment to manual posting through the guard's `post-policy` verb, then writes each student's criteria and comments - and the stated grade, when the entry carries one - as an individually audited write the guard proves criterion by criterion; up to 50 students; releasing the grades is the instructor's Post grades click, never the tool's; the `--yes` run needs `--expect-plan` from the dry run's `plan_digest`, and it refuses a group assignment not graded individually and an entry that would drop a criterion from an existing assessment |
+| `regrade-quiz-question` | rewrites a classic quiz question's answer key and rescores every completed attempt of that question: one write for the key, then one audited, individually read-back write per attempt, with the attempt's score read at ?attempt=N because the assignment submission's history lags it; the dry run prints a `plan_digest`, and `--expect-plan DIGEST` on the `--yes` run refuses if the attempts (with their old and new points) or the answer key are no longer exactly those; once the key is written any later failure is exit 3 |
 
 ## What does not justify a function
 

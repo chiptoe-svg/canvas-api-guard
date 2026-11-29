@@ -2,6 +2,7 @@
 """Offline behavior tests for the optional Level 2 analysis program."""
 
 import copy
+import hashlib
 import importlib.util
 import io
 import json
@@ -182,7 +183,7 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertEqual(result["current_grade"],
                          {"workflow_state": "graded", "score": 5.0, "grade": "5",
                           "graded_at": "2026-09-08T11:44:18Z", "submitted_at": None, "late": None,
-                          "grade_matches_current_submission": None})
+                          "grade_matches_current_submission": None, "grader_id": None})
         self.assertIn("Already graded 5 at 2026-09-08T11:44:18Z", result["next_step"])
         self.assertIn("no grade has been written", result["next_step"])
 
@@ -610,6 +611,39 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertIn("verification", out.getvalue())     # the evidence is still shown
 
+    def test_a_write_the_guard_accepted_but_did_not_prove_is_uncertain_not_a_refusal(self):
+        """Exit 0 means the write was sent; 'not proven' and 'no evidence' are then exit 3."""
+        for stdout in ('{"verification": "failed"}\n', "not json\n", "{}\n"):
+            with self.subTest(stdout=stdout):
+                sent = mock.Mock(returncode=0, stdout=stdout, stderr="")
+                with mock.patch.object(operations.subprocess, "run", return_value=sent), \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    with self.assertRaises(operations.GuardUncertain):
+                        operations.guard_write("put", "courses/12/x", {"a": 1}, "yes")
+                    with mock.patch.object(operations, "definition_file", return_value=self.SURVEY_PLAN):
+                        with self.assertRaises(operations.GuardUncertain):    # the first step of a plan
+                            operations.run_plan(self.plan_args(dry_run=False))
+
+    def test_a_rubric_that_was_created_but_cannot_be_read_back_is_uncertain_not_a_refusal(self):
+        definition = {"title": "Lab", "criteria": [
+            {"description": "Craft", "points": 10,
+             "ratings": [{"description": "Complete", "points": 10}]}]}
+        for name, created, reads in (
+                ("no id returned", {"object": {}}, [{"object": {"id": 12}}]),
+                ("read-back refused", {"object": {"id": 7}},
+                 [{"object": {"id": 12}}, operations.OperationError("API Only guard failed: canvas returned 500")])):
+            with self.subTest(name):
+                args = Args()
+                args.definition, args.dry_run, args.yes = "unused", False, True
+                self.approve(operations.create_rubric, args, definition)
+                with mock.patch.object(operations, "definition_file", return_value=definition), \
+                        mock.patch.object(operations, "guard_get", side_effect=reads), \
+                        mock.patch.object(operations, "guard_write", return_value=created), \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    with self.assertRaises(operations.GuardUncertain) as caught:
+                        operations.create_rubric(args)
+                self.assertIn("rubric was created", str(caught.exception))
+
     def test_a_guard_failure_is_reported_as_its_last_line_only(self):
         """Under -o json the guard's confirmation preamble goes to stderr, so its own
         `canvas-api-guard:` line is the LAST one. Repeating all of stderr would print the
@@ -922,11 +956,54 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertIn("student 4", message)
         self.assertIn("rubric assessment (2 criteria)", message)
         self.assertIn("--replace-existing", message)
-        plan, result, calls = self.run_grade(self.args(definition=definition, replace=True), submissions=held)
+        restated = {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 9}, "_2": {"points": 6}}}]}
+        plan, result, calls = self.run_grade(self.args(definition=restated, replace=True), submissions=held)
         self.assertEqual(result["assessments_only"], 1)
         self.assertEqual(plan["grades"][0]["replaces"]["assessment"],
                          {"_1": {"points": 8.0, "comments": "Entered by hand."}, "_2": {"points": 6.0, "comments": None}})
-        self.assertEqual([c for c in calls if c[0] == "put"][-1][2], {"rubric_assessment": {"_1": {"points": 9}}})
+        self.assertEqual([c for c in calls if c[0] == "put"][-1][2],
+                         {"rubric_assessment": {"_1": {"points": 9}, "_2": {"points": 6}}})
+
+    def test_replacing_an_assessment_must_name_every_criterion_it_holds(self):
+        """Canvas replaces the WHOLE assessment (rubric_association.rb#assess builds it only from
+        the criteria sent), so an entry that omits one deletes its points and comments."""
+        definition = {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 9}}},
+                                 {"student_id": 5, "criteria": {"_1": {"points": 9}, "_2": {"points": 1}}},
+                                 {"student_id": 6, "criteria": {"_1": {"points": 9}}}]}
+        held = {4: self.submission(4, self.ASSESSED),                                  # holds _1 _2
+                5: self.submission(5, {"_1": {"points": 1.0}, "_2": {"points": 2.0}, "_3": {"points": 3.0}}),
+                6: self.submission(6)}                                                 # holds nothing
+        for phase in (False, True):
+            with self.subTest(dry_run=phase):
+                args = self.args(dry_run=phase, definition=definition, replace=True)
+                args.expect_plan = "0" * 64
+                with self.assertRaises(operations.OperationError) as caught:
+                    self.run_grade(args, submissions=held)
+                message = str(caught.exception)
+                self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+                self.assertIn("student 4 would lose _2", message)
+                self.assertIn("student 5 would lose _3", message)
+                self.assertNotIn("student 6", message)
+                self.assertIn("replaces the whole assessment", message)
+                self.assertEqual([c for c in self.calls if c[0] in ("put", "post-policy", "hide-grades")], [])
+
+    def test_a_group_assignment_graded_as_a_group_is_refused_before_any_write(self):
+        """Canvas applies a grade and an assessment to every member of the group unless the
+        assignment grades students individually (abstract_assignment.rb#grade_student,
+        rubric_association.rb#assess), and this tool only reads the named student's submission."""
+        for group in ({"group_category_id": 5}, {"group_category_id": 5, "grade_group_students_individually": False},
+                      {"group_category_id": 5, "grade_group_students_individually": None}):
+            with self.subTest(group=group):
+                with self.assertRaises(operations.OperationError) as caught:
+                    self.run_grade(self.args(dry_run=True), assignment=dict(self.ASSIGNMENT, **group))
+                self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+                self.assertIn("every member of the group", str(caught.exception))
+                self.assertEqual([c for c in self.calls if c[0] in ("put", "post-policy", "hide-grades")], [])
+        for allowed in ({"group_category_id": 5, "grade_group_students_individually": True},
+                        {"group_category_id": None, "grade_group_students_individually": False}, {}):
+            with self.subTest(allowed=allowed):
+                _, result, _ = self.run_grade(self.args(), assignment=dict(self.ASSIGNMENT, **allowed))
+                self.assertEqual(result["students_written"], 2)
 
     def test_every_protected_student_is_listed_in_one_refusal(self):
         definition = {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 9}}},
@@ -960,17 +1037,17 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertEqual([c for c in calls if c[0] == "put"][-1][2]["submission"], {"posted_grade": 14})
         self.assertEqual(result["grades_written"], 1)
 
-    def test_only_a_positive_integer_grader_is_a_person(self):
+    def test_only_a_null_or_non_positive_number_is_canvas_and_anything_else_fails_closed_as_a_person(self):
         definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
-        for grader in (True, "42", -17, None, 0):
-            with self.subTest(grader_id=grader):
+        for grader in (None, 0, -17, 0.0, -1.5):
+            with self.subTest(canvas=grader):
                 canvas = {4: dict(self.submission(4, score=0.0, matches=False), grader_id=grader)}
                 plan, result, _ = self.run_grade(self.args(definition=definition), submissions=canvas)
                 self.assertEqual(result["grades_written"], 1)
                 self.assertIn("Canvas entered it", plan["grades"][0]["replaces_score"]["why"])
                 self.assertNotIn("replaces", plan["grades"][0])
-        for person in (1, 77):
-            with self.subTest(grader_id=person):
+        for person in (1, 77, 7.0, "42", True, {"id": 7}, float("nan")):
+            with self.subTest(person=person):
                 with self.assertRaises(operations.OperationError):
                     self.run_grade(self.args(definition=definition),
                                    submissions={4: dict(self.submission(4, score=0.0, matches=False), grader_id=person)})
@@ -1030,15 +1107,30 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertIn("already has score 12.0", str(caught.exception))
 
     def test_a_persons_grade_before_a_resubmission_still_reads_as_already_graded_for_review(self):
+        """The state Canvas stores after a resubmission over a person's grade: workflow_state
+        submitted (abstract_assignment.rb submission_attributes), the grade no longer matching,
+        and the person's grader_id still on the score."""
         args = mock.Mock(course_id="12", student_id="34")
         args.assignment_id = "22"
-        submission = {"id": 99, "user_id": 34, "workflow_state": "graded", "score": 8.0, "grade": "8",
+        submission = {"id": 99, "user_id": 34, "workflow_state": "submitted", "score": 8.0, "grade": "8",
                       "graded_at": "2026-11-07T05:10:53Z", "grade_matches_current_submission": False,
                       "grader_id": 77, "attachments": [{"id": 7, "display_name": "essay.pdf"}]}
         with mock.patch.object(operations, "guard_get", side_effect=[{"object": {}}, {"object": submission}]), \
                 mock.patch.object(operations, "guard_download_attachment", return_value={"path": "/private/file"}):
             result = operations.prepare_submission_review(args)
         self.assertIn("Already graded 8 at 2026-11-07T05:10:53Z: ask the instructor", result["next_step"])
+        self.assertEqual(result["current_grade"]["grader_id"], 77)       # Codex can tell who entered it
+
+    def test_a_canvas_entered_zero_after_a_resubmission_is_still_to_be_reviewed(self):
+        args = mock.Mock(course_id="12", student_id="34")
+        args.assignment_id = "22"
+        submission = {"id": 99, "user_id": 34, "workflow_state": "submitted", "score": 0.0, "grade": "0",
+                      "graded_at": "2026-11-07T05:10:53Z", "grade_matches_current_submission": False,
+                      "grader_id": None, "attachments": [{"id": 7, "display_name": "essay.pdf"}]}
+        with mock.patch.object(operations, "guard_get", side_effect=[{"object": {}}, {"object": submission}]), \
+                mock.patch.object(operations, "guard_download_attachment", return_value={"path": "/private/file"}):
+            result = operations.prepare_submission_review(args)
+        self.assertNotIn("Already graded", result["next_step"])
 
     def test_a_stale_score_does_not_read_as_already_graded_for_review(self):
         args = mock.Mock(course_id="12", student_id="34")
@@ -1470,9 +1562,9 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
     def test_a_score_that_does_not_read_back_is_uncertain_and_stops_the_batch(self):
         with self.assertRaises(operations.GuardUncertain) as caught:
             self.run_regrade(scores=(6.0, 6.0))
-        self.assertEqual(str(caught.exception),
-                         "WRITE STATUS UNCERTAIN: submission 55 attempt 1 read back score 6.0, "
-                         "expected 8.0")
+        self.assertIn("WRITE STATUS UNCERTAIN: submission 55 attempt 1 read back score 6.0, "
+                      "expected 8.0", str(caught.exception))
+        self.assertIn("answer key was already rewritten", str(caught.exception))
         # Canvas can lag, so the read is retried a bounded number of times before that is said
         self.assertEqual(self.clock.sleep.call_count, operations.READ_BACK_READS - 1)
 
@@ -1502,10 +1594,10 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
 
         with mock.patch.object(operations, "regrade_plan", return_value=(
                 "5", "789", ["1003"], QUESTION,
-                [], [{"submission_id": 55, "attempt": 1, "new_points": 2.0, "expected_score": 8.0,
-                      "user_id": 34, "delta": 2.0},
-                     {"submission_id": 56, "attempt": 2, "new_points": 0.0, "expected_score": 6.0,
-                      "user_id": 35, "delta": -2.0}])), \
+                [], [{"submission_id": 55, "attempt": 1, "new_points": 2.0, "old_points": 0.0,
+                      "expected_score": 8.0, "user_id": 34, "delta": 2.0},
+                     {"submission_id": 56, "attempt": 2, "new_points": 0.0, "old_points": 2.0,
+                      "expected_score": 6.0, "user_id": 35, "delta": -2.0}])), \
                 mock.patch.object(operations, "guard_get"), \
                 mock.patch.object(operations, "verify_answer_key"), \
                 mock.patch.object(operations, "read_back_attempt"), \
@@ -1519,6 +1611,104 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
                 operations.regrade_quiz_question(args)
         self.assertIn("stopped after 1 of 2 attempts", str(caught.exception))
         self.assertIn("are not retried", str(caught.exception))
+
+    CHANGED = [{"submission_id": 55, "attempt": 1, "new_points": 2.0, "old_points": 0.0, "expected_score": 8.0,
+                "user_id": 34, "delta": 2.0},
+               {"submission_id": 56, "attempt": 2, "new_points": 0.0, "old_points": 2.0, "expected_score": 6.0,
+                "user_id": 35, "delta": -2.0}]
+
+    def regrade_with(self, write=None, verify=None, read_back=None, changed=None, dry_run=False):
+        """Run regrade_quiz_question over a fixed plan with the given failures; --yes is approved
+        from a dry run of the same plan first. Returns the output lines of the final run."""
+        changed = copy.deepcopy(changed or self.CHANGED)
+        with mock.patch.object(operations, "regrade_plan",
+                               side_effect=lambda args: ("5", "789", ["1003"], QUESTION, [], changed)), \
+                mock.patch.object(operations, "guard_get"), \
+                mock.patch.object(operations, "guard_write", return_value={"verification": "passed"}), \
+                mock.patch.object(operations, "verify_answer_key"), \
+                mock.patch.object(operations, "read_back_attempt"), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            operations.regrade_quiz_question(self.args())
+            digest = json.loads(out.getvalue().splitlines()[0])["plan_digest"]
+            if dry_run:
+                return digest
+            args = self.args(dry_run=False)
+            args.expect_plan = digest
+            with mock.patch.object(operations, "guard_write", side_effect=write or (lambda *a, **k: {"verification": "passed"})), \
+                    mock.patch.object(operations, "verify_answer_key", side_effect=verify), \
+                    mock.patch.object(operations, "read_back_attempt", side_effect=read_back):
+                operations.regrade_quiz_question(args)
+
+    def test_anything_that_fails_after_the_answer_key_was_written_is_uncertain_and_says_so(self):
+        """The key is the first write; from then on a plain refusal is not 'nothing was sent'."""
+        def refuse_first_attempt(verb, path, body, phase, extra=None):
+            if "/submissions/" in path:
+                raise operations.OperationError("API Only guard failed: canvas returned 422")
+            return {"verification": "passed"}
+        cases = {"the first attempt write is refused": dict(write=refuse_first_attempt),
+                 "the key read-back cannot be read": dict(
+                     verify=operations.OperationError("API Only guard failed: canvas returned 500")),
+                 "the key read-back disagrees": dict(
+                     verify=operations.GuardUncertain("WRITE STATUS UNCERTAIN: wrong key")),
+                 "the attempt read-back cannot be read": dict(
+                     read_back=operations.OperationError("API Only guard failed: canvas returned 500"))}
+        for name, failure in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(operations.GuardUncertain) as caught:
+                    self.regrade_with(**failure)
+                self.assertIn("answer key was already rewritten", str(caught.exception))
+                self.assertIn("0 of 2 attempts", str(caught.exception))
+
+    def test_a_refusal_in_a_dry_run_stays_an_ordinary_refusal(self):
+        with mock.patch.object(operations, "regrade_plan",
+                               return_value=("5", "789", ["1003"], QUESTION, [], copy.deepcopy(self.CHANGED))), \
+                mock.patch.object(operations, "guard_get"), \
+                mock.patch.object(operations, "guard_write",
+                                  side_effect=operations.OperationError("API Only guard failed: 422")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.regrade_quiz_question(self.args())
+        self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+
+    def test_the_digest_names_what_each_attempt_was_worth_when_it_was_approved(self):
+        """Between the dry run and --yes a TA may change an attempt's points for the question;
+        the approved deltas then differ from what --yes would do, so the digest must change."""
+        plain = self.regrade_with(dry_run=True)
+        moved = copy.deepcopy(self.CHANGED)
+        moved[1]["old_points"], moved[1]["delta"] = 1.5, -1.5
+        self.assertNotEqual(self.regrade_with(changed=moved, dry_run=True), plain)
+
+    def test_the_digest_ignores_row_order_and_dict_key_order_and_is_canonical_json(self):
+        plain = self.regrade_with(dry_run=True)
+        self.assertEqual(self.regrade_with(changed=list(reversed(self.CHANGED)), dry_run=True), plain)
+        shuffled = [dict(reversed(list(row.items()))) for row in self.CHANGED]
+        self.assertEqual(self.regrade_with(changed=shuffled, dry_run=True), plain)
+        # plan_digest itself: nested key order, the phase and whitespace never matter ...
+        one = {"operation": "x", "phase": "dry-run", "body": {"a": 1, "b": {"c": [1, 2], "d": "\u00e9"}}}
+        two = {"body": {"b": {"d": "\u00e9", "c": [1, 2]}, "a": 1}, "phase": "yes", "operation": "x"}
+        self.assertEqual(operations.plan_digest(one), operations.plan_digest(two))
+        # ... and the bytes hashed are sorted-key compact ASCII JSON, so a digest is reproducible
+        # by anyone holding the document (this value was computed outside the code under test)
+        self.assertEqual(operations.plan_digest(one),
+                         hashlib.sha256(b'{"body":{"a":1,"b":{"c":[1,2],"d":"\\u00e9"}},"operation":"x"}').hexdigest())
+        # a list is ordered: reordering it IS a different plan
+        self.assertNotEqual(operations.plan_digest({"steps": [1, 2]}), operations.plan_digest({"steps": [2, 1]}))
+
+    def test_only_the_full_lower_case_digest_binds(self):
+        digest = self.regrade_with(dry_run=True)
+        for name, given in (("a 12-character prefix", digest[:12]), ("upper case", digest.upper()),
+                            ("empty", ""), ("padded", " " + digest), ("one character short", digest[:-1])):
+            with self.subTest(name):
+                args = self.args(dry_run=False)
+                args.expect_plan = given
+                with self.assertRaises(operations.OperationError) as caught:
+                    operations.bind(args, digest)
+                self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+                if given == "":
+                    self.assertEqual(str(caught.exception), operations.NEEDS_PLAN)   # not "a different plan"
+        args = self.args(dry_run=False)
+        args.expect_plan = digest
+        operations.bind(args, digest)
 
     def test_the_operation_is_registered_and_takes_only_the_reviewed_write_flags(self):
         self.assertIs(operations.OPERATIONS["regrade-quiz-question"],
