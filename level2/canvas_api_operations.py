@@ -1889,7 +1889,8 @@ def reschedule_item(kind, item, plan, zone, now, bounds, dependent):
         if shift is not None:
             day += datetime.timedelta(days=shift)
         elif landing(day, ranges, days):
-            why.append("%s is on a holiday and its due date is not: change it by hand" % field)
+            why.append("%s is on a holiday and %s: change it by hand"
+                       % (field, "its due date is not" if anchor in at else "the item has no due date to move it by"))
         if old_times and minute in old_times:
             if day.isoweekday() % 7 in days:
                 at_time = new_times[old_times.index(minute)]
@@ -1902,7 +1903,10 @@ def reschedule_item(kind, item, plan, zone, now, bounds, dependent):
             why.append("%s: that local time does not exist on %s (the clocks change)" % (field, day))
         elif moved <= now:
             why.append("%s would move into the past" % field)
-        elif item.get("has_submitted_submissions") and field in ("due_at", "lock_at") and moved < when:
+        elif field in ("due_at", "lock_at") and moved.astimezone(zone).time() == datetime.time():
+            why.append("%s would be at midnight, which Canvas changes to 23:59" % field)
+        elif kind == "assignment" and item.get("has_submitted_submissions") is not False \
+                and field in ("due_at", "lock_at") and moved < when:
             why.append("%s has submissions, not moved earlier" % field)
         else:
             new[field] = moved
@@ -1914,7 +1918,7 @@ def reschedule_item(kind, item, plan, zone, now, bounds, dependent):
     due, lock, unlock = final.get("due_at"), final.get("lock_at"), final.get("unlock_at") or final.get("delayed_post_at")
     why += ["%s %s" % row for row in order_problems(due, unlock, lock)]
     if not due and unlock and lock and unlock > lock:
-        why.append("unlock_at opens after it closes")
+        why.append("%s opens after it closes" % ("delayed_post_at" if "delayed_post_at" in final else "unlock_at"))
     for name, value in dependent.items():
         why += ["%s is before the new %s" % (name, f) for f in ("due_at", "lock_at")
                 if f in new and instant(value) and instant(value) < new[f]]
@@ -1955,7 +1959,9 @@ def reschedule_plan(args):
             skips.append("topic has its own dates")
         if kind == "discussion_topic" and not isinstance(item.get("published"), bool):
             skips.append("published state not shown by Canvas")
-        if skips and (new or why):
+        if kind == "discussion_topic" and item.get("locked"):
+            skips.append("closed for comments: change its dates in Canvas")   # a date write reopens it
+        if skips and (new or why or OWN_DATES in skips):
             new, why = {}, skips                     # rule 1: skipped and flagged, whatever else the rules found
         name = item.get("name") or item.get("title")
         identity = {"type": kind, "id": item.get("id"), "name": name}
@@ -1976,7 +1982,9 @@ def reschedule_plan(args):
         raise OperationError("this would change %d objects and the limit is %d; a holiday-only run can be split by "
                              "holidays, but a time change over %d objects cannot and is refused"
                              % (len(steps), RESCHEDULE_LIMIT, RESCHEDULE_LIMIT))
-    if course.get("workflow_state") != "available":
+    if course.get("workflow_state") == "completed":
+        notifications = "course concluded: nobody is notified"
+    elif course.get("workflow_state") != "available":
         notifications = "course not published: nobody is notified"
     elif in_term(course, now):
         notifications = ("course published and in term: students get a due-date-changed notice for each of these "

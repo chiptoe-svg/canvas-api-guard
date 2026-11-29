@@ -3453,7 +3453,7 @@ class TestCourseRescheduleRules(unittest.TestCase):
             dated(3, unlock_at=ny("2027-03-16 08:00"))]))
         self.assertEqual(plan["steps"], [])
         self.assertEqual(sorted(row[1] for row in reasons(plan)), [1, 2, 3])
-        self.assertTrue(all("is on a holiday and its due date is not" in row[2] for row in reasons(plan)))
+        self.assertTrue(all("is on a holiday and " in row[2] for row in reasons(plan)))
 
     def test_a_flagged_date_stops_the_whole_item_and_every_reason_is_listed(self):
         plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-02-09 10:10"), unlock_at=ny("2027-03-16 10:10"),
@@ -3587,7 +3587,7 @@ class TestCourseRescheduleWholeItem(unittest.TestCase):
     def test_a_topic_that_would_open_after_it_closes_is_not_moved(self):
         plan = plan_for(reschedule_canvas(topics=[dated(1, "discussion_topic", delayed_post_at=ny("2027-02-09 10:10"),
                                                         lock_at=ny("2027-02-09 08:00"))]))
-        self.assertEqual((plan["steps"], reasons(plan)), ([], [("discussion_topic", 1, "unlock_at opens after it closes")]))
+        self.assertEqual((plan["steps"], reasons(plan)), ([], [("discussion_topic", 1, "delayed_post_at opens after it closes")]))
 
     def test_a_show_correct_answers_or_peer_review_date_before_the_new_due_date_stops_the_item(self):
         due = ny("2027-03-17 14:00")
@@ -3628,11 +3628,13 @@ class TestCourseRescheduleWrites(unittest.TestCase):
 
     def test_notifications_say_who_will_be_told_before_approval(self):
         assignments = [dated(1, due_at=self.DUE), dated(2, due_at=self.DUE, published=False),
-                       dated(3, unlock_at=ny("2027-03-30 08:00")), dated(4, due_at=ny("2027-02-09 10:10"))]
+                       dated(3, unlock_at=ny("2027-03-30 08:00")), dated(4, due_at=ny("2027-02-09 10:10")),
+                       dated(5, due_at=ny("2027-03-02 14:00"), unlock_at=ny("2027-02-09 10:10"))]    # unlock moves, due does not
         said = lambda **kw: plan_for(reschedule_canvas(assignments, **kw), now=at_ny("2027-02-01 12:00"))["notifications"]
         self.assertEqual(said(), "course published and in term: students get a due-date-changed notice for each of "
                                  "these 2 published assignments")
         self.assertEqual(said(workflow_state="unpublished"), "course not published: nobody is notified")
+        self.assertEqual(said(workflow_state="completed"), "course concluded: nobody is notified")
         past_term = plan_for(reschedule_canvas(assignments), now=at_ny("2027-06-01 12:00"))
         self.assertEqual(past_term["notifications"], "course published but not in term: Canvas sends no due-date notices")
 
@@ -3664,6 +3666,67 @@ class TestCourseRescheduleWrites(unittest.TestCase):
             "notes", "notifications", "counts", "steps", "plan_digest"]))
         self.assertEqual(plan["counts"], {"objects": 1, "dates": 1, "flagged": 0})
         self.assertEqual(plan["time_zone"]["name"], "America/New_York")
+
+
+class TestCourseRescheduleFixRound1(unittest.TestCase):
+    HOLIDAY = ny("2027-03-17 14:00")
+
+    def test_section_and_student_dates_are_always_flagged_even_when_the_base_dates_would_not_change(self):
+        own = "has section or student dates: change them in Assign To"
+        plan = plan_for(reschedule_canvas(
+            [dated(1, due_at=ny("2027-03-10 14:00"), all_dates=[{"base": True}, {"id": 5, "title": "Section 2", "due_at": self.HOLIDAY}]),
+             dated(2, only_visible_to_overrides=True, all_dates=[{"id": 6, "title": "Section 3", "due_at": self.HOLIDAY}])],
+            [dated(3, "quiz", due_at=ny("2027-02-09 14:00"),
+                   all_dates=[{"base": True}, {"id": 7, "title": "Section 2", "due_at": ny("2027-02-09 10:10")}])],
+            [dated(4, "discussion_topic", ungraded_discussion_overrides=[{"id": 1, "unlock_at": ny("2027-03-16 08:00")}])]))
+        self.assertEqual((plan["steps"], sorted(reasons(plan))),
+                         ([], [("assignment", 1, own), ("assignment", 2, own), ("discussion_topic", 4, own), ("quiz", 3, own)]))
+
+    def test_a_due_or_lock_time_a_holiday_move_would_put_at_midnight_is_flagged_not_written(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-17 00:00")),
+                                           dated(2, due_at=ny("2027-03-17 14:00"), lock_at=ny("2027-03-18 00:00")),
+                                           dated(3, unlock_at=ny("2027-03-17 00:00"), due_at=ny("2027-03-17 14:00"))]))
+        self.assertEqual(sorted(reasons(plan)), [
+            ("assignment", 1, "due_at would be at midnight, which Canvas changes to 23:59"),
+            ("assignment", 2, "lock_at would be at midnight, which Canvas changes to 23:59")])
+        self.assertEqual(sorted(local_moves(plan)), [("assignment", 3, "due_at"), ("assignment", 3, "unlock_at")])
+
+    def test_a_topic_closed_for_comments_is_skipped_and_flagged(self):
+        plan = plan_for(reschedule_canvas(topics=[
+            dated(1, "discussion_topic", lock_at=ny("2027-02-11 11:00"), locked=True),
+            dated(2, "discussion_topic", lock_at=ny("2027-02-11 11:00"), locked=False)]))
+        self.assertEqual(reasons(plan), [("discussion_topic", 1, "closed for comments: change its dates in Canvas")])
+        self.assertEqual(list(bodies(plan)), ["courses/12/discussion_topics/2"])
+
+    def test_work_with_submissions_may_not_have_its_lock_moved_earlier(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-23 14:00"), lock_at=ny("2027-03-23 11:00"),
+                                                 has_submitted_submissions=True)]), now=at_ny("2027-03-01 12:00"))
+        self.assertEqual((plan["steps"], reasons(plan)), ([], [("assignment", 1, "lock_at has submissions, not moved earlier")]))
+
+    def test_a_missing_submissions_field_is_treated_as_having_submissions(self):
+        gone = dated(1, due_at=ny("2027-03-23 10:10"))
+        del gone["has_submitted_submissions"]
+        plan = plan_for(reschedule_canvas([gone]), now=at_ny("2027-03-01 12:00"))
+        self.assertEqual(reasons(plan), [("assignment", 1, "due_at has submissions, not moved earlier")])
+
+    def test_a_lock_moved_past_a_dependent_date_is_flagged(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=self.HOLIDAY, lock_at=ny("2027-03-19 23:00"),
+                                                 peer_reviews_assign_at=ny("2027-03-24 08:00"))]))
+        self.assertEqual(reasons(plan), [("assignment", 1, "peer_reviews_assign_at is before the new lock_at")])
+
+    def test_a_past_due_date_on_a_past_holiday_does_not_move_the_items_future_dates(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=self.HOLIDAY, lock_at=ny("2027-03-30 23:00"))]),
+                        now=at_ny("2027-03-20 12:00"))
+        self.assertEqual((plan["steps"], plan["flagged"]), ([], []))
+
+    def test_the_new_quiz_note_appears_only_when_a_new_quiz_moves(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=self.HOLIDAY)]))
+        self.assertEqual(len(plan["steps"]), 1)
+        self.assertNotIn(operations.NEW_QUIZ_NOTE, plan["notes"])
+
+    def test_a_date_on_a_holiday_of_an_item_with_no_due_date_says_so(self):
+        plan = plan_for(reschedule_canvas(topics=[dated(1, "discussion_topic", delayed_post_at=ny("2027-03-16 08:00"))]))
+        self.assertIn("the item has no due date to move it by", plan["flagged"][0]["reason"])
 
 
 class TestCourseRescheduleYes(unittest.TestCase):

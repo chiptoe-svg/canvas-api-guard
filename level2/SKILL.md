@@ -184,7 +184,7 @@ nothing: fix the request and propose a new dry run.
   holidays or the new class time: its result's `next_step` and the next bullet are what to offer.
 - `course-reschedule` plans around holidays and a new class meeting time, on the dates Canvas holds:
   right after a copy, or mid-term for a snow day or a changed class time. Ask the instructor for the
-  holidays (from the academic calendar; `guard get courses/123/blackout_dates` may suggest some), the
+  holidays (from the academic calendar; `/usr/local/libexec/canvas_api_guard.py get courses/123/blackout_dates` may suggest some), the
   new meeting days (0 is Sunday) and start and end times, and the old class start and end if the
   time changed. The definition is `{"meetings": {"days": [2, 4], "start": "09:30", "end": "10:45"},
   "from_time": {"start": "10:10", "end": "11:00"}, "holidays": [{"start": "2027-03-15", "end":
@@ -192,7 +192,8 @@ nothing: fix the request and propose a new dry run.
   00:00. Dates already past are never touched. An item moves whole or not at all. Show the `moves`
   (local and UTC), and **always say what `flagged` and `notifications` say before asking for
   approval**: flagged items are not written and stay the instructor's to change by hand (section or
-  student dates, checkpoints, blueprint, closed grading periods, a date on a holiday alone); a
+  student dates, checkpoints, blueprint, closed grading periods, a topic closed for comments, a date
+  on a holiday alone); a
   published course in term emails students a due-date-changed notice for each moved published
   assignment. Announcements and calendar events are not changed or checked (`notes`). A course with
   course pacing is refused. At most 200 objects a run; split by holidays. After `--yes` read

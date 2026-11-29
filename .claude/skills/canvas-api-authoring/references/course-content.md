@@ -680,6 +680,11 @@ in the requesting user's zone (docs: https://canvas.instructure.com/doc/api/assi
   `override_assignment_dates`).
 - A due or lock time of exactly 00:00:00 is changed to 23:59:59, so a new time of midnight never
   reads back equal (source: `gems/canvas_time/lib/canvas_time.rb#fancy_midnight`).
+- A date write on a discussion topic that was closed for comments by hand (`locked` true)
+  unlocks it, because the date handling re-derives the lock from `lock_at` and the guard's
+  read-back cannot see `locked` (source:
+  `app/controllers/discussion_topics_controller.rb#process_future_date_parameters`). Skip such
+  topics. Source reading, not yet confirmed on a live instance.
 - Changing `due_at` on an assignment with `only_visible_to_overrides` true resets that flag
   unless the request resends it (source: `lib/api/v1/assignment.rb#handle_only_visible_to_overrides!`).
 - Students are emailed "due date changed" for each published assignment whose `due_at` changes,
@@ -690,5 +695,10 @@ in the requesting user's zone (docs: https://canvas.instructure.com/doc/api/assi
   https://canvas.instructure.com/doc/api/assignments.html).
 - A copy shifts `show_correct_answers_at` and `peer_reviews_assign_at`; a reschedule leaves them,
   so a due date moved past one would show answers or assign reviews early.
+
+**Holidays to suggest.** `GET /api/v1/courses/:course_id/blackout_dates` lists a course's
+blackout dates (docs: https://canvas.instructure.com/doc/api/blackout_dates.html). It is a read
+that may suggest holidays; `course-reschedule` never writes them. Whether it answers in a course
+without pacing is unconfirmed.
 
 **Source.** https://canvas.instructure.com/doc/api/assignments.html, fetched 2026-11-29

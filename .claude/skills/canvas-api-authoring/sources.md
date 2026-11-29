@@ -1437,3 +1437,8 @@ endpoints:
 params:
 - unlock_at
 - published
+
+### https://canvas.instructure.com/doc/api/blackout_dates.html
+fetched: 2026-11-29
+endpoints:
+- GET /api/v1/courses/:course_id/blackout_dates
