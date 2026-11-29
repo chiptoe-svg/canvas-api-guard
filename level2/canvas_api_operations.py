@@ -1783,6 +1783,256 @@ def copy_outcome(args, migration_id, body, dates, zone):
             "course_check": check_course(args.course_id, whole_days(dates["new_start"], dates["new_end"], zone))}
 
 
+# appointment-group: create, duplicate and edit a course's Scheduler groups. The slots are the
+# point of a group and the guard's read-back cannot see them, so the slots, `publish` and the
+# sign-up limits are proved here by one read of the group after the writes.
+UTC = datetime.timezone.utc
+AG_TEXT = ("title", "description", "location_name", "location_address")
+AG_MAX_SLOTS = 200
+AG_WHO_FIXED = ("who can sign up cannot be changed after creation (Canvas ignores it); duplicate the group "
+                "with a new `who` instead")
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def whole(value, label, low, nullable=False):
+    if value is None and nullable:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise OperationError("%s must be a whole number of at least %d%s"
+                             % (label, low, ", or null for no limit" if nullable else ""))
+    return value
+
+
+def ag_fields(values, label):
+    """The group's own settings, each checked. null on a limit means unlimited."""
+    out = {}
+    for key, value in values.items():
+        if key in AG_TEXT:
+            out[key] = text(value, "%s %s" % (label, key))
+        elif key in ("participants_per_appointment", "max_appointments_per_participant"):
+            out[key] = whole(value, "%s %s" % (label, key), 1, True)
+        elif key == "min_appointments_per_participant":
+            out[key] = whole(value, "%s %s" % (label, key), 0)
+        elif key == "participant_visibility" and value in ("private", "protected"):
+            out[key] = value
+        else:
+            raise OperationError("%s: %s is not a setting this can change (participant_visibility is private "
+                                 "or protected)" % (label, key))
+    return out
+
+
+def ag_limits_agree(limits):
+    low, high = limits.get("min_appointments_per_participant"), limits.get("max_appointments_per_participant")
+    if low is not None and high is not None and low > high:
+        raise OperationError("min_appointments_per_participant (%d) is more than max_appointments_per_participant (%d)"
+                             % (low, high))
+
+
+def ag_who(value, course_id):
+    """(sub_context_codes, who in words, participant_type), every id checked against course N."""
+    if value is None:
+        return [], "everyone in the course", "User"
+    who = exact_object(value, (), ("sections", "group_category_id"))
+    if len(who) != 1:
+        raise OperationError("who needs exactly one of sections or group_category_id, never both")
+    if "sections" in who:
+        ids = who["sections"]
+        if not isinstance(ids, list) or not ids:
+            raise OperationError("who.sections must be a non-empty list of section IDs")
+        ids = sorted(set(whole(item, "a section ID", 1) for item in ids))
+        found = {item.get("id"): item for item in all_items("courses/%s/sections?per_page=100" % course_id)}
+        missing = [item for item in ids if item not in found]
+        if missing:
+            raise OperationError("section(s) %s are not sections of course %s" % (", ".join(map(str, missing)), course_id))
+        return (["course_section_%d" % item for item in ids],
+                "Sections: " + ", ".join(str(found[item].get("name")) for item in ids), "User")
+    category_id = whole(who["group_category_id"], "who.group_category_id", 1)
+    category = guard_get("group_categories/%d" % category_id).get("object") or {}
+    if str(category.get("course_id")) != str(course_id):
+        raise OperationError("group set %d is not a group set of course %s" % (category_id, course_id))
+    return (["group_category_%d" % category_id],
+            "Group set: %s (groups sign up)" % category.get("name"), "Group")
+
+
+def ag_group_who(group):
+    """A group's `who` in the definition's own words, from the sub_context_codes Canvas returned."""
+    codes = group.get("sub_context_codes") or []
+    if all(re.fullmatch(r"course_section_\d+", str(code)) for code in codes):
+        return {"sections": [int(code.rsplit("_", 1)[1]) for code in codes]} if codes else None
+    if len(codes) == 1 and re.fullmatch(r"group_category_\d+", str(codes[0])):
+        return {"group_category_id": int(codes[0].rsplit("_", 1)[1])}
+    raise OperationError("group %s has sign-up rules this cannot copy or describe: %s" % (group.get("id"), codes))
+
+
+def ag_instant(naive, zone, label):
+    """A wall-clock time in the instructor's zone as a UTC instant; one a daylight-saving change
+    skips or repeats is refused, because the instant would be a guess."""
+    early, late = naive.replace(tzinfo=zone, fold=0), naive.replace(tzinfo=zone, fold=1)
+    if early.utcoffset() != late.utcoffset():
+        raise OperationError("%s (%s) does not exist or happens twice on a daylight-saving change; choose "
+                             "another time" % (label, naive.strftime("%Y-%m-%d %H:%M")))
+    return early.astimezone(UTC)
+
+
+def ag_clock(value, label):
+    match = re.fullmatch(r"(\d\d):(\d\d)", value) if isinstance(value, str) else None
+    if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+        raise OperationError("%s must be a time written HH:MM" % label)
+    return datetime.time(int(match.group(1)), int(match.group(2)))
+
+
+def ag_slots(items, zone):
+    """Blocks and single slots as (start, end) UTC pairs. {date, from, to, minutes}: the block is cut
+    into consecutive slots and must divide exactly; without minutes it is one slot."""
+    if not isinstance(items, list) or not items:
+        raise OperationError("slots must be a non-empty list")
+    slots = []
+    for number_, item in enumerate(items, 1):
+        item = exact_object(item, ("date", "from", "to"), ("minutes",))
+        day = local_day(item["date"], "slot %d date" % number_)
+        start, end = (ag_instant(datetime.datetime.combine(day, ag_clock(item[key], "slot %d %s" % (number_, key))),
+                                 zone, "slot %d %s" % (number_, key)) for key in ("from", "to"))
+        if end <= start:
+            raise OperationError("slot %d: `to` must be after `from`" % number_)
+        if "minutes" not in item:
+            slots.append((start, end))
+            continue
+        step = datetime.timedelta(minutes=whole(item["minutes"], "slot %d minutes" % number_, 1))
+        if (end - start) % step:
+            raise OperationError("slot %d: %s to %s is not a whole number of %d-minute slots"
+                                 % (number_, item["from"], item["to"], item["minutes"]))
+        slots += [(start + step * index, start + step * (index + 1)) for index in range((end - start) // step)]
+    return slots
+
+
+def ag_when(slot, zone):
+    start, end = slot[0].astimezone(zone), slot[1].astimezone(zone)
+    return "%s %s-%s" % (DAYS[start.weekday()], start.strftime("%Y-%m-%d %H:%M"), end.strftime("%H:%M"))
+
+
+def ag_valid(slots, now, zone):
+    """Sorted slots, refused whole if any is empty, starts at or before now, or overlaps another."""
+    slots = sorted(slots)
+    if any(end <= start for start, end in slots):
+        raise OperationError("a slot has no length")
+    past = [ag_when(slot, zone) for slot in slots if slot[0] <= now]
+    if past:
+        raise OperationError("slots at or before now are refused (%d): %s" % (len(past), ", ".join(past[:10])))
+    for first, second in zip(slots, slots[1:]):
+        if second[0] < first[1]:
+            raise OperationError("slots overlap: %s and %s" % (ag_when(first, zone), ag_when(second, zone)))
+    if len(slots) > AG_MAX_SLOTS:
+        raise OperationError("a group is limited to %d slots; this has %d" % (AG_MAX_SLOTS, len(slots)))
+    return slots
+
+
+def ag_group(group_id, course_id):
+    """A group of course N alone, as Canvas shows it, and its slots with their bookings."""
+    group = guard_get("appointment_groups/%s" % group_id).get("object") or {}
+    if group.get("context_codes") != ["course_%s" % course_id]:
+        raise OperationError("appointment group %s is not a group of course %s alone (its calendars: %s)"
+                             % (group_id, course_id, group.get("context_codes")))
+    if group.get("workflow_state") not in ("pending", "active"):
+        raise OperationError("appointment group %s is %r" % (group_id, group.get("workflow_state")))
+    if not isinstance(group.get("appointments"), list):
+        raise OperationError("Canvas did not return the slots of appointment group %s" % group_id)
+    slots = []
+    for row in group["appointments"]:
+        start, end = instant(row.get("start_at")), instant(row.get("end_at"))
+        if start is None or end is None or not isinstance(row.get("id"), int):
+            raise OperationError("Canvas returned a slot this cannot read: %.100s" % json.dumps(row, default=str))
+        slots.append({"id": row["id"], "start": start.astimezone(UTC), "end": end.astimezone(UTC),
+                      "reserved": number(row.get("child_events_count")), "limit": row.get("participants_per_appointment")})
+    return group, sorted(slots, key=lambda row: (row["start"], row["id"]))
+
+
+def ag_create(value, course_id, zone, now):
+    """A new group: the critical fields are required, so the instructor decides them, never a default."""
+    create = exact_object(value, ("title", "participants_per_appointment", "max_appointments_per_participant",
+                                  "slots", "publish"),
+                          ("who", "description", "location_name", "location_address",
+                           "min_appointments_per_participant", "participant_visibility"))
+    if not isinstance(create["publish"], bool):
+        raise OperationError("publish must be true or false")
+    fields = ag_fields({key: item for key, item in create.items() if key not in ("who", "slots", "publish")}, "create")
+    fields.setdefault("participant_visibility", "private")
+    ag_limits_agree(fields)
+    return {"fields": fields, "who": ag_who(create.get("who"), course_id), "group": None, "warnings": [],
+            "slots": ag_valid(ag_slots(create["slots"], zone), now, zone), "publish": create["publish"]}
+
+
+def ag_duplicate(value, course_id, zone, now):
+    """A copy of a group of this course, every slot moved by whole local days; bookings and per-slot
+    limits are not carried (the latter are named in warnings)."""
+    dup = exact_object(value, ("source_id", "shift_days"), ("title", "who", "publish"))
+    days, publish = whole(dup["shift_days"], "shift_days", -10 ** 5), dup.get("publish", False)
+    if not isinstance(publish, bool):
+        raise OperationError("publish must be true or false")
+    group, existing = ag_group(whole(dup["source_id"], "source_id", 1), course_id)
+    fields = {key: group[key] for key in AG_TEXT + ("participants_per_appointment", "min_appointments_per_participant",
+              "max_appointments_per_participant") if group.get(key) not in (None, "")}
+    fields["participant_visibility"] = group.get("participant_visibility") or "private"
+    fields["title"] = dup.get("title", fields.get("title"))
+    fields = ag_fields(fields, "source")
+    ag_limits_agree(fields)
+    shift = datetime.timedelta(days=days)
+    slots = [tuple(ag_instant(moment.astimezone(zone).replace(tzinfo=None) + shift, zone, "a shifted slot")
+                   for moment in (row["start"], row["end"])) for row in existing]
+    own = ["slot %s had its own limit %s; the copy uses the group limit"
+           % (ag_when((row["start"], row["end"]), zone), row["limit"] if row["limit"] is not None else "none")
+           for row in existing if row["limit"] != group.get("participants_per_appointment")]
+    who = ag_who(dup["who"] if "who" in dup else ag_group_who(group), course_id)
+    return {"fields": fields, "who": who, "group": (group, existing), "warnings": own,
+            "slots": ag_valid(slots, now, zone), "publish": publish}
+
+
+def ag_edit(value, course_id, zone, now):
+    """Changes to one group: settings, slots to add, slots to remove, publishing. Slots are never moved."""
+    edit = exact_object(value, ("id",), ("set", "add_slots", "remove_slots", "cancel_reason", "publish",
+                                         "who", "sub_context_codes", "context_codes"))
+    changes = edit.get("set", {})
+    if not isinstance(changes, dict):
+        raise OperationError("set must be a JSON object")
+    if {"who", "sub_context_codes", "context_codes"} & (set(edit) | set(changes)):
+        raise OperationError(AG_WHO_FIXED)
+    fields = ag_fields(changes, "set")
+    group, existing = ag_group(whole(edit["id"], "edit id", 1), course_id)
+    limits = dict({key: group.get(key) for key in ("min_appointments_per_participant",
+                                                  "max_appointments_per_participant")}, **fields)
+    ag_limits_agree(limits)
+    adds = ag_valid(ag_slots(edit["add_slots"], zone), now, zone) if "add_slots" in edit else []
+    removing = edit.get("remove_slots", [])
+    if not isinstance(removing, list) or len(set(removing)) != len(removing):
+        raise OperationError("remove_slots must be a list of distinct slot IDs")
+    known = {row["id"]: row for row in existing}
+    unknown = [item for item in removing if item not in known]
+    if unknown:
+        raise OperationError("slot(s) %s are not slots of group %s" % (", ".join(map(str, unknown)), group["id"]))
+    booked = sum(known[item]["reserved"] for item in removing)
+    reason = text(edit["cancel_reason"], "cancel_reason") if "cancel_reason" in edit else None
+    if booked and not reason:
+        raise OperationError("removing slot(s) with %d booking(s) needs cancel_reason: Canvas tells those "
+                             "students, with that reason" % booked)
+    publish = edit.get("publish")
+    if publish is not None and not isinstance(publish, bool):
+        raise OperationError("publish must be true or false")
+    if publish is False and group["workflow_state"] == "active":
+        raise OperationError("group %s is published, and Canvas cannot unpublish a group" % group["id"])
+    warnings = []
+    if publish and group["workflow_state"] == "active":
+        warnings.append("group %s is already published; no publish write is sent" % group["id"])
+    top = fields.get("participants_per_appointment")
+    for row in existing:
+        if top is not None and row["reserved"] > top:
+            warnings.append("slot %s has %d booked, above the new limit %d; nobody is removed, new sign-ups are refused"
+                            % (ag_when((row["start"], row["end"]), zone), row["reserved"], top))
+    if not (fields or adds or removing or (publish and group["workflow_state"] == "pending")):
+        raise OperationError("the edit changes nothing")
+    return {"fields": fields, "who": ag_who(ag_group_who(group), course_id), "group": (group, existing),
+            "warnings": warnings, "adds": adds, "removing": removing, "reason": reason,
+            "publish": bool(publish) and group["workflow_state"] == "pending"}
+
+
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
