@@ -37,16 +37,21 @@ Each item below was confirmed only from Canvas source or docs, or modelled in a 
 22. A content-migration list shows unfinished imports (`pre_processing`, `waiting_for_select`, `running`). A stuck one blocks the copy with the Settings > Import Course Content message.
 23. `course-copy --yes` on a course large enough to take several minutes survives a real Codex session's command handling (unified exec), and its final `course_check` reaches the instructor.
 
----
+**course-reschedule.**
+24. A date PUT on an unpublished ungraded discussion that also sends `"published": false` leaves it unpublished, and the delayed-post job Canvas schedules does not publish it later.
+25. A date write on a discussion closed for comments by hand (`locked: true`) reopens it. That confirms the skip is needed.
+26. An assignment PUT with only base dates reads back base dates. A due or lock time never lands on local 00:00; one that would is flagged.
+27. In a published course, students get a "due date changed" notice for each moved published assignment, matching the dry run's `notifications`.
+28. A 200-step run completes within a Codex command's time, and a stop at an uncertain step reports which steps ran.
 
-# Re-review: cleanup round c62d171..f18602d
+**appointment-group.**
+29. A create limited to two sections: the guard's POST evidence carries the new group's `id`, and `sub_context_codes` come back in the order sent.
+30. Publishing as the last step makes the group `active` and notifies eligible students. A pending group notifies nobody.
+31. An edit that removes a booked slot (with `cancel_reason` in the DELETE body) and adds a new one: the booked student gets the reason, and the slot reads back `deleted`.
+32. A duplicate with `shift_days` across a daylight-saving date keeps local slot times.
+33. A group-set create: groups sign up (`participant_type: Group`).
 
-Scratch work, same folder as before:
-- `wt2/` is a fresh clone at f18602d.
-- `out_grade_wt*.txt`, `out_rest_wt*.txt` and `full_wt*.json` hold the harness output before (`wt`, c62d171) and after (`wt2`).
-- `t_full.py` is a new, richer scenario. It covers:
-  - an unpublished assignment with no points, which opens after it is due and closes before it is due;
-  - a section that closes before it is due, and an `all_dates_count` larger than the dates Canvas listed;
-  - an assignment outside the term, and explicit term flags;
-  - a missing `--term-end`;
-  - course-copy with `day_substitutions` and `into_nonempty`, through both the dry run and `--yes`;
+**class-outlook prep.**
+34. On a course using modules by week, `covering` names the right module today and this week. A course without modules falls back to calendar events, then `syllabus_has_text`.
+35. `get "courses/N?include[]=syllabus_body" --fields syllabus_body` returns the syllabus.
+36. Section-specific calendar events appear once, Scheduler slots do not appear, and a hidden Quizzes tab gives `not_available`, not a dropped course.

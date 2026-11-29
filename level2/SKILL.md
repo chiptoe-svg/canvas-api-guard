@@ -1,6 +1,6 @@
 ---
 name: canvas-api-operations
-description: Named Canvas operations - today's or this week's class outlook, a course date check, copying a course into a new term, creating or editing Scheduler appointment groups (office hours, presentation slots), rubric create and rubric grading, quiz question regrade, building anything that takes several writes (one approval), submission review and download, students needing attention. Use one whenever it fits; use the API Only guard for everything else.
+description: Named Canvas operations - today's or this week's class outlook, a course date check, copying a course into a new term, moving its dates around holidays and a new class time, creating or editing Scheduler appointment groups (office hours, presentation slots), rubric create and rubric grading, quiz question regrade, building anything that takes several writes (one approval), submission review and download, students needing attention. Use one whenever it fits; use the API Only guard for everything else.
 ---
 
 # Canvas specialized operations
@@ -211,7 +211,6 @@ nothing: fix the request and propose a new dry run.
   course pacing is refused. At most 200 objects a run; split by holidays. After `--yes` read
   `course_check` ("check not run" is not a failed reschedule). Exit 3 means some PUTs were sent:
   read the objects back and ask; never run it again.
-
 - `appointment-group` creates, duplicates or edits a Scheduler group (office hours, presentation
   slots) on ONE course's calendar. **Ask the instructor every time, and never fill in a default:
   which course and who can sign up (everyone in it, named sections, or a group set, where groups

@@ -2577,10 +2577,6 @@ def local_instant(day, at, zone):
     return when if when.astimezone(zone).time() == at else None
 
 
-def utc_text(when):
-    return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
 def reschedule_item(kind, item, plan, zone, now, bounds, dependent):
     """(the new instant of each date this run would write, the reasons it must not be written, the
     rule that moves it), by
