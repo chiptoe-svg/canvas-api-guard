@@ -3662,6 +3662,80 @@ class TestCourseRescheduleWrites(unittest.TestCase):
         self.assertEqual(plan["time_zone"]["name"], "America/New_York")
 
 
+class TestCourseRescheduleYes(unittest.TestCase):
+    DUE = ny("2027-03-17 14:00")
+
+    def approved(self, canvas, **kw):
+        plan = plan_for(canvas)
+        return run_reschedule(canvas, yes=True, expect=plan["plan_digest"], **kw)
+
+    def test_each_step_is_one_put_in_order_then_the_term_is_checked(self):
+        canvas = reschedule_canvas([dated(1, due_at=self.DUE), dated(2, due_at=ny("2027-03-18 14:00"))])
+        plan, sent, result = self.approved(canvas)
+        self.assertEqual([c[0][:2] for c in sent.call_args_list],
+                         [("put", "courses/12/assignments/1"), ("put", "courses/12/assignments/2")])
+        self.assertEqual({c[0][3] for c in sent.call_args_list}, {"yes"})
+        self.assertEqual((result["steps_written"], result["steps_total"]), (2, 2))
+        self.assertEqual(result["course_check"]["counts"]["assignments"], 0)       # the fake holds no such list
+        self.assertEqual(plan["phase"], "yes")
+
+    def test_yes_without_the_digest_or_with_another_is_refused_before_any_write(self):
+        canvas = reschedule_canvas([dated(1, due_at=self.DUE)])
+        for expect, message in ((None, "--yes is refused without it"), ("0" * 64, "not the plan that was approved")):
+            with self.subTest(expect=expect), self.assertRaises(operations.OperationError) as caught:
+                sent = run_reschedule(canvas, yes=True, expect=expect)[1]
+            self.assertIn(message, str(caught.exception))
+
+    def test_canvas_changing_after_the_dry_run_is_refused_with_nothing_sent(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=self.DUE)]))
+        for changed in (reschedule_canvas([dated(1, due_at=self.DUE, all_dates=[{"base": True}, {"id": 1}])]),
+                        reschedule_canvas([dated(1, due_at=self.DUE)], workflow_state="unpublished")):
+            with mock.patch.object(operations, "guard_write") as sent, self.assertRaises(operations.OperationError) as caught:
+                run_reschedule(changed, yes=True, expect=plan["plan_digest"], write=sent)
+            self.assertIn("not the plan that was approved", str(caught.exception))
+            sent.assert_not_called()
+
+    def test_it_stops_at_the_first_uncertain_write_and_never_retries(self):
+        def write(verb, path, body, phase, extra=None):
+            if path.endswith("/2"):
+                raise operations.GuardUncertain("WRITE STATUS UNCERTAIN: read-back mismatch")
+            return {"verification": "passed"}
+        canvas = reschedule_canvas([dated(n, due_at=self.DUE) for n in (1, 2, 3)])
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            self.approved(canvas, write=write)
+        self.assertIn("stopped after 1 of 3 steps", str(caught.exception))
+
+    def test_the_uncertain_write_is_attempted_once(self):
+        calls = []
+        def write(verb, path, body, phase, extra=None):
+            calls.append(path)
+            raise operations.GuardUncertain("WRITE STATUS UNCERTAIN")
+        with self.assertRaises(operations.GuardUncertain):
+            self.approved(reschedule_canvas([dated(n, due_at=self.DUE) for n in (1, 2)]), write=write)
+        self.assertEqual(calls, ["courses/12/assignments/1"])
+
+    def test_a_refused_first_write_is_an_ordinary_refusal_exit_2_and_an_unproved_one_exit_3(self):
+        canvas = reschedule_canvas([dated(1, due_at=self.DUE)])
+        digest = plan_for(canvas)["plan_digest"]
+        argv = ["course-reschedule", "--course-id", "12", "--definition", "r.json", "--yes", "--expect-plan", digest]
+        for error, code in ((operations.OperationError("API Only guard failed: 403"), 2),
+                            (operations.GuardUncertain("WRITE STATUS UNCERTAIN"), 3)):
+            with self.subTest(code=code), mock.patch.object(operations, "definition_file", return_value=dict(RESCHEDULE)), \
+                    mock.patch.object(operations, "guard_get", side_effect=canvas), \
+                    mock.patch.object(operations, "utcnow", return_value=BEFORE_TERM), \
+                    mock.patch.object(operations, "guard_write", side_effect=error), \
+                    mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(operations.main(argv), code)
+
+    def test_a_check_that_cannot_run_is_reported_and_the_reschedule_is_not_failed(self):
+        canvas = reschedule_canvas([dated(1, due_at=self.DUE)])
+        canvas.rows[operations.CHECK_READS[3][1] % 12] = operations.OperationError("API Only guard failed: timeout")
+        _, sent, result = self.approved(canvas)
+        self.assertEqual(sent.call_count, 1)
+        self.assertEqual(result["steps_written"], 1)
+        self.assertEqual(result["course_check"], "check not run: API Only guard failed: timeout")
+
+
 class TestCourseRescheduleThroughTheRealGuard(GuardTestCase):
     """Every PUT the operation plans must be one the real guard can prove from the read-back it makes:
     a write that always exited 3 would stop a run on its first correct step."""

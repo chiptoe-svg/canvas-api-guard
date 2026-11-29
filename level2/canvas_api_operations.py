@@ -1991,12 +1991,20 @@ def reschedule_plan(args):
 
 
 def course_reschedule(args):
-    """One PUT per changed object, shown first and bound to the dry run."""
+    """One PUT per changed object, shown first, bound to the dry run, then checked against the term."""
     document, bounds = reschedule_plan(args)
     digest = plan_digest(document)
     bind(args, digest)
     print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
-    return None
+    if operation_phase(args) == "dry-run":
+        return None
+    done, _ = run_steps(document["steps"], "yes")
+    try:
+        check = check_course(args.course_id, bounds)
+    except Exception as err:                 # the writes are proved; a check that cannot run is not a failed reschedule
+        check = "check not run: %s" % err
+    return {"operation": "course-reschedule", "phase": "yes", "steps_written": len(done),
+            "steps_total": len(document["steps"]), "course_check": check}
 
 
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
