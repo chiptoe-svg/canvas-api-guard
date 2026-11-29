@@ -185,7 +185,8 @@ names the dry run the instructor read, and nothing else.
   instructor's to fix. If Canvas reports the dates were not shifted, that is exit 3. Exit 3 means
   the copy was sent: never run it again; the message names the copy and says to look under
   Settings > Import Course Content. If it says the copy is still running, run `course-check`
-  once Canvas shows it finished.
+  once Canvas shows it finished. On a Canvas not set to English an unshifted-dates warning may
+  not be recognised, but `course_check` still lists the dates.
 
 Put the requested content in one reviewed local JSON definition file; it is data, never code.
 Show the instructor the exact dry-run plan. Only after they approve it, rerun that same command

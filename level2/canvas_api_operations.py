@@ -1426,7 +1426,11 @@ def date_problems(kind, obj, start, end):
     rows, early = [], start + datetime.timedelta(days=14)
     if kind == "quizzes" and obj.get("assignment_id"):
         return rows                    # a graded quiz's dates are its assignment's, checked there
-    for dates in [dict(obj, **d) if d.get("base") else d for d in obj.get("all_dates") or []] or [obj]:
+    listed = obj.get("all_dates") or []
+    entries = [dict(obj, **d) if d.get("base") else d for d in listed]
+    if not any(d.get("base") for d in listed):   # no base entry: the object's own dates, e.g. peer reviews
+        entries.insert(0, obj)
+    for dates in entries:
         label = "" if dates is obj or dates.get("base") else " (%s)" % dates.get("title")
         at = {field: instant(dates.get(field)) for field in DATE_FIELDS if instant(dates.get(field))}
         due = at.get("due_at")
@@ -1466,7 +1470,9 @@ def course_check(args):
 COPY_EMPTY = ("assignments", "quizzes", "discussion_topics", "pages", "modules")
 WEEKDAYS = set("0123456")      # Canvas's day numbers, 0 is Sunday
 SOURCE_ASSIGNMENTS = "courses/%s/assignments?include[]=all_dates&override_assignment_dates=false&per_page=100"
-UNFINISHED = "an import or copy is already under way in course %s (%s); wait for it and run course-check, or check Settings > Import Course Content"
+UNFINISHED = ("an import or copy into course %s has not finished (%s), and a copy now could land beside it; Canvas has "
+              "no API to cancel an import, so if it has been stuck for a long time check it under Settings > Import "
+              "Course Content, or ask Canvas support to clear it")
 OVERRIDES_UNKNOWN = ("override information is not visible from the source course; check each assignment's Assign "
                      "To before the term")
 OVERRIDES_HEADING = ("Canvas does not copy section or student due dates: these assignments have them "

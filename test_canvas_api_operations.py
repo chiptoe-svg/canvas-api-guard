@@ -2152,6 +2152,12 @@ class TestCourseCheck(unittest.TestCase):
             {"base": True, "title": "Everyone else", "due_at": "2026-12-10T04:59:00Z"}])]))
         self.assertEqual(found(report), [("assignments", "due_at", "outside the term")])
 
+    def test_an_assignment_with_only_section_dates_still_has_its_own_dates_checked(self):
+        # Canvas lists no base entry for an assignment visible only to its overrides
+        report = checked(CheckCanvas(assignments=[assignment(2, None, peer_reviews_assign_at="2027-06-01T04:59:00Z",
+                                                             all_dates=[{"title": "Section 001", "due_at": "2027-02-01T04:59:00Z"}])]))
+        self.assertEqual(found(report), [("assignments", "peer_reviews_assign_at", "outside the term")])
+
     def test_assignments_are_read_with_their_base_dates_not_the_teachers_overridden_view(self):
         self.assertIn("override_assignment_dates=false", operations.CHECK_READS[0][1])
         self.assertIn("include[]=all_dates", operations.CHECK_READS[0][1])
@@ -2407,6 +2413,17 @@ class TestCourseCopyPlan(unittest.TestCase):
                     run_copy(canvas, dict(COPY, into_nonempty=True))
             write.assert_not_called()
             self.assertIn("61 (%s) is %r" % (kind, state), str(caught.exception))
+
+    def test_a_blocking_import_names_the_way_out_and_never_says_wait(self):
+        canvas = copy_canvas(**{"courses/12/content_migrations?per_page=100": {"items": [
+            {"id": 61, "migration_type": "zip_file_importer", "workflow_state": "waiting_for_select"}], "next": None}})
+        with self.assertRaises(operations.OperationError) as caught:
+            run_copy(canvas)
+        message = str(caught.exception)
+        for words in ("61 (zip_file_importer) is 'waiting_for_select'", "Settings > Import Course Content",
+                      "ask Canvas support to clear it", "no API to cancel"):
+            self.assertIn(words, message)
+        self.assertNotIn("wait for", message)
 
     def test_a_completed_earlier_copy_counts_as_content_and_is_in_the_digest(self):
         earlier = {"courses/12/content_migrations?per_page=100": {"items": [
