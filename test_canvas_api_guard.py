@@ -4511,12 +4511,46 @@ class TestGuard125(GuardTestCase):
         body = {"assignment": {"description": self.CSS + "<p>Hi</p>"}}
         self.assertEqual(self.write(path, body, "description", self.CSS + "<p>Hi</p>")[0], 0)
         self.assertEqual(self.write(path, body, "description", self.CSS * 2 + "<p>Hi</p>")[0], 3)
-        own = '<link rel="icon" href="https://x/a.ico"><p>Hi</p>'      # stripping would make these equal
-        body = {"assignment": {"description": own}}
-        self.assertEqual(self.write(path, body, "description", self.CSS + own)[0], 3)
-        own = "<p>Hi</p>" + '<script src="https://x/own.js"></script>'
-        body = {"assignment": {"description": own}}
-        self.assertEqual(self.write(path, body, "description", own + self.JS)[0], 3)
+
+    def test_only_rich_text_fields_are_stripped(self):
+        self.assertIs(guard.matches("Team A", self.CSS + "Team A", "name"), False)
+        self.assertIs(guard.matches("Team A", self.CSS + "Team A"), False)
+        self.assertIs(guard.matches("<p>Hi</p>", self.CSS + "<p>Hi</p>", "description"), True)
+        code, _ = self.write("courses/1/group_categories", {"name": "Team A"}, "name", self.CSS + "Team A")
+        self.assertEqual(code, 3)
+        for field in ("description", "message", "body", "question_text", "syllabus_body", "html",
+                      "correct_comments_html", "incorrect_comments_html", "neutral_comments_html"):
+            with self.subTest(field=field):
+                self.assertIs(guard.matches("<p>Hi</p>", self.CSS + "<p>Hi</p>" + self.JS, field), True)
+        # a member of a structured value is judged by its own key
+        self.assertIs(guard.matches([{"html": "<p>A</p>"}], [{"html": self.CSS + "<p>A</p>"}], "answers"), True)
+        self.assertIs(guard.matches([{"text": "A"}], [{"text": self.CSS + "A"}], "answers"), False)
+
+    def test_what_is_set_aside_is_only_at_the_edges_and_only_the_exact_shape(self):
+        for stored, want in (("<p>A</p>" + self.JS + "<p>B</p>", 3), (self.CSS + "<p>A</p>" + self.CSS, 3),
+                             ("<p>A</p>" + self.JS + self.JS, 0),
+                             ('<p>A</p><script src="https://x/"a.js"></script>', 3),
+                             ('<p>A</p><script src="https://x/<a.js"></script>', 3),
+                             ('<link rel="stylesheet" href="https://x/<a.css"><p>A</p>', 3)):
+            with self.subTest(stored=stored):
+                self.assertEqual(self.write("courses/1/assignments", {"assignment": {"description": "<p>A</p>"}},
+                                            "description", stored)[0], want)
+        self.assertIs(guard.matches("<p>A</p><p>B</p>", "<p>A</p>" + self.JS + "<p>B</p>", "description"), False)
+
+    def test_a_page_create_keeps_the_old_rule_for_created_id_and_lookalikes(self):
+        body = {"wiki_page": {"title": "S"}}
+        created = {"page_id": 12, "url": "s", "id": 4, "title": "S"}
+        for path, extra, want in (("courses/1/pages", ["--created-id", "url"], "/api/v1/courses/1/pages/s"),
+                                  ("courses/1/pages/syllabus/revisions/3", [],
+                                   "/api/v1/courses/1/pages/syllabus/revisions/3/4"),
+                                  ("x/api/v1/courses/1/pages", [], "/api/v1/x/api/v1/courses/1/pages/4"),
+                                  ("courses/x1/pages", [], "/api/v1/courses/x1/pages/4")):
+            with self.subTest(path=path, extra=extra):
+                responses = [FakeResponse(status=201, payload=created), FakeResponse(payload=created)]
+                with mock.patch("urllib.request.urlopen", side_effect=responses) as urlopen:
+                    self.run_main(["post", path, "--yes", "-o", "json", "-d", json.dumps(body)] + extra,
+                                  stdout_is_tty=False)
+                self.assertEqual(urlopen.call_args[0][0].full_url, "https://" + HOST + want)
 
     def test_a_page_create_reads_back_by_page_id(self):
         body = {"wiki_page": {"title": "Syllabus", "body": "<p>Hi</p>"}}

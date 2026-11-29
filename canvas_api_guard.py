@@ -882,18 +882,17 @@ def combined_match(results):
 # lib/api/html/content.rb#add_overrides_to_html prepends one <link rel="stylesheet" href=URL>
 # per mobile_css_overrides URL and appends one <script src=URL></script> per mobile_js_overrides
 # URL, built with Nokogiri create_element(rel, href / src) and so serialised in exactly these
-# shapes. They were never stored, so they are set aside from the READ-BACK, and only these shapes.
+# shapes. They are never stored, so they are set aside from the READ-BACK, in rich-text fields
+# only, and only these shapes at the edges. Canvas's sanitizer (gems/canvas_sanitize/lib/
+# canvas_sanitize/canvas_sanitize.rb) allows neither <link> nor <script> in rich text, so such a
+# tag there can only be the injected one. Names of the read fields (lib/api/v1/quiz_question.rb,
+# the assignment, page and discussion JSON); answer_html and comments_html are not read fields.
+RICH_TEXT_FIELDS = ("description", "message", "body", "question_text", "syllabus_body", "html",
+                    "correct_comments_html", "incorrect_comments_html", "neutral_comments_html")
 OVERRIDE_LINKS = re.compile(r'^(?:<link rel="stylesheet" href="[^"<>]*">)+')
 OVERRIDE_SCRIPTS = re.compile(r'(?:<script src="[^"<>]*"></script>)+$')
 
-def without_mobile_overrides(requested, got):
-    """The read-back string without the stylesheet links Canvas prepends and the scripts it
-    appends, unless the requested value itself begins with a <link or ends with a <script."""
-    if requested.lstrip().startswith("<link") or requested.rstrip().endswith("</script>"):
-        return got
-    return OVERRIDE_SCRIPTS.sub("", OVERRIDE_LINKS.sub("", got))
-
-def matches(requested, got):
+def matches(requested, got, field=None):
     """Whether a read-back value proves the requested one: numbers within Canvas's rounding,
     letters case-insensitively, with posted_grade pass/fail read back as complete/incomplete.
     Canvas's resource[][field] write shapes (a quiz question's answers, a quiz_submissions
@@ -903,14 +902,15 @@ def matches(requested, got):
     if isinstance(requested, dict):
         if not isinstance(got, dict):
             return None
-        return combined_match([matches(requested[key], got[key])
+        return combined_match([matches(requested[key], got[key], key)
                                for key in requested if key in got])
     if isinstance(requested, list):
         if not isinstance(got, list) or len(got) < len(requested):
             return None
         return combined_match([matches(requested[i], got[i]) for i in range(len(requested))])
-    if isinstance(requested, str) and isinstance(got, str) and requested != got:
-        got = without_mobile_overrides(requested, got)
+    if field in RICH_TEXT_FIELDS and isinstance(requested, str) and isinstance(got, str) \
+            and requested != got:
+        got = OVERRIDE_SCRIPTS.sub("", OVERRIDE_LINKS.sub("", got))
     want, have = number_or_none(requested), number_or_none(got)
     if want is not None and have is not None:
         return abs(have - want) <= SCORE_TOLERANCE
@@ -974,7 +974,7 @@ def compare_fields(body, before, after):
         rows.append({"field": leaf, "read_field": name, "requested": requested,
                      "before": before.get(name) if isinstance(before, dict) else None,
                      "after": after_obj.get(name),
-                     "match": matches(requested, after_obj.get(name)) if exposed else None})
+                     "match": matches(requested, after_obj.get(name), name) if exposed else None})
     return rows
 
 def summarise(obj, limit=10):

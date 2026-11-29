@@ -173,16 +173,19 @@ correlation sources.
   anchored table in `post_read_path`, built from the POST path and the validated id, never from
   response URLs). A body wrapped in one key, `{"late_policy": {...}}`, is compared with the
   read-back's single inner object of that same key.
-- Rich-text read-backs (1.25.0, found live). Canvas adds the account's mobile overrides to every
-  rich-text field it returns over the API (assignment description, page body, discussion message,
-  quiz question_text): one `<link rel="stylesheet" href=...>` per override stylesheet in front and
-  one `<script src=...></script>` per override script behind (`lib/api/html/content.rb`,
-  `add_overrides_to_html`). They are never stored, yet an exact comparison made every correct
-  rich-text write uncertain. The comparison now sets those two shapes aside from the READ-BACK
-  only, exactly as Nokogiri serialises them (no other attributes or order), and only when the
-  requested text does not itself begin with a `<link` or end with `</script>`; the remainder is
-  then compared by the usual rule, so any other difference still fails. A page create is read back
-  at `courses/N/pages/page_id:<page_id>`, since a page response carries `page_id` and `url`, no `id`.
+- Rich-text read-backs (1.25.0, found live). Canvas adds the account's mobile overrides to the
+  rich-text fields it returns over the API: one `<link rel="stylesheet" href=...>` per override
+  stylesheet in front and one `<script src=...></script>` per override script behind
+  (`lib/api/html/content.rb`, `add_overrides_to_html`). They are never stored, yet an exact
+  comparison made every correct rich-text write uncertain. The comparison now sets those two exact
+  shapes aside from the READ-BACK only, at its start and end, and only for the fields
+  `description`, `message`, `body`, `question_text`, `syllabus_body`, `html` and the three
+  `*_comments_html` (a member of a structured value by its own key). Every other field, such as a
+  name or title, is compared exactly. This is safe because Canvas's sanitizer
+  (`canvas_sanitize.rb`) allows neither `<link>` nor `<script>` in rich text, so such a tag there
+  can only be the injected one; the remainder is compared by the usual rule and any other difference
+  still fails. A page create is read back at `courses/N/pages/page_id:<page_id>`, since a page
+  response carries `page_id` and `url`, no `id`.
 - For a rubric grading write the guard proves each criterion at `rubric_assessment.<id>`: a
   criterion the returned assessment omits is disproved, and only an assessment Canvas does not
   return at all is unknown. The grade itself is proved through `score`; the Level 2 grading

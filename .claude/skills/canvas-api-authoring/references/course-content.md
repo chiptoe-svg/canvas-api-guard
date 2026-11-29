@@ -852,7 +852,7 @@ fetched 2026-11-29. These are source facts, not documented parameters, so `sourc
 ### Rich text reads back with the account's mobile overrides added
 
 Every rich-text field Canvas returns over the API (assignment `description`, page `body`, discussion
-`message`, quiz `question_text`) is prefixed with one `<link rel="stylesheet" href="...">` per mobile
+`message`, quiz `question_text`, and the like) is prefixed with one `<link rel="stylesheet" href="...">` per mobile
 CSS override of the account's brand config and followed by one `<script src="..."></script>` per mobile
 JS override. They are added on the way out and are not stored, so compare a read-back after removing
 them. A page create returns `page_id` and `url` but no `id`; read it with
