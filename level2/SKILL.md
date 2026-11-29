@@ -192,7 +192,8 @@ nothing: fix the request and propose a new dry run.
   "max_appointments_per_participant": 1, "slots": [{"date": "2027-01-12", "from": "10:00", "to":
   "12:00", "minutes": 15}], "publish": false}}` (`null` limits mean unlimited; `who` left out means
   everyone; times are the instructor's own zone, and a block that does not divide by `minutes` or
-  falls on a daylight-saving gap is refused). `{"duplicate": {"source_id": 543, "shift_days": 7,
+  has any slot boundary on a daylight-saving change is refused; a description or location cannot be
+  cleared, only changed). `{"duplicate": {"source_id": 543, "shift_days": 7,
   "title": "...", "who": {...}}}` copies a group of this course with every slot moved by whole days at
   the same local time; bookings and a slot's own limit are not copied (the dry run warns). `{"edit":
   {"id": 543, "set": {"location_name": "..."}, "add_slots": [...], "remove_slots": [9002],
@@ -204,8 +205,10 @@ nothing: fix the request and propose a new dry run.
   `limits`, `slots` and `notifications` to the instructor and get a yes before `--yes`. The
   guard's read-back cannot see slots or publishing, so the operation reads the group itself after
   the writes and publishes last, only when that read matches; a difference is exit 3, so inspect
-  the group under Calendar > Scheduler and do not run it again. To list groups and to delete one,
+  the group in the course's Calendar (Scheduler) and do not run it again. To list groups and to delete one,
   use the guard: `get "appointment_groups?scope=manageable&context_codes[]=course_123&include_past_appointments=true&per_page=100"`
+  (it lists groups without slots; `get appointment_groups/543` shows one group's slots with their IDs and
+  bookings, which `remove_slots` needs)
   and `delete appointment_groups/543 -d '{"cancel_reason": "..."}'` (a reason in the path is
   refused for its spaces; deleting a published group notifies its students).
 

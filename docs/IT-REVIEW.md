@@ -432,8 +432,9 @@ work. An API Only exit status of 3 - a write that was sent and could not be veri
 propagates out of these operations unchanged and is never retried.
 
 `appointment-group` creates, duplicates or edits one course's Scheduler group through the guard's
-`post`, `put` and `delete`. The guard cannot see a group's slots or whether it was published (the
-create and update responses carry neither), so after the writes the operation reads the group once
+`post`, `put` and `delete`. The guard cannot match a group's slots or whether it was published: its
+read-back does include them, but under other names (`appointments`, `workflow_state`) than the
+fields sent (`new_appointments`, `publish`), so after the writes the operation reads the group once
 and compares its state, settings, sign-up limits, sub-contexts and the exact set of slot times with
 what it sent. A group is always created pending; the publish, which Canvas cannot undo and which
 notifies the course's students, is the last write and is sent only when that comparison passes,

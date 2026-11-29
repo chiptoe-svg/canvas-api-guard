@@ -721,11 +721,14 @@ mention appointments), so duplicating one means creating it again from a read of
   `app/models/calendar_event.rb#participants_per_appointment`); a copy does not carry it.
 - Adding slots to an active group notifies every eligible student, and publishing does too; editing
   title or limits does not; deleting an active group notifies them with `cancel_reason`; nobody is
-  notified while the course is unpublished (source: `app/models/appointment_group.rb#set_broadcast_policy`).
+  notified about the group while the course is unpublished (source: `app/models/appointment_group.rb#set_broadcast_policy`);
+  but removing a booked slot tells its students whatever the course state (source:
+  `app/models/calendar_event.rb`, the `appointment_deleted_for_user` notification has no such check).
 - Update does not check that a course is concluded; create does (source: the same controller).
 
-**Read-back.** POST and PUT return the group without slots, so a generic read-back proves only the
-same-name fields: `title`, `description`, `location_name`, `location_address`,
+**Read-back.** A POST or PUT that adds slots returns them as `new_appointments`, and the guard's own
+read-back is a GET that includes `appointments` and `workflow_state`; but the names differ from what was
+sent (`new_appointments`, `publish`), so a name-for-name read-back proves only the same-name fields: `title`, `description`, `location_name`, `location_address`,
 `participants_per_appointment`, `min_`/`max_appointments_per_participant`, `participant_visibility`,
 `context_codes`, `sub_context_codes`, `participant_type` (`User` for sections, `Group` for a group
 category) and `workflow_state`. `publish` and `new_appointments` come back as nothing: prove publishing

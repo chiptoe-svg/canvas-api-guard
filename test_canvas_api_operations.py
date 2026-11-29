@@ -3270,10 +3270,10 @@ def ag_group(group_id=543, slots=None, state="pending", **extra):
 class AGCanvas(object):
     """Course 12 (America/New_York, published), sections 7012 and 7013, group set 5, and groups by id.
     `ignore` names a stored field Canvas silently drops: limit, slots, publish."""
-    def __init__(self, groups=(), ignore=(), course=None, fail_at=None, zone="America/New_York"):
+    def __init__(self, groups=(), ignore=(), course=None, fail_at=None, zone="America/New_York", tamper=None):
         self.groups = {item["id"]: copy.deepcopy(item) for item in groups}
         self.ignore, self.fail_at, self.writes, self.next_id, self.log = set(ignore), fail_at, [], 700, []
-        self.zone = zone
+        self.zone, self.tamper = zone, tamper
         self.course = dict({"id": 12, "name": "Bio 102", "workflow_state": "available", "time_zone": zone}, **(course or {}))
 
     def __call__(self, path):
@@ -3330,6 +3330,8 @@ class AGCanvas(object):
         group["appointments"].sort(key=lambda row: row["start_at"])
         if group["sub_context_codes"] and group["sub_context_codes"][0].startswith("group_category"):
             group["participant_type"] = "Group"
+        if self.tamper:
+            self.tamper(group)             # what Canvas "stored" differently from what was sent
         return {"verification": "passed", "object": {"id": group_id}}
 
 
@@ -3397,7 +3399,9 @@ class TestAppointmentGroupDefinition(unittest.TestCase):
         unlimited = self.create(participants_per_appointment=None, max_appointments_per_participant=None)
         self.assertEqual((unlimited["fields"]["participants_per_appointment"], unlimited["fields"]["max_appointments_per_participant"]),
                          (None, None))
-        self.refused(operations.ag_create, AGCanvas(), dict(AG_CREATE, min_appointments_per_participant=2), "more than")
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(AGCanvas(), {"create": dict(AG_CREATE, min_appointments_per_participant=2)})
+        self.assertIn("more than", str(caught.exception))
 
     def test_who_is_sections_of_this_course_or_a_group_set_of_it_never_both(self):
         plan = self.create()
@@ -3502,7 +3506,7 @@ class TestAppointmentGroupDryRun(unittest.TestCase):
         self.assertEqual(plan["slots"][0], {"id": None, "when": "Tue 2027-01-12 10:00-10:15", "start": "2027-01-12T15:00:00Z",
                                             "end": "2027-01-12T15:15:00Z", "reserved": 0, "change": "new"})
         self.assertEqual(plan["time_zone"]["name"], "America/New_York")
-        self.assertEqual(plan["notifications"], [operations.ag_notifications({"workflow_state": "available"}, False, [], False, 0, None)[0]])
+        self.assertEqual(plan["notifications"], [operations.ag_notifications({"workflow_state": "available"}, False, [], False, 0, None, "student")[0]])
         self.assertIn("nobody is notified", plan["notifications"][0])
         (step,) = plan["steps"]
         body = step["body"]["appointment_group"]
@@ -3512,7 +3516,7 @@ class TestAppointmentGroupDryRun(unittest.TestCase):
         self.assertEqual(body["new_appointments"]["0"], ["2027-01-12T15:00:00Z", "2027-01-12T15:15:00Z"])
         self.assertEqual(body["participant_visibility"], "private")
         self.assertNotIn("publish", body)                    # a group is always created pending
-        self.assertEqual({w[3] for w in canvas.writes}, {"dry-run"})
+        self.assertEqual(canvas.writes, [])
         self.assertEqual(canvas.next_id, 700)                # nothing was stored
 
     def test_unlimited_limits_and_a_group_set_are_said_in_words_and_publishing_is_a_last_pending_step(self):
@@ -3593,7 +3597,7 @@ class TestAppointmentGroupDryRun(unittest.TestCase):
         self.refused(AGCanvas([ag_group()]), AG_EDIT(add_slots=add), "new slot Tue 2027-01-12 10:00-10:30 overlaps slot 9001")
         # every old slot overlapped by the new one goes first: the group would hold no slot between the steps
         self.refused(AGCanvas([ag_group(slots=AG_TWO[:1])]), AG_EDIT(remove_slots=[9001], add_slots=add),
-                     "remove every slot before the new ones are added")
+                     "add a slot at another time first")
         self.refused(AGCanvas([ag_group()]), AG_EDIT(remove_slots=[9001, 9002]), "remove every slot")
 
     def test_a_group_with_no_slots_can_be_edited_and_given_slots(self):
@@ -3626,13 +3630,11 @@ class TestAppointmentGroupDryRun(unittest.TestCase):
         self.assertIn("nobody is notified", plan["notifications"][0])
         self.assertEqual(plan["limits"], "3 students per slot; each student books at most 1, at least 0")
 
-    def test_a_dry_run_sends_each_write_to_the_guard_as_a_dry_run_and_no_yes_without_a_plan(self):
+    def test_a_dry_run_sends_nothing_and_there_is_no_yes_without_the_plan(self):
         canvas = AGCanvas([ag_group()])
         run_ag(canvas, AG_EDIT(remove_slots=[9002], set={"title": "x"}))
-        self.assertEqual([(w[0], w[3]) for w in canvas.writes], [("put", "dry-run"), ("delete", "dry-run")])
-        canvas = AGCanvas()
         run_ag(canvas, {"create": dict(AG_CREATE, publish=True)})
-        self.assertEqual([(w[0], w[3]) for w in canvas.writes], [("post", "dry-run")])   # the publish needs an id not yet known
+        self.assertEqual(canvas.writes, [])
         self.refused(AGCanvas(), {"create": AG_CREATE}, "--yes is refused without it", yes=True, expect=None)
         self.refused(AGCanvas(), {"create": AG_CREATE}, "not the plan that was approved", yes=True, expect="0" * 64)
 
@@ -3681,7 +3683,7 @@ class TestAppointmentGroupYes(unittest.TestCase):
                 self.assertIn(fragment, str(caught.exception))
                 self.assertEqual(sent(canvas), [("post", "appointment_groups")])      # never the publish
                 self.assertEqual(canvas.groups[701]["workflow_state"], "pending")
-                self.assertIn("not attempted", str(caught.exception))
+                self.assertIn("Not sent: publish group", str(caught.exception))
 
     def test_a_publish_canvas_ignores_is_caught_by_its_own_read(self):
         canvas = AGCanvas(ignore={"publish"})
@@ -3723,7 +3725,7 @@ class TestAppointmentGroupYes(unittest.TestCase):
         canvas = AGCanvas([ag_group()], fail_at=2)
         with self.assertRaises(operations.GuardUncertain) as caught:
             approved(canvas, AG_EDIT(set={"title": "New title"}, remove_slots=[9002]))
-        self.assertIn("write 2 of 2 was sent and could not be proved", str(caught.exception))
+        self.assertIn("Sent: edit group, remove slot 9002 (the last could not be proved)", str(caught.exception))
         self.assertEqual(len(sent(canvas)), 2)
         # the guard refusing (exit 2) the first write sent nothing; refusing a later one is exit 3
         for index, expected in ((1, False), (2, True)):
@@ -3760,7 +3762,7 @@ class TestAppointmentGroupYes(unittest.TestCase):
                 operations.appointment_group(mock.Mock(course_id="12", definition="g.json", dry_run=False, yes=True,
                                                        expect_plan=plan["plan_digest"]))
         self.assertIn("its id did not come back", str(caught.exception))
-        self.assertIn("Calendar > Scheduler", str(caught.exception))
+        self.assertIn("Calendar (Scheduler)", str(caught.exception))
 
     def test_a_booking_made_after_the_dry_run_refuses_the_yes_run_with_nothing_sent(self):
         canvas = AGCanvas([ag_group()])
@@ -3837,3 +3839,108 @@ class TestAppointmentGroupThroughTheRealGuard(GuardTestCase):
         group = ag_group()
         plan, _ = run_ag(AGCanvas([group]), AG_EDIT(set={"participants_per_appointment": 3}))
         self.through_guard(plan["steps"][0], [{"payload": group}, {"payload": group}, {"payload": group}], ok=False)
+
+
+class TestAppointmentGroupFixRound1(unittest.TestCase):
+    def test_replacing_an_only_slot_with_an_overlapping_one_works_by_the_advice_given(self):
+        canvas = AGCanvas([ag_group(slots=AG_TWO[:1])])
+        change = AG_EDIT(remove_slots=[9001], add_slots=[{"date": "2027-01-12", "from": "10:00", "to": "10:30"}])
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(canvas, change)
+        self.assertIn("add a slot at another time first", str(caught.exception))
+        approved(canvas, AG_EDIT(add_slots=[{"date": "2027-01-12", "from": "14:00", "to": "14:15"}]))      # step 1 of the advice
+        temp = [row["id"] for row in canvas.groups[543]["appointments"] if row["id"] != 9001]
+        approved(canvas, change)                                                                           # step 2
+        approved(canvas, AG_EDIT(remove_slots=temp))                                                       # step 3
+        self.assertEqual([(r["start_at"], r["end_at"]) for r in canvas.groups[543]["appointments"]],
+                         [("2027-01-12T15:00:00Z", "2027-01-12T15:30:00Z")])
+
+    def test_every_comparison_of_the_read_back_stops_the_publish(self):
+        tampers = {"sub_context_codes": lambda g: g["sub_context_codes"].append("course_section_9"),
+                   "participant_type": lambda g: g.update(participant_type="Group"),
+                   "workflow_state": lambda g: g.update(workflow_state="active"),
+                   "context_codes": lambda g: g.update(context_codes=["course_12", "course_13"]),
+                   "extra slot": lambda g: g["appointments"].append(ag_slot(1, "2027-02-01T15:00:00Z", "2027-02-01T15:15:00Z")),
+                   "max limit": lambda g: g.update(max_appointments_per_participant=5),
+                   "min limit": lambda g: g.update(min_appointments_per_participant=3)}
+        for name, tamper in tampers.items():
+            for kind in ("create", "edit"):
+                with self.subTest(read_back=name, kind=kind):
+                    if kind == "create":
+                        canvas = AGCanvas(tamper=tamper)
+                        definition = {"create": dict(AG_CREATE, publish=True)}
+                    else:
+                        canvas = AGCanvas([ag_group()], tamper=tamper)
+                        definition = AG_EDIT(set={"title": "New"}, publish=True)
+                    if kind == "create" and name == "min limit":
+                        continue                   # an omitted minimum is not compared on a create
+                    with self.assertRaises(operations.GuardUncertain):
+                        approved(canvas, definition)
+                    self.assertFalse(any("publish" in json.dumps(w[2]) for w in canvas.writes if w[3] == "yes"))
+
+    def test_the_edit_checks_that_minimum_and_cap_and_the_exact_now_hold(self):
+        canvas = AGCanvas([ag_group()])
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(canvas, AG_EDIT(set={"min_appointments_per_participant": 3}))        # the group's max is 1
+        self.assertIn("more than", str(caught.exception))
+        many = ag_group(slots=[ag_slot(8000 + n, "2027-02-%02dT%02d:00:00Z" % (1 + n // 20, n % 20), "2027-02-%02dT%02d:30:00Z" % (1 + n // 20, n % 20))
+                               for n in range(150)])
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(AGCanvas([many]), AG_EDIT(add_slots=[{"date": "2027-04-01", "from": "10:00", "to": "20:00", "minutes": 10}]))
+        self.assertIn("limited to 200 slots", str(caught.exception))
+        starts = lambda clock: {"create": dict(AG_CREATE, slots=[{"date": "2026-12-01", "from": clock, "to": "08:00"}])}
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(AGCanvas(), starts("07:00"))          # 07:00 New York is exactly AG_NOW
+        self.assertIn("at or before now", str(caught.exception))
+        run_ag(AGCanvas(), starts("07:01"))
+        gone = ag_group(state="deleted")
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(AGCanvas([gone]), AG_EDIT(set={"title": "x"}))
+        self.assertIn("'deleted'", str(caught.exception))
+
+    def test_an_exit_3_says_what_was_sent_what_was_not_and_the_state_of_the_group(self):
+        canvas = AGCanvas(ignore={"slots"})
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, {"create": dict(AG_CREATE, publish=True)})
+        text_ = str(caught.exception)
+        for fragment in ("group 701 ('Office hours') on course 12", "Sent: create group.", "Not sent: publish group",
+                         "unpublished", "no publish was sent", "do not run this again"):
+            self.assertIn(fragment, text_)
+        canvas = AGCanvas(fail_at=2)
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, {"create": dict(AG_CREATE, publish=True)})
+        text_ = str(caught.exception)
+        for fragment in ("the publish could not be proved", "may now be published", "students may have been notified", "Not sent: nothing"):
+            self.assertIn(fragment, text_)
+        canvas = AGCanvas(fail_at=1)
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, {"create": AG_CREATE})
+        for fragment in ("id is not known here", "'Office hours'", "course 12", "do not run this again"):
+            self.assertIn(fragment, str(caught.exception))
+        canvas = AGCanvas([ag_group(state="active")], fail_at=1)
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, AG_EDIT(set={"title": "New"}))
+        self.assertIn("already published", str(caught.exception))
+
+    def test_a_block_that_crosses_a_daylight_saving_change_is_refused(self):
+        for day, start, end in (("2027-11-07", "00:00", "03:00"), ("2027-03-14", "01:00", "04:00")):
+            with self.subTest(day=day), self.assertRaises(operations.OperationError) as caught:
+                run_ag(AGCanvas(), {"create": dict(AG_CREATE, slots=[{"date": day, "from": start, "to": end, "minutes": 60}])})
+            self.assertIn("daylight-saving", str(caught.exception))
+        run_ag(AGCanvas(), {"create": dict(AG_CREATE, slots=[{"date": "2027-11-07", "from": "03:00", "to": "05:00", "minutes": 60}])})
+
+    def test_a_slot_with_no_booking_count_counts_as_booked_and_an_empty_source_is_not_duplicated(self):
+        row = ag_slot(9001, "2027-01-12T15:00:00Z", "2027-01-12T15:15:00Z")
+        del row["child_events_count"]
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(AGCanvas([ag_group(slots=[row])]), AG_EDIT(remove_slots=[9001]))
+        self.assertIn("cannot read", str(caught.exception))
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(AGCanvas([ag_group(slots=[])]), {"duplicate": {"source_id": 543, "shift_days": 7}})
+        self.assertIn("has no slots", str(caught.exception))
+
+    def test_a_group_signup_says_groups_in_the_booked_removal_notice(self):
+        booked = [ag_slot(9001, "2027-01-12T15:00:00Z", "2027-01-12T15:15:00Z", reserved=2), AG_TWO[1]]
+        plan, _ = run_ag(AGCanvas([ag_group(slots=booked, sub_context_codes=["group_category_5"], participant_type="Group")]),
+                         AG_EDIT(remove_slots=[9001], cancel_reason="Closed"))
+        self.assertEqual(plan["notifications"], ["removing booked slots notifies their 2 group(s), with the reason: Closed"])

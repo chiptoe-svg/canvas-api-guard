@@ -1789,6 +1789,7 @@ def copy_outcome(args, migration_id, body, dates, zone):
 UTC = datetime.timezone.utc
 AG_TEXT = ("title", "description", "location_name", "location_address")
 AG_MAX_SLOTS = 200
+AG_LIMITS = ("participants_per_appointment", "max_appointments_per_participant", "min_appointments_per_participant")
 AG_WHO_FIXED = ("who can sign up cannot be changed after creation (Canvas ignores it); duplicate the group "
                 "with a new `who` instead")
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -1890,18 +1891,16 @@ def ag_slots(items, zone):
     for number_, item in enumerate(items, 1):
         item = exact_object(item, ("date", "from", "to"), ("minutes",))
         day = local_day(item["date"], "slot %d date" % number_)
-        start, end = (ag_instant(datetime.datetime.combine(day, ag_clock(item[key], "slot %d %s" % (number_, key))),
-                                 zone, "slot %d %s" % (number_, key)) for key in ("from", "to"))
+        start, end = (datetime.datetime.combine(day, ag_clock(item[key], "slot %d %s" % (number_, key))) for key in ("from", "to"))
         if end <= start:
             raise OperationError("slot %d: `to` must be after `from`" % number_)
-        if "minutes" not in item:
-            slots.append((start, end))
-            continue
-        step = datetime.timedelta(minutes=whole(item["minutes"], "slot %d minutes" % number_, 1))
+        step = (end - start if "minutes" not in item
+                else datetime.timedelta(minutes=whole(item["minutes"], "slot %d minutes" % number_, 1)))
         if (end - start) % step:
             raise OperationError("slot %d: %s to %s is not a whole number of %d-minute slots"
                                  % (number_, item["from"], item["to"], item["minutes"]))
-        slots += [(start + step * index, start + step * (index + 1)) for index in range((end - start) // step)]
+        edges = [ag_instant(start + step * index, zone, "slot %d" % number_) for index in range((end - start) // step + 1)]
+        slots += zip(edges, edges[1:])        # every boundary is checked, so a block over a clock change is refused
     return slots
 
 
@@ -1939,10 +1938,10 @@ def ag_group(group_id, course_id):
     slots = []
     for row in group["appointments"]:
         start, end = instant(row.get("start_at")), instant(row.get("end_at"))
-        if start is None or end is None or not isinstance(row.get("id"), int):
+        if start is None or end is None or not isinstance(row.get("id"), int) or not isinstance(row.get("child_events_count"), int):
             raise OperationError("Canvas returned a slot this cannot read: %.100s" % json.dumps(row, default=str))
         slots.append({"id": row["id"], "start": start.astimezone(UTC), "end": end.astimezone(UTC),
-                      "reserved": number(row.get("child_events_count")), "limit": row.get("participants_per_appointment")})
+                      "reserved": row["child_events_count"], "limit": row.get("participants_per_appointment")})
     return group, sorted(slots, key=lambda row: (row["start"], row["id"]))
 
 
@@ -1956,7 +1955,6 @@ def ag_create(value, course_id, zone, now):
         raise OperationError("publish must be true or false")
     fields = ag_fields({key: item for key, item in create.items() if key not in ("who", "slots", "publish")}, "create")
     fields.setdefault("participant_visibility", "private")
-    ag_limits_agree(fields)
     return {"fields": fields, "who": ag_who(create.get("who"), course_id), "group": None, "warnings": [],
             "slots": ag_valid(ag_slots(create["slots"], zone), now, zone), "publish": create["publish"]}
 
@@ -1969,12 +1967,13 @@ def ag_duplicate(value, course_id, zone, now):
     if not isinstance(publish, bool):
         raise OperationError("publish must be true or false")
     group, existing = ag_group(whole(dup["source_id"], "source_id", 1), course_id)
+    if not existing:
+        raise OperationError("group %s has no slots, so there is nothing to duplicate" % group["id"])
     fields = {key: group[key] for key in AG_TEXT + ("participants_per_appointment", "min_appointments_per_participant",
               "max_appointments_per_participant") if group.get(key) not in (None, "")}
     fields["participant_visibility"] = group.get("participant_visibility") or "private"
     fields["title"] = dup.get("title", fields.get("title"))
     fields = ag_fields(fields, "source")
-    ag_limits_agree(fields)
     shift = datetime.timedelta(days=days)
     slots = [tuple(ag_instant(moment.astimezone(zone).replace(tzinfo=None) + shift, zone, "a shifted slot")
                    for moment in (row["start"], row["end"])) for row in existing]
@@ -1997,9 +1996,6 @@ def ag_edit(value, course_id, zone, now):
         raise OperationError(AG_WHO_FIXED)
     fields = ag_fields(changes, "set")
     group, existing = ag_group(whole(edit["id"], "edit id", 1), course_id)
-    limits = dict({key: group.get(key) for key in ("min_appointments_per_participant",
-                                                  "max_appointments_per_participant")}, **fields)
-    ag_limits_agree(limits)
     adds = ag_valid(ag_slots(edit["add_slots"], zone), now, zone) if "add_slots" in edit else []
     removing = edit.get("remove_slots", [])
     if not isinstance(removing, list) or len(set(removing)) != len(removing):
@@ -2052,8 +2048,10 @@ def ag_order(existing, removing, adds, zone):
              if by_id[item]["reserved"] == 0 and any(clash(span(by_id[item]), new) for new in adds)]
     left = [row for row in existing if row["id"] not in first]
     if existing and not left:
-        raise OperationError("this would remove every slot before the new ones are added, and Canvas deletes a "
-                             "group when its last slot goes; add the new slots in one run, then remove the old ones in a second")
+        raise OperationError("every old slot overlaps a new one, so they would all go first, and Canvas deletes a group "
+                             "when its last slot goes. Keep one slot at every step: add a slot at another time first "
+                             "(on a published group that notifies its students), then make this change, then remove "
+                             "that extra slot; or create the group again")
     for new in adds:
         for row in left:
             if clash(span(row), new):
@@ -2077,7 +2075,7 @@ def ag_words(fields, unit):
         "any number" if high is None else "at most %d" % high, low or 0)
 
 
-def ag_notifications(course, active, adds, publishing, booked, reason):
+def ag_notifications(course, active, adds, publishing, booked, reason, unit):
     lines = []
     if course.get("workflow_state") != "available":
         lines.append("nobody is notified about the group: the course is not published")
@@ -2087,7 +2085,7 @@ def ag_notifications(course, active, adds, publishing, booked, reason):
         if active and adds:
             lines.append("adding slots to a published group notifies every student who can sign up")
     if booked:
-        lines.append("removing booked slots notifies their %d student(s), with the reason: %s" % (booked, reason))
+        lines.append("removing booked slots notifies their %d %s(s), with the reason: %s" % (booked, unit, reason))
     return lines or ["nobody is notified: a group that is not published, or a change of settings only, tells no student"]
 
 
@@ -2108,42 +2106,36 @@ def ag_plan(args):
                              "zone first, because slot times are read in it")
     plan = {"create": ag_create, "duplicate": ag_duplicate, "edit": ag_edit}[kind](value, args.course_id, zone, utcnow())
     fields, (codes, who_words, kind_of_who), group = plan["fields"], plan["who"], plan["group"]
-    existing = group[1] if group else []
-    adds, removing = plan["slots"], plan.get("removing", [])
+    existing, adds, removing = (group[1] if group else []), plan["slots"], plan.get("removing", [])
+    current = group[0] if kind == "edit" else {}
+    limits = dict.fromkeys(AG_LIMITS if kind == "edit" else AG_LIMITS[:2])      # an omitted minimum is not compared on a create
+    limits.update({key: current.get(key) for key in limits}, **fields)
+    ag_limits_agree(limits)
+    state, title = current.get("workflow_state", "pending"), fields.get("title", current.get("title"))
+    expected = dict(limits, workflow_state=state, context_codes=["course_%s" % args.course_id],
+                    participant_type=kind_of_who, sub_context_codes=set(codes))
     if kind == "edit":
         first, last = ag_order(existing, removing, adds, zone)
-        current = group[0]
-        limits = dict({key: current.get(key) for key in ("participants_per_appointment", "min_appointments_per_participant",
-                                                        "max_appointments_per_participant")}, **fields)
-        title = fields.get("title", current.get("title"))
+        path = "appointment_groups/%s" % current["id"]
         put = dict(fields, **({"new_appointments": ag_appointments(adds)} if adds else {}))
         if put and not fields:         # the guard needs one field it can compare; the group read-back is the real proof
             put["title"] = title
-        gone = {"body": {"cancel_reason": plan["reason"]} if plan["reason"] else {}}
-        steps = [dict(what="remove slot", verb="delete", path="calendar_events/%d" % item, **gone) for item in first]
-        steps += [{"what": "edit group", "verb": "put", "path": "appointment_groups/%s" % current["id"],
-                   "body": {"appointment_group": put}}] if put else []
-        steps += [dict(what="remove slot", verb="delete", path="calendar_events/%d" % item, **gone) for item in last]
-        path = "appointment_groups/%s" % current["id"]
-        expected = dict({key: limits[key] for key in limits}, **fields, workflow_state=current["workflow_state"],
-                        context_codes=current["context_codes"], participant_type=current.get("participant_type"),
-                        sub_context_codes=set(current.get("sub_context_codes") or []))
+        gone = lambda item: {"what": "remove slot %d" % item, "verb": "delete", "path": "calendar_events/%d" % item,
+                             "body": {"cancel_reason": plan["reason"]} if plan["reason"] else {}}
+        steps = [gone(item) for item in first]
+        steps += [{"what": "edit group", "verb": "put", "path": path, "body": {"appointment_group": put}}] if put else []
+        steps += [gone(item) for item in last]
         stored = {(row["start"], row["end"]) for row in existing if row["id"] not in removing} | set(adds)
-        state = current["workflow_state"]
     else:
-        title, limits, path, state = fields["title"], fields, "appointment_groups/{id}", "pending"
+        path = "appointment_groups/{id}"
         body = dict({key: item for key, item in fields.items() if item is not None},
                     context_codes=["course_%s" % args.course_id], new_appointments=ag_appointments(adds))
         if codes:
             body["sub_context_codes"] = codes
         steps = [{"what": "create group", "verb": "post", "path": "appointment_groups", "body": {"appointment_group": body}}]
-        expected = dict({"participants_per_appointment": None, "max_appointments_per_participant": None}, **fields,
-                        workflow_state="pending", context_codes=["course_%s" % args.course_id],
-                        participant_type=kind_of_who, sub_context_codes=set(codes))
         stored = set(adds)
-    if plan["publish"]:
-        steps.append({"what": "publish group (cannot be undone)", "verb": "put", "path": path,
-                      "body": {"appointment_group": {"publish": "1", "title": title}}})
+    publish = [{"what": "publish group (cannot be undone)", "verb": "put", "path": path,
+                "body": {"appointment_group": {"publish": "1", "title": title}}}] if plan["publish"] else []
     unit = "group" if kind_of_who == "Group" else "student"
     rows = sorted([{"id": row["id"], "when": ag_when((row["start"], row["end"]), zone), "start": ag_iso(row["start"]),
                     "end": ag_iso(row["end"]), "reserved": row["reserved"],
@@ -2158,13 +2150,13 @@ def ag_plan(args):
                 "who": who_words, "limits": ag_words(limits, unit),
                 "visibility": "%s (%ss %s see who else signed up)" % (look, unit, "can" if look == "protected" else "cannot"),
                 "time_zone": {"name": str(zone), "source": zone_source}, "slots": rows,
-                "notifications": ag_notifications(course, state == "active", adds, plan["publish"], booked, plan.get("reason")),
-                "warnings": plan["warnings"], "steps": steps,
+                "notifications": ag_notifications(course, state == "active", adds, plan["publish"], booked, plan.get("reason"), unit),
+                "warnings": plan["warnings"], "steps": steps + publish,
                 "group": {"id": group[0].get("id"), "title": group[0].get("title"), "workflow_state": group[0].get("workflow_state"),
                           "sub_context_codes": group[0].get("sub_context_codes"),
                           "slots": [{"id": row["id"], "start": ag_iso(row["start"]), "end": ag_iso(row["end"]),
                                      "reserved": row["reserved"], "limit": row["limit"]} for row in existing]} if group else None}
-    return document, steps, expected, stored, group[0]["id"] if kind == "edit" else None
+    return document, steps, publish, expected, stored, current.get("id")
 
 
 def ag_check(group_id, expected, stored):
@@ -2188,22 +2180,33 @@ def ag_check(group_id, expected, stored):
         raise OperationError("Canvas holds something other than what was sent: " + "; ".join(problems))
 
 
-PUBLISH_STEP = "publish group (cannot be undone)"
+def ag_uncertain(document, steps, publish, expected, sent, unproved, group_id, err):
+    """The one exit-3 message: which steps were sent (the last unproved, when `unproved`), which were not,
+    and what that leaves in Canvas, so the instructor knows what to look for and whether students may know."""
+    done, todo = steps[:sent + unproved], steps[sent + unproved:]
+    names = lambda items: ", ".join(step["what"] for step in items) or "nothing"
+    if publish and publish[0] in done:
+        state = "the publish %s, so the group may now be published and its students may have been notified" % (
+            "could not be proved" if unproved and done[-1] is publish[0] else "was sent")
+    elif expected["workflow_state"] == "pending":
+        state = "the group is unpublished (no student can see it) and no publish was sent"
+    else:
+        state = "the group was already published, so what was sent may be visible to its students"
+    which = "group %s" % group_id if group_id else "a group whose id is not known here"
+    return GuardUncertain("%s. Sent: %s%s. Not sent: %s. %s. Look for %s ('%s') on course %s, in its Calendar (Scheduler); "
+                          "do not run this again"
+                          % (err, names(done), " (the last could not be proved)" if unproved else "", names(todo), state,
+                             which, document["title"], document["course_id"]))
 
 
 def appointment_group(args):
-    document, steps, expected, stored, group_id = ag_plan(args)
+    document, writes, publish, expected, stored, group_id = ag_plan(args)
     digest = plan_digest(document)
     bind(args, digest)
     print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
     if operation_phase(args) == "dry-run":
-        for step in steps:         # the guard checks each write's path and body now; a created group's id is not yet known
-            if "{id}" not in step["path"]:
-                guard_write(step["verb"], step["path"], step["body"], "dry-run")
         return None
-    writes = [step for step in steps if step["what"] != PUBLISH_STEP]
-    publish = [step for step in steps if step["what"] == PUBLISH_STEP]
-    sent, where = 0, "Inspect group %s in Canvas (Calendar > Scheduler) rather than running this again"
+    steps, sent = writes + publish, 0
     try:
         for step in writes:
             evidence = guard_write(step["verb"], step["path"], step["body"], "yes")
@@ -2218,13 +2221,11 @@ def appointment_group(args):
             sent += 1
             ag_check(group_id, dict(expected, workflow_state="active"), stored)
     except GuardUncertain as err:      # the write after the `sent` proved ones was sent and not proved
-        raise GuardUncertain("write %d of %d was sent and could not be proved, and the rest are not attempted: %s. %s"
-                             % (sent + 1, len(steps), err, where % (group_id or "(its id is not known here)")))
+        raise ag_uncertain(document, steps, publish, expected, sent, 1, group_id, err)
     except OperationError as err:
         if not sent:
             raise                  # nothing was sent: an ordinary refusal
-        raise GuardUncertain("%d of %d writes were sent and the rest are not attempted or retried: %s. %s"
-                             % (sent, len(steps), err, where % (group_id or "(its id is not known here)")))
+        raise ag_uncertain(document, steps, publish, expected, sent, 0, group_id, err)
     return {"operation": "appointment-group", "phase": "yes", "group_id": group_id, "writes": sent,
             "workflow_state": "active" if publish else expected["workflow_state"], "slots": len(stored),
             "read_back": True}
