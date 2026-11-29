@@ -3291,7 +3291,7 @@ class TestGuardHeader(unittest.TestCase):
             return handle.read()
 
     def test_the_version_is_pinned(self):
-        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.24.0")
+        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.25.0")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):
         """The map must be derived truth, not a copy that can silently go stale."""
@@ -4463,6 +4463,74 @@ class TestGuard124(GuardTestCase):
         self.assertEqual([row["match"] for row in rows], [None, None])
         rows = guard.compare_fields({"late_policy": {"x": 1}}, None, {"late_policy": {"x": 1}, "id": 3})
         self.assertEqual([row["match"] for row in rows], [None])
+
+
+class TestGuard125(GuardTestCase):
+    """Found live: Canvas prepends the account's mobile stylesheet links (and appends its mobile
+    scripts) to every rich-text field it returns, so a correct write read back as different."""
+
+    CSS = '<link rel="stylesheet" href="https://instructure-uploads.s3.amazonaws.com/a/1/mobile%20app.css">'
+    JS = '<script src="https://example.edu/m.js"></script>'
+
+    def write(self, path, body, field, stored, created=None):
+        """POST body, read back with `stored` as the field; returns (exit code, urlopen)."""
+        created = created or {"id": 7}
+        responses = [FakeResponse(status=201, payload=created),
+                     FakeResponse(payload=dict(created, **{field: stored}))]
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as urlopen:
+            code, _ = self.run_main(["post", path, "--yes", "-o", "json", "-d", json.dumps(body)],
+                                    stdout_is_tty=False)
+        return code, urlopen
+
+    CASES = (("courses/1/assignments", {"assignment": {"description": "<p>Hi</p>"}}, "description"),
+             ("courses/1/discussion_topics", {"message": "<p>Hi</p>"}, "message"),
+             ("courses/1/pages", {"wiki_page": {"body": "<p>Hi</p>"}}, "body"),
+             ("courses/1/quizzes/5/questions", {"question": {"question_text": "<p>Hi</p>"}}, "question_text"))
+
+    def test_the_mobile_overrides_canvas_adds_are_set_aside(self):
+        for path, body, field in self.CASES:
+            for stored, want in ((self.CSS * 2 + "<p>Hi</p>", 0), (self.CSS * 2 + "<p>Different</p>", 3),
+                                 ("<p>Hi</p>" + self.JS, 0), (self.CSS + "<p>Hi</p>" + self.JS, 0),
+                                 ("<p>Different</p>" + self.JS, 3)):
+                with self.subTest(field=field, stored=stored[-30:]):
+                    code, _ = self.write(path, body, field, stored, {"id": 7, "page_id": 7})
+                    self.assertEqual(code, want)
+
+    def test_only_the_exact_shapes_are_set_aside(self):
+        path, body, field = self.CASES[0]
+        for stored in ('<link rel="icon" href="https://x/a.ico"><p>Hi</p>',
+                       '<link rel="stylesheet" href="https://x/a.css" media="print"><p>Hi</p>',
+                       '<link href="https://x/a.css" rel="stylesheet"><p>Hi</p>',
+                       '<p>Hi</p><script src="https://x/a.js" async></script>',
+                       '<p>Hi</p><script>alert(1)</script>', '<p>Hi</p>' + self.CSS):
+            with self.subTest(stored=stored):
+                self.assertEqual(self.write(path, body, field, stored)[0], 3)
+
+    def test_a_requested_value_that_starts_with_a_link_is_compared_exactly(self):
+        path = "courses/1/assignments"
+        body = {"assignment": {"description": self.CSS + "<p>Hi</p>"}}
+        self.assertEqual(self.write(path, body, "description", self.CSS + "<p>Hi</p>")[0], 0)
+        self.assertEqual(self.write(path, body, "description", self.CSS * 2 + "<p>Hi</p>")[0], 3)
+        own = '<link rel="icon" href="https://x/a.ico"><p>Hi</p>'      # stripping would make these equal
+        body = {"assignment": {"description": own}}
+        self.assertEqual(self.write(path, body, "description", self.CSS + own)[0], 3)
+        own = "<p>Hi</p>" + '<script src="https://x/own.js"></script>'
+        body = {"assignment": {"description": own}}
+        self.assertEqual(self.write(path, body, "description", own + self.JS)[0], 3)
+
+    def test_a_page_create_reads_back_by_page_id(self):
+        body = {"wiki_page": {"title": "Syllabus", "body": "<p>Hi</p>"}}
+        created = {"page_id": 12, "url": "syllabus", "title": "Syllabus"}
+        for stored, want in (("<p>Hi</p>", 0), ("<p>Other</p>", 3)):
+            with self.subTest(stored=stored):
+                responses = [FakeResponse(status=201, payload=created),
+                             FakeResponse(payload=dict(created, body=stored))]
+                with mock.patch("urllib.request.urlopen", side_effect=responses) as urlopen:
+                    code, _ = self.run_main(["post", "courses/1/pages", "--yes", "-o", "json",
+                                             "-d", json.dumps(body)], stdout_is_tty=False)
+                self.assertEqual(code, want)
+                self.assertEqual(urlopen.call_args[0][0].full_url,
+                                 "https://" + HOST + "/api/v1/courses/1/pages/page_id:12")
 
 
 if __name__ == "__main__":

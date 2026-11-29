@@ -60,7 +60,7 @@ import argparse, datetime, getpass, hashlib, json, os, pwd, re, stat, subprocess
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.24.0"
+USER_AGENT = "canvas-api-guard/1.25.0"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -877,6 +877,22 @@ def combined_match(results):
         return False
     return True if any(result is True for result in results) else None
 
+# Canvas adds its account's mobile overrides to every rich-text field it returns over the API:
+# lib/api.rb#api_user_content -> Html::Content.rewrite_outgoing ->
+# lib/api/html/content.rb#add_overrides_to_html prepends one <link rel="stylesheet" href=URL>
+# per mobile_css_overrides URL and appends one <script src=URL></script> per mobile_js_overrides
+# URL, built with Nokogiri create_element(rel, href / src) and so serialised in exactly these
+# shapes. They were never stored, so they are set aside from the READ-BACK, and only these shapes.
+OVERRIDE_LINKS = re.compile(r'^(?:<link rel="stylesheet" href="[^"<>]*">)+')
+OVERRIDE_SCRIPTS = re.compile(r'(?:<script src="[^"<>]*"></script>)+$')
+
+def without_mobile_overrides(requested, got):
+    """The read-back string without the stylesheet links Canvas prepends and the scripts it
+    appends, unless the requested value itself begins with a <link or ends with a <script."""
+    if requested.lstrip().startswith("<link") or requested.rstrip().endswith("</script>"):
+        return got
+    return OVERRIDE_SCRIPTS.sub("", OVERRIDE_LINKS.sub("", got))
+
 def matches(requested, got):
     """Whether a read-back value proves the requested one: numbers within Canvas's rounding,
     letters case-insensitively, with posted_grade pass/fail read back as complete/incomplete.
@@ -893,6 +909,8 @@ def matches(requested, got):
         if not isinstance(got, list) or len(got) < len(requested):
             return None
         return combined_match([matches(requested[i], got[i]) for i in range(len(requested))])
+    if isinstance(requested, str) and isinstance(got, str) and requested != got:
+        got = without_mobile_overrides(requested, got)
     want, have = number_or_none(requested), number_or_none(got)
     if want is not None and have is not None:
         return abs(have - want) <= SCORE_TOLERANCE
@@ -1344,6 +1362,10 @@ READ_ELSEWHERE = (
     (re.compile(r"^/api/v1/courses/[^/]+/late_policy$"), None),
 )
 
+# POST courses/:id/pages returns page_id and url but no id; the pages API documents the
+# explicit form GET courses/:id/pages/page_id:7 (wiki_pages_api_controller.rb).
+PAGE_CREATE = re.compile(r"^/api/v1/courses/[0-9]+/pages$")
+
 def read_target(path):
     """(the POST path without its query, its READ_ELSEWHERE entry or False)."""
     posted = normalise_path(path).split("?")[0]
@@ -1360,9 +1382,10 @@ def post_read_path(cfg, path, response):
     posted, elsewhere = read_target(path)
     if elsewhere is None:
         return posted
-    new_id = created_object_id(response["data"], cfg.created_id or "id")
+    page = PAGE_CREATE.match(posted) and not cfg.created_id    # a page has page_id and url, no id
+    new_id = created_object_id(response["data"], cfg.created_id or ("page_id" if page else "id"))
     if new_id is not None:
-        return (elsewhere or posted + "/") + new_id
+        return (elsewhere or posted + ("/page_id:" if page else "/")) + new_id
     if cfg.created_id:
         raise GuardError("the POST response carries no usable %r naming the created object"
                          % cfg.created_id)
