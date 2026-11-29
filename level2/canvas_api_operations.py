@@ -639,13 +639,15 @@ def refuse_replacing(args, protected):
         return
     listing = "; ".join("student %s %s" % (student_id, " and ".join(held))
                         for student_id, _, held in protected)
+    listing += ("; to leave them as they are, remove those students' entries from the definition and "
+                "run the dry run again")
     if any(excused for _, excused, _ in protected):
-        raise OperationError("%s; un-excuse the student in Canvas first, because --replace-existing "
-                             "does not replace an excusal" % listing)
+        raise OperationError("%s; to grade an excused student, un-excuse them in Canvas first, because "
+                             "--replace-existing does not replace an excusal" % listing)
     if not getattr(args, "replace_existing", False):
         raise OperationError(
-            "%s; pass --replace-existing to replace what is listed (the dry run then shows each "
-            "replaced score and assessment), or change one grade with a guard call: put "
+            "%s; to replace what is listed, ask the instructor, then pass --replace-existing (the dry "
+            "run then shows each replaced score and assessment); or change one grade with a guard call: put "
             "courses/%s/assignments/%s/submissions/%s -d '{\"submission\": {\"posted_grade\": N}}' "
             "--dry-run" % (listing, args.course_id, args.assignment_id, protected[0][0]))
 

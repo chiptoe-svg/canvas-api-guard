@@ -1051,6 +1051,8 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertIn("student 5 already has score 3.0", message)
         self.assertIn("entered by a person", message)
         self.assertIn("put courses/12/assignments/22/submissions/4", message)    # the one-grade alternative
+        self.assertIn("to leave them as they are, remove those students' entries from the definition "
+                      "and run the dry run again", message)                     # the usual way out
 
     def test_an_excused_submission_is_refused_with_and_without_the_flag(self):
         for definition in ({"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]},
@@ -1061,6 +1063,7 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
                     message = self.refusal(self.args(definition=definition, replace=replace), excused)
                     self.assertIn("student 4 is excused", message)
                     self.assertIn("un-excuse", message)
+                    self.assertIn("remove those students' entries", message)
 
     def test_a_grade_a_person_entered_before_a_resubmission_is_refused_and_replaced_only_when_asked(self):
         stale = {4: dict(self.submission(4, score=18.0, matches=False), grader_id=77)}
