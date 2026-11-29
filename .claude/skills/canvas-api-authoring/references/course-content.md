@@ -675,3 +675,60 @@ Evidence: the research notes of 2026-11-29 (canvas-lms master 1c9f0bb), cited pe
 - Assignments have no "visible to students since" date; `created_at` is the copy time in a copied
   course, so "introduced this week" uses `unlock_at`, the module's `unlock_at`, or the due date
   (source: `lib/api/v1/assignment.rb#assignment_json`).
+
+### Moving dates for holidays and a new class time
+
+Used by `course-reschedule`. Evidence: the research notes and hostile review of 2026-11-29, cited
+per line; master is not Clemson's deployed version.
+
+**One date PUT per object.** Send full ISO 8601 with `Z` or an offset: a time with no zone is read
+in the requesting user's zone (docs: https://canvas.instructure.com/doc/api/assignments.html).
+- An assignment, including a graded classic quiz, a graded discussion and a New Quiz:
+  `PUT /api/v1/courses/:course_id/assignments/:id` with `assignment[due_at]`, `[unlock_at]`,
+  `[lock_at]`. Canvas copies a graded quiz's dates to the quiz, and a graded topic reads the
+  assignment's (source: `app/models/quizzes/quiz.rb#update_assignment`,
+  `app/models/abstract_assignment.rb#update_submittable`). Write the assignment once, never also
+  the quiz.
+- An ungraded classic quiz (`assignment_id` null): `PUT /api/v1/courses/:course_id/quizzes/:id`
+  with `quiz[due_at]`, `[unlock_at]`, `[lock_at]` (docs: https://canvas.instructure.com/doc/api/quizzes.html).
+- An ungraded discussion: `PUT /api/v1/courses/:course_id/discussion_topics/:topic_id` with
+  `delayed_post_at` and `lock_at` (docs: https://canvas.instructure.com/doc/api/discussion_topics.html).
+- A module: `PUT /api/v1/courses/:course_id/modules/:id` with `module[unlock_at]` alone; leave
+  out `published`, which would also publish or unpublish its items (docs:
+  https://canvas.instructure.com/doc/api/modules.html).
+
+**Traps.**
+- Writing a date on an unpublished ungraded discussion publishes it: a changed `delayed_post_at`
+  or `lock_at` sets the topic active. Send `published` with its current value in the same body;
+  Canvas then restores an unpublished topic, and the guard's read-back proves it (source:
+  `app/controllers/discussion_topics_controller.rb#process_future_date_parameters`,
+  `app/controllers/discussion_topics_controller.rb#process_published_parameters`).
+- The guard reads the object back with the assignment's default `override_dates`, so for a
+  teacher the top-level date is the latest section date, not the base date just written, and a
+  correct write reads as a mismatch (exit 3). Write only assignments with no section or student
+  dates (docs: https://canvas.instructure.com/doc/api/assignments.html, `all_dates`,
+  `override_assignment_dates`).
+- A due or lock time of exactly 00:00:00 is changed to 23:59:59, so a new time of midnight never
+  reads back equal (source: `gems/canvas_time/lib/canvas_time.rb#fancy_midnight`).
+- A date write on a discussion topic that was closed for comments by hand (`locked` true)
+  unlocks it, because the date handling re-derives the lock from `lock_at` and the guard's
+  read-back cannot see `locked` (source:
+  `app/controllers/discussion_topics_controller.rb#process_future_date_parameters`). Skip such
+  topics. Source reading, not yet confirmed on a live instance.
+- Changing `due_at` on an assignment with `only_visible_to_overrides` true resets that flag
+  unless the request resends it (source: `lib/api/v1/assignment.rb#handle_only_visible_to_overrides!`).
+- Students are emailed "due date changed" for each published assignment whose `due_at` changes,
+  while the course is published and in term; `notify_of_update` does not stop it (source:
+  `app/models/broadcast_policies/assignment_policy.rb#should_dispatch_assignment_due_date_changed?`).
+- An assignment in a closed grading period is refused by Canvas (`in_closed_grading_period`), and
+  `has_submitted_submissions` says an earlier due date can make a submission late (docs:
+  https://canvas.instructure.com/doc/api/assignments.html).
+- A copy shifts `show_correct_answers_at` and `peer_reviews_assign_at`; a reschedule leaves them,
+  so a due date moved past one would show answers or assign reviews early.
+
+**Holidays to suggest.** `GET /api/v1/courses/:course_id/blackout_dates` lists a course's
+blackout dates (docs: https://canvas.instructure.com/doc/api/blackout_dates.html). It is a read
+that may suggest holidays; `course-reschedule` never writes them. Whether it answers in a course
+without pacing is unconfirmed.
+
+**Source.** https://canvas.instructure.com/doc/api/assignments.html, fetched 2026-11-29

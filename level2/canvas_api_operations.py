@@ -1712,15 +1712,10 @@ def resolve(value, captured):
     return value
 
 
-def run_plan(args):
-    """Show every step as one dry run, then, on --yes, send them in order through API Only,
-    capturing created ids for later steps and stopping at the first uncertain result."""
-    steps = plan_steps(definition_file(args.definition))
-    phase = operation_phase(args)
-    document = {"operation": "run-plan", "phase": phase, "course_id": args.course_id, "steps": steps}
-    digest = plan_digest(document)
-    bind(args, digest)
-    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+def run_steps(steps, phase):
+    """Send already validated steps in order through API Only (as dry runs when phase is dry-run),
+    capturing created ids for later steps and stopping at the first uncertain result. Never retries.
+    Returns (the indexes of the steps sent, what they captured)."""
     captured, done = {}, []
     try:
         for step in steps:
@@ -1745,6 +1740,18 @@ def run_plan(args):
             raise                 # nothing was written: an ordinary refusal
         raise GuardUncertain("plan stopped after %d of %d steps; the writes already made stand "
                              "and are not retried: %s" % (len(done), len(steps), err))
+    return done, captured
+
+
+def run_plan(args):
+    """Show every step as one dry run, then, on --yes, send them in order through API Only."""
+    steps = plan_steps(definition_file(args.definition))
+    phase = operation_phase(args)
+    document = {"operation": "run-plan", "phase": phase, "course_id": args.course_id, "steps": steps}
+    digest = plan_digest(document)
+    bind(args, digest)
+    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+    done, captured = run_steps(steps, phase)
     print(json.dumps({"operation": "run-plan", "phase": phase, "steps_written": len(done),
                       "steps_total": len(steps), "captured": captured}, separators=(",", ":"), sort_keys=True))
 
@@ -2040,14 +2047,240 @@ def copy_outcome(args, migration_id, body, dates, zone):
                              % json.dumps(unshifted[:10]))
     return {"operation": "course-copy", "phase": "yes", "migration_id": migration_id, "workflow_state": final,
             "read_back": read_back, "issues": cap(found, 50),
+            "next_step": "holidays and a new class time are not applied by a copy: ask the instructor, then run course-reschedule",
             "course_check": check_course(args.course_id, whole_days(dates["new_start"], dates["new_end"], zone))}
+
+
+# course-reschedule: holidays and a new meeting time, applied to the dates Canvas holds in one course.
+RESCHEDULE_LIMIT = 200
+RESCHEDULE_ASSIGNMENTS = ("courses/%s/assignments?include[]=all_dates&include[]=checkpoints"
+                          "&override_assignment_dates=false&per_page=100")
+KIND_DATES = {"assignment": ("due_at", "unlock_at", "lock_at"), "quiz": ("due_at", "unlock_at", "lock_at"),
+              "discussion_topic": ("delayed_post_at", "lock_at"), "module": ("unlock_at",)}
+SKIPS = (("in_closed_grading_period", "in a closed grading period"),
+         ("has_sub_assignments", "checkpoint dates not moved"), ("restricted_by_master_course", "locked by a blueprint"))
+OWN_DATES = "has section or student dates: change them in Assign To"
+NEW_QUIZ_NOTE = "New Quizzes may keep their own dates inside the quiz: check them"
+ANNOUNCEMENT_NOTE = "announcements and calendar events are not changed or checked"
+
+
+def clock(value, label):
+    match = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)", value) if isinstance(value, str) else None
+    if not match:
+        raise OperationError("%s must be a time written HH:MM" % label)
+    return datetime.time(int(match.group(1)), int(match.group(2)))
+
+
+def reschedule_definition(value):
+    """(class days, (new start, new end), (old start, old end) or None, holiday ranges), each checked."""
+    definition = exact_object(value, ("meetings",), ("from_time", "holidays"))
+    meetings = exact_object(definition["meetings"], ("days", "start", "end"))
+    days = meetings["days"]
+    if not isinstance(days, list) or not days or any(isinstance(d, bool) or not isinstance(d, int) or not 0 <= d <= 6
+                                                     for d in days):
+        raise OperationError("meetings.days must be a non-empty list of weekday numbers 0-6 (0 is Sunday)")
+    new = (clock(meetings["start"], "meetings.start"), clock(meetings["end"], "meetings.end"))
+    if not new[0] < new[1] or datetime.time() in new:     # Canvas bumps a due or lock time of 00:00 to 23:59:59
+        raise OperationError("meetings must start before they end, and neither may be 00:00")
+    old = None
+    if "from_time" in definition:
+        section = exact_object(definition["from_time"], ("start", "end"))
+        old = (clock(section["start"], "from_time.start"), clock(section["end"], "from_time.end"))
+        if not old[0] < old[1]:
+            raise OperationError("from_time must start before it ends")
+    holidays = definition.get("holidays", [])
+    if not isinstance(holidays, list) or len(holidays) > 40:
+        raise OperationError("holidays must be a list of at most 40")
+    if not old and not holidays:
+        raise OperationError("give from_time, holidays, or both")
+    ranges = []
+    for holiday in holidays:
+        holiday = exact_object(holiday, ("start", "end", "name"))
+        text(holiday["name"], "holiday name")
+        first, last = local_day(holiday["start"], "holiday start"), local_day(holiday["end"], "holiday end")
+        if last < first:
+            raise OperationError("holiday %s ends before it starts" % holiday["name"])
+        ranges.append((first, last))
+    return sorted(set(days)), new, old, ranges
+
+
+def landing(day, ranges, days):
+    """None unless `day` is on a holiday; then the first class day after that holiday, skipping any
+    holiday it meets (two breaks in a row)."""
+    ends = [last for first, last in ranges if first <= day <= last]
+    if not ends:
+        return None
+    after = max(ends) + datetime.timedelta(days=1)
+    while after.isoweekday() % 7 not in days or any(first <= after <= last for first, last in ranges):
+        after += datetime.timedelta(days=1)
+    return after
+
+
+def local_instant(day, at, zone):
+    """The UTC instant of that local time, or None when the clocks skip it that day."""
+    when = datetime.datetime.combine(day, at, zone).astimezone(datetime.timezone.utc)
+    return when if when.astimezone(zone).time() == at else None
+
+
+def utc_text(when):
+    return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def reschedule_item(kind, item, plan, zone, now, bounds, dependent):
+    """(the new instant of each date this run would write, the reasons it must not be written, the
+    rule that moves it), by
+    rules 0 to 5 of the design: only future dates move; a holiday moves the item's future dates by
+    the same days; the old class time becomes the new on a class day; the item moves whole or not."""
+    days, new_times, old_times, ranges = plan
+    at = {f: instant(item.get(f)) for f in KIND_DATES[kind]}
+    at = {f: v for f, v in at.items() if v}
+    anchor = "unlock_at" if kind == "module" else "due_at"
+    shift, new, why = None, {}, []
+    if at.get(anchor) and at[anchor] > now:
+        day = at[anchor].astimezone(zone).date()
+        target = landing(day, ranges, days)
+        shift = (target - day).days if target else None
+    for field, when in at.items():
+        if when <= now:
+            continue                                # rule 0: a past date stays, and never blocks the item
+        local = when.astimezone(zone)
+        day, at_time = local.date(), local.time().replace(microsecond=0)
+        minute = at_time.replace(second=0)
+        if shift is not None:
+            day += datetime.timedelta(days=shift)
+        elif landing(day, ranges, days):
+            why.append("%s is on a holiday and %s: change it by hand"
+                       % (field, "its due date is not" if anchor in at else "the item has no due date to move it by"))
+        if old_times and minute in old_times:
+            if day.isoweekday() % 7 in days:
+                at_time = new_times[old_times.index(minute)]
+            elif shift is None:
+                why.append("%s is at the old class time on a day that is not a new class day" % field)
+        moved = local_instant(day, at_time, zone)
+        if moved == when:
+            continue                                # rule 5: nothing changes
+        if moved is None:
+            why.append("%s: that local time does not exist on %s (the clocks change)" % (field, day))
+        elif moved <= now:
+            why.append("%s would move into the past" % field)
+        elif field in ("due_at", "lock_at") and moved.astimezone(zone).time() == datetime.time():
+            why.append("%s would be at midnight, which Canvas changes to 23:59" % field)
+        elif kind == "assignment" and item.get("has_submitted_submissions") is not False \
+                and field in ("due_at", "lock_at") and moved < when:
+            why.append("%s has submissions, not moved earlier" % field)
+        else:
+            new[field] = moved
+    rule = "time" if shift is None else "holiday"
+    if why or not new:
+        return {}, why, rule
+    final = dict(at, **new)
+    why = ["%s is outside the term" % f for f, v in new.items() if not bounds[0] <= v <= bounds[1]]
+    due, lock, unlock = final.get("due_at"), final.get("lock_at"), final.get("unlock_at") or final.get("delayed_post_at")
+    why += ["%s %s" % row for row in order_problems(due, unlock, lock)]
+    if not due and unlock and lock and unlock > lock:
+        why.append("%s opens after it closes" % ("delayed_post_at" if "delayed_post_at" in final else "unlock_at"))
+    for name, value in dependent.items():
+        why += ["%s is before the new %s" % (name, f) for f in ("due_at", "lock_at")
+                if f in new and instant(value) and instant(value) < new[f]]
+    return ({}, why, rule) if why else (new, [], rule)
+
+
+def reschedule_plan(args):
+    """Everything the reschedule depends on, read now; the document that is shown, bound and sent."""
+    definition = definition_file(args.definition)
+    plan = reschedule_definition(definition)
+    course = guard_get("courses/%s?include[]=term" % args.course_id).get("object") or {}
+    zone, source = instructor_zone(course.get("time_zone"))
+    if not isinstance(zone, zoneinfo.ZoneInfo):
+        raise OperationError("no usable time zone in your Canvas profile or the course; set your profile's time zone first")
+    bounds = term_bounds(course, zone, None, None)
+    now = utcnow()
+    reads = dict(CHECK_READS)
+    assignments, quizzes = all_items(RESCHEDULE_ASSIGNMENTS % args.course_id), all_items(reads["quizzes"] % args.course_id)
+    topics, modules = all_items(reads["discussion_topics"] % args.course_id), all_items(reads["modules"] % args.course_id)
+    if any(item.get("in_paced_course") for item in assignments + quizzes):
+        raise OperationError("this course uses course pacing: change its dates in the course pace")
+    quiz_answers = {q["assignment_id"]: q.get("show_correct_answers_at") for q in quizzes if q.get("assignment_id")}
+    own = {t["assignment_id"] for t in topics if t.get("assignment_id") and (t.get("delayed_post_at") or t.get("lock_at"))}
+    items = ([("assignment", a, "assignments", "assignment") for a in assignments]
+             + [("quiz", q, "quizzes", "quiz") for q in quizzes if not q.get("assignment_id")]
+             + [("discussion_topic", t, "discussion_topics", None) for t in topics if not t.get("assignment_id")]
+             + [("module", m, "modules", "module") for m in modules])
+    moves, flagged, steps, notes, notified = [], [], [], [ANNOUNCEMENT_NOTE], 0
+    for kind, item, collection, wrapper in items:
+        dependent = {name: item.get(name) for name in ("peer_reviews_assign_at", "show_correct_answers_at")}
+        if kind == "assignment":
+            dependent["show_correct_answers_at"] = quiz_answers.get(item.get("id"))
+        new, why, rule = reschedule_item(kind, item, plan, zone, now, bounds, dependent)
+        skips = [reason for key, reason in SKIPS if item.get(key)]
+        if overridden(item) or item.get("only_visible_to_overrides") or item.get("ungraded_discussion_overrides"):
+            skips.append(OWN_DATES)
+        if item.get("id") in own:
+            skips.append("topic has its own dates")
+        if kind == "discussion_topic" and not isinstance(item.get("published"), bool):
+            skips.append("published state not shown by Canvas")
+        if kind == "discussion_topic" and item.get("locked"):
+            skips.append("closed for comments: change its dates in Canvas")   # a date write reopens it
+        if skips and (new or why or OWN_DATES in skips):
+            new, why = {}, skips                     # rule 1: skipped and flagged, whatever else the rules found
+        name = item.get("name") or item.get("title")
+        identity = {"type": kind, "id": item.get("id"), "name": name}
+        flagged += [dict(identity, reason=reason) for reason in why]
+        if not new:
+            continue
+        shown = lambda when: {"local": when.astimezone(zone).isoformat(), "utc": utc_text(when)}
+        moves += [dict(identity, field=f, rule=rule, **{"from": shown(instant(item[f])), "to": shown(v)})
+                  for f, v in new.items()]
+        body = {f: utc_text(v) for f, v in new.items()}
+        body = dict(body, published=item["published"]) if wrapper is None else {wrapper: body}
+        steps.append({"index": len(steps) + 1, "verb": "put", "capture": {}, "body": body,
+                      "path": "courses/%s/%s/%s" % (args.course_id, collection, canvas_id(str(item.get("id")), "object ID"))})
+        notified += kind == "assignment" and "due_at" in new and item.get("published") is True
+        if item.get("is_quiz_lti_assignment") and NEW_QUIZ_NOTE not in notes:
+            notes.append(NEW_QUIZ_NOTE)
+    if len(steps) > RESCHEDULE_LIMIT:
+        raise OperationError("this would change %d objects and the limit is %d; a holiday-only run can be split by "
+                             "holidays, but a time change over %d objects cannot and is refused"
+                             % (len(steps), RESCHEDULE_LIMIT, RESCHEDULE_LIMIT))
+    if course.get("workflow_state") == "completed":
+        notifications = "course concluded: nobody is notified"
+    elif course.get("workflow_state") != "available":
+        notifications = "course not published: nobody is notified"
+    elif in_term(course, now):
+        notifications = ("course published and in term: students get a due-date-changed notice for each of these "
+                         "%d published assignments" % notified)
+    else:
+        notifications = "course published but not in term: Canvas sends no due-date notices"
+    document = {"operation": "course-reschedule", "phase": operation_phase(args), "course_id": args.course_id,
+                "time_zone": {"name": str(zone), "source": source}, "meetings": definition["meetings"],
+                "from_time": definition.get("from_time"), "holidays": definition.get("holidays", []),
+                "moves": moves, "flagged": flagged, "notes": notes, "notifications": notifications,
+                "counts": {"objects": len(steps), "dates": len(moves), "flagged": len(flagged)}, "steps": steps}
+    return document, bounds
+
+
+def course_reschedule(args):
+    """One PUT per changed object, shown first, bound to the dry run, then checked against the term."""
+    document, bounds = reschedule_plan(args)
+    digest = plan_digest(document)
+    bind(args, digest)
+    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+    if operation_phase(args) == "dry-run":
+        return None
+    done, _ = run_steps(document["steps"], "yes")
+    try:
+        check = check_course(args.course_id, bounds)
+    except Exception as err:                 # the writes are proved; a check that cannot run is not a failed reschedule
+        check = "check not run: %s" % err
+    return {"operation": "course-reschedule", "phase": "yes", "steps_written": len(done),
+            "steps_total": len(document["steps"]), "course_check": check}
 
 
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
               "student-attention": student_attention, "class-outlook": class_outlook,
-              "course-check": course_check, "course-copy": course_copy,
+              "course-check": course_check, "course-copy": course_copy, "course-reschedule": course_reschedule,
               "regrade-quiz-question": regrade_quiz_question}
 
 
@@ -2095,6 +2328,7 @@ def parser():
     check.add_argument("--term-start", metavar="YYYY-MM-DD", help="default: the course's term dates")
     check.add_argument("--term-end", metavar="YYYY-MM-DD")
     subs.add_parser("course-copy", parents=[write])
+    subs.add_parser("course-reschedule", parents=[write])
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     return result
