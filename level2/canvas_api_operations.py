@@ -1225,6 +1225,12 @@ def counted(a):
     return not kinds or not kinds <= NOT_IN_CANVAS
 
 
+def order_problems(due, unlock, lock):
+    """(field, problem) for a date that opens after, or closes before, it is due."""
+    return ([("unlock_at", "opens after it is due")] if due and unlock and unlock > due else []) + \
+        ([("lock_at", "closes before it is due")] if due and lock and lock < due else [])
+
+
 def problems(a, hits):
     """What is wrong with an assignment that is about to come due, in plain phrases; each section
     date is judged by its own unlock and lock."""
@@ -1234,10 +1240,7 @@ def problems(a, hits):
     for d in hits:
         due, unlock, lock = instant(d["due_at"]), instant(d.get("unlock_at")), instant(d.get("lock_at"))
         name = " (%s)" % (d.get("title") or d.get("id")) if len(a.get("all_dates") or []) > 1 and (d.get("title") or d.get("id")) else ""
-        if unlock and unlock > due:
-            found.append("opens after it is due" + name)
-        if lock and lock < due:
-            found.append("closes before it is due" + name)
+        found += [problem + name for _, problem in order_problems(due, unlock, lock)]
     return list(dict.fromkeys(found))
 
 
@@ -1554,10 +1557,7 @@ def date_problems(kind, obj, start, end):
         at = {field: instant(dates.get(field)) for field in DATE_FIELDS if instant(dates.get(field))}
         due = at.get("due_at")
         issues = [(field, "outside the term") for field, when in at.items() if when < start or when > end]
-        if due and at.get("unlock_at", due) > due:
-            issues.append(("unlock_at", "opens after it is due"))
-        if due and at.get("lock_at", due) < due:
-            issues.append(("lock_at", "closes before it is due"))
+        issues += order_problems(due, at.get("unlock_at"), at.get("lock_at"))
         if due and obj.get("published") is False and start <= due < early:
             issues.append(("due_at", "due in the first two weeks and not published"))
         if label == "" and obj.get("all_dates_count"):    # over 25 overrides Canvas lists none of them
