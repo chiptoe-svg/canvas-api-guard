@@ -1,6 +1,6 @@
 ---
 name: canvas-api-operations
-description: Named Canvas operations - today's or this week's class outlook, a course date check, copying a course into a new term, rubric create and rubric grading, quiz question regrade, building anything that takes several writes (one approval), submission review and download, students needing attention. Use one whenever it fits; use the API Only guard for everything else.
+description: Named Canvas operations - today's or this week's class outlook, a course date check, copying a course into a new term, creating or editing Scheduler appointment groups (office hours, presentation slots), rubric create and rubric grading, quiz question regrade, building anything that takes several writes (one approval), submission review and download, students needing attention. Use one whenever it fits; use the API Only guard for everything else.
 ---
 
 # Canvas specialized operations
@@ -9,7 +9,7 @@ description: Named Canvas operations - today's or this week's class outlook, a c
 opens no network connection. Every Canvas request it makes goes through the root-owned API Only
 guard, with the same host pinning, approval, and audit record.
 
-There are ten operations, and each one exists because it computes something across several Canvas
+There are twelve operations, and each one exists because it computes something across several Canvas
 calls or validates structured input. **Anything else - any documented Canvas endpoint, any one-off
 read, any write these do not cover - belongs to the `canvas-api-guard` skill, which can do all of
 it.** A missing named operation is never a reason to decline a Canvas task. Never substitute curl,
@@ -117,6 +117,7 @@ otherwise render each page with `pdftoppm -png -scale-to 2048`. Go larger only i
 /usr/local/libexec/canvas_api_operations.py run-plan --course-id 123 --definition plan.json --dry-run
 /usr/local/libexec/canvas_api_operations.py course-copy --course-id 124 --definition copy.json --dry-run
 /usr/local/libexec/canvas_api_operations.py course-reschedule --course-id 124 --definition schedule.json --dry-run
+/usr/local/libexec/canvas_api_operations.py appointment-group --course-id 123 --definition group.json --dry-run
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --expect-plan DIGEST --yes
 ```
 
@@ -210,6 +211,36 @@ nothing: fix the request and propose a new dry run.
   course pacing is refused. At most 200 objects a run; split by holidays. After `--yes` read
   `course_check` ("check not run" is not a failed reschedule). Exit 3 means some PUTs were sent:
   read the objects back and ask; never run it again.
+
+- `appointment-group` creates, duplicates or edits a Scheduler group (office hours, presentation
+  slots) on ONE course's calendar. **Ask the instructor every time, and never fill in a default:
+  which course and who can sign up (everyone in it, named sections, or a group set, where groups
+  sign up), how many students per slot, how many slots each student may book, the dates, times and
+  slot length, and whether to publish.** The definition holds exactly one of `create`, `duplicate`
+  or `edit`:
+  `{"create": {"title": "Office hours", "who": {"sections": [7012]}, "participants_per_appointment": 1,
+  "max_appointments_per_participant": 1, "slots": [{"date": "2027-01-12", "from": "10:00", "to":
+  "12:00", "minutes": 15}], "publish": false}}` (`null` limits mean unlimited; `who` left out means
+  everyone; times are the instructor's own zone, and a block that does not divide by `minutes` or
+  has any slot boundary on a daylight-saving change is refused; a description or location cannot be
+  cleared, only changed). `{"duplicate": {"source_id": 543, "shift_days": 7,
+  "title": "...", "who": {...}}}` copies a group of this course with every slot moved by whole days at
+  the same local time; bookings and a slot's own limit are not copied (the dry run warns). `{"edit":
+  {"id": 543, "set": {"location_name": "..."}, "add_slots": [...], "remove_slots": [9002],
+  "cancel_reason": "...", "publish": true}}` changes settings, adds and removes slots. Who can sign
+  up cannot be edited (duplicate with a new `who`), and a slot is never moved: a new time is a
+  removal plus an add. Removing a booked slot, or any slot of a published group, needs `cancel_reason`; booked students are told with it.
+  The group is always created pending. **Publishing cannot be undone and notifies every student who
+  can sign up, and adding slots to a published group notifies them too:** read the dry run's `who`,
+  `limits`, `slots` and `notifications` to the instructor and get a yes before `--yes`. The
+  guard's read-back cannot see slots or publishing, so the operation reads the group itself after
+  the writes and publishes last, only when that read matches; a difference is exit 3, so inspect
+  the group in the course's Calendar (Scheduler) and do not run it again. To list groups and to delete one,
+  use the guard: `get "appointment_groups?scope=manageable&context_codes[]=course_123&include_past_appointments=true&per_page=100"`
+  (it lists groups without slots; `get appointment_groups/543` shows one group's slots with their IDs and
+  bookings, which `remove_slots` needs)
+  and `delete appointment_groups/543 -d '{"cancel_reason": "..."}'` (a reason in the path is
+  refused for its spaces; deleting a published group notifies its students).
 
 Definitions are deliberately narrow, and any other field is refused. A rubric:
 `{"title": "Lab report", "criteria": [{"description": "Method", "points": 10, "ratings": [{"description":

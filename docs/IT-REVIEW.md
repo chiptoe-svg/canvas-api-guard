@@ -403,7 +403,7 @@ nothing.
 announcements, calendar events, modules and pages and reports their dates against the term; it
 writes nothing. It reads course content, not submissions, grades or the roster, but it does read
 and print the titles of section and student date overrides, and an instructor may have named one
-after a student. `class-outlook`, `course-check` and `course-copy` also read the instructor's own
+after a student. `class-outlook`, `course-check`, `course-copy` and `appointment-group` also read the instructor's own
 profile (`users/self/profile`) and use only its time zone.
 
 It also provides named rubric, rubric-grading, and submission-review workflows. Each accepts
@@ -444,6 +444,19 @@ will email students; `--yes` is refused unless `--expect-plan` is the digest of 
 again against live Canvas first, so a changed course or definition is refused with nothing sent.
 Its writes are at most 200 objects, and an uncertain one stops the run, is reported with the
 steps already made, and is never retried. It reuses the `run-plan` executor.
+
+`appointment-group` creates, duplicates or edits one course's Scheduler group through the guard's
+`post`, `put` and `delete`. The guard cannot match a group's slots or whether it was published: its
+read-back does include them, but under other names (`appointments`, `workflow_state`) than the
+fields sent (`new_appointments`, `publish`), so after the writes the operation reads the group once
+and compares its state, settings, sign-up limits, sub-contexts and the exact set of slot times with
+what it sent. A group is always created pending; the publish, which Canvas cannot undo and which
+notifies the course's students, is the last write and is sent only when that comparison passes,
+then proved by a further read. Any difference, or a refused write after the first, is exit 3 and
+nothing is retried. The dry run names who is notified; each write is bound to it by the digest,
+which includes every slot's current booking count, so a booking made after the dry run refuses
+the `--yes` run. It reads the course's section names or a group set's name, and the group it
+changes or copies, with its slots and booking counts; no student is named.
 
 ## Residual risks
 

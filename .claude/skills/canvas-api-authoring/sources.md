@@ -1398,6 +1398,8 @@ params:
 fetched: 2026-11-29
 endpoints:
 - GET /api/v1/calendar_events
+- PUT /api/v1/calendar_events/:id
+- DELETE /api/v1/calendar_events/:id
 params:
 - context_codes[]
 - all_events
@@ -1409,6 +1411,48 @@ params:
 - hidden
 - all_day_date
 - appointment_group_id
+- calendar_event[start_at]
+- calendar_event[end_at]
+- cancel_reason
+- participants_per_appointment
+- available_slots
+- child_events_count
+
+### https://canvas.instructure.com/doc/api/appointment_groups.html
+fetched: 2026-11-29
+endpoints:
+- GET /api/v1/appointment_groups
+- POST /api/v1/appointment_groups
+- GET /api/v1/appointment_groups/:id
+- PUT /api/v1/appointment_groups/:id
+- DELETE /api/v1/appointment_groups/:id
+params:
+- scope
+- context_codes[]
+- include_past_appointments
+- include[]
+- appointment_group[context_codes][]
+- appointment_group[sub_context_codes][]
+- appointment_group[title]
+- appointment_group[description]
+- appointment_group[location_name]
+- appointment_group[location_address]
+- appointment_group[publish]
+- appointment_group[participants_per_appointment]
+- appointment_group[min_appointments_per_participant]
+- appointment_group[max_appointments_per_participant]
+- appointment_group[new_appointments][X][]
+- appointment_group[participant_visibility]
+- appointment_group[allow_observer_signup]
+- cancel_reason
+- workflow_state
+- appointments_count
+- new_appointments
+- participant_type
+- sub_context_codes
+- context_codes
+- reserved_times
+- all_context_codes
 
 ### https://canvas.instructure.com/doc/api/assignments.html
 fetched: 2026-11-29

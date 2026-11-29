@@ -60,7 +60,7 @@ Do not trust either tool past its boundary, and do not answer a capability quest
 | building, publishing or scoring a quiz | `references/quizzes.md` |
 | building a rubric, grading with it, or touching final grades | `references/rubrics-and-grades.md` |
 | finding, downloading or uploading student work and files | `references/submissions-and-files.md` |
-| posting an announcement, or building modules, pages or a home page | `references/course-content.md` |
+| posting an announcement, building modules, pages or a home page, or Scheduler appointment groups | `references/course-content.md` |
 
 Start with `references/passthrough-or-function.md`. The shape of the thing you are building
 decides more than any endpoint detail does.
