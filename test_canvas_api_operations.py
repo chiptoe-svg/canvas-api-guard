@@ -1978,6 +1978,14 @@ class TestOutlookToday(unittest.TestCase):
         self.assertEqual(rows, {1: ["not published"], 2: ["closes before it is due (Section B)"],
                                 4: ["opens after it is due"]})
 
+    def test_a_section_that_opens_after_it_is_due_is_named(self):
+        soon = "2026-12-03T03:00:00Z"
+        canvas = self.canvas([assignment(1, None, all_dates=[
+            {"due_at": soon, "unlock_at": "2026-12-05T00:00:00Z", "title": "Section A"},
+            {"due_at": soon, "unlock_at": "2026-12-01T00:00:00Z", "title": "Section B"}])])
+        rows = canvas.run("today")["courses"][0]["fix_before_due"]["items"]
+        self.assertEqual([row["problems"] for row in rows], [["opens after it is due (Section A)"]])
+
     def test_section_dates_canvas_did_not_list_are_flagged_not_dropped(self):
         canvas = self.canvas([
             assignment(1, None, has_overrides=True, all_dates_count=30, all_dates=[{"due_at": LOCAL_LATE_NIGHT}]),
