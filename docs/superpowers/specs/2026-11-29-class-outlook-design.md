@@ -35,15 +35,20 @@ chosen on each run.
 
 ## Reads per course (bounded)
 
-1. `courses/:id/assignments?per_page=100` (all pages). Fields used: id, name, due_at,
+1. `courses/:id/assignments?include[]=all_dates&per_page=100` (all pages). An assignment's due dates
+   are every `due_at` in `all_dates`, or its own `due_at` when there are none; it is in a window
+   when any of them is, and rows with several dates say `sections: true`. More dates than Canvas
+   lists (25) is flagged. Fields used: id, name, due_at,
    unlock_at, lock_at, published, points_possible, grading_type, needs_grading_count (returned to
    graders without an include), has_overrides, html_url, submission_types, omit_from_final_grade.
 2. `courses/:id/enrollments?type[]=StudentEnrollment&state[]=active&per_page=100` (all pages):
    user id and name, `grades.current_score`, `last_activity_at`. `last_activity_at` needs a
    permission teachers usually have. When it's absent, say "activity not available", never
    "inactive".
-3. `courses/:id/students/submissions?student_ids[]=all&assignment_ids[]=…&per_page=100`, only
-   for the assignments the period needs, chunked under URL length (no more than 50 ids per request).
+3. `courses/:id/students/submissions?student_ids[]=all&grouped=1&assignment_ids[]=…&per_page=100`
+   (a list of students, each with `submissions`, 100 students a page), only for the assignments the
+   period needs, chunked under URL length (no more than 50 ids per request). Late work is one more
+   read with `submitted_since` (start of yesterday) and no assignment ids.
    Fields used: user_id, assignment_id, workflow_state, submitted_at, graded_at, late, missing,
    excused, score. `include[]=submission_comments` is added only for `today`, and only for
    assignments due within the last 14 days, to find comments waiting on a reply.
@@ -65,8 +70,8 @@ Per course:
   problem is a plain phrase. Cap 10.
 - **late_since_yesterday**: submissions marked `late` that came in since the start of
   yesterday, counted per assignment.
-- **comments_waiting**: submissions whose last comment was written by the student and is newer
-  than `graded_at` (or ungraded). Gives student name, assignment, and comment time; the comment
+- **comments_waiting**: graded submissions whose last comment was written by the student and is
+  newer than `graded_at`, for work due in the last 14 days (`comments_window_days`). Gives student name, assignment, and comment time; the comment
   text isn't included. Cap 10.
 
 Across courses: `to_grade_total`, and `unread_messages` (the one count).

@@ -362,7 +362,10 @@ instructure/canvas-lms source), cited per line; master is not Clemson's deployed
   teaches. Each course carries `workflow_state`, `start_at`, `end_at`,
   `restrict_enrollments_to_course_dates`, `time_zone`, `term` (with `start_at`, `end_at`) and the
   caller's `enrollments` (`type`, `enrollment_state`) (docs:
-  https://canvas.instructure.com/doc/api/courses.html). There is no "is current" flag: compare
+  https://canvas.instructure.com/doc/api/courses.html). `type` is `Enrollment.sis_type`, so
+  `"teacher"` for a TeacherEnrollment, `"ta"`, `"student"` and so on (source:
+  lib/api/v1/course_json.rb#default_enrollment_attributes, app/models/enrollment.rb#SIS_TYPES).
+  There is no "is current" flag: compare
   the dates yourself (course dates when `restrict_enrollments_to_course_dates`, else the term's).
   Section date overrides are not applied.
 - `GET /api/v1/users/self/profile` returns `time_zone` as an IANA name, falling back to the
@@ -372,13 +375,23 @@ instructure/canvas-lms source), cited per line; master is not Clemson's deployed
 - `GET /api/v1/courses/:course_id/enrollments?type[]=StudentEnrollment&state[]=active` returns
   `grades.current_score` and, only when the caller has `:read_reports`, `last_activity_at` (docs:
   https://canvas.instructure.com/doc/api/enrollments.html; source: lib/api/v1/user.rb#enrollment_json).
-  An absent `last_activity_at` means "not reported", not "inactive"; `null` is a student who never
-  entered the course.
+  An absent `last_activity_at` means "not reported", not "inactive"; `null` is a student with no
+  recorded activity (class-outlook reports that only when some student in the course has a value).
 - `GET /api/v1/conversations/unread_count` returns `{"unread_count": "7"}`, a string, for the
   whole user across all courses (docs: https://canvas.instructure.com/doc/api/conversations.html;
   source: conversations_controller.rb#unread_count).
-- `GET /api/v1/courses/:course_id/students/submissions?student_ids[]=all&assignment_ids[]=...`
-  returns only published assignments, and an unpublished id gets 403; `late`, `missing`,
+- `GET /api/v1/courses/:course_id/assignments?include[]=all_dates` adds `all_dates`, one entry
+  per section override plus a `base: true` entry, each with `due_at`, `unlock_at`, `lock_at`. The
+  assignment's own `due_at` is only the "Everyone" date, null when every section has its own. At
+  25 or more overrides `all_dates` is `[]` and `all_dates_count` is given (source:
+  lib/api/v1/assignment.rb, ALL_DATES_LIMIT).
+- `GET /api/v1/courses/:course_id/students/submissions?student_ids[]=all&grouped=1&per_page=100`
+  returns a list of `{user_id, section_id, submissions: [...]}`, paged by STUDENT (100 a page, a
+  student with nothing still listed), instead of 100 submissions a page; `submitted_since` (ISO
+  8601, strictly after, rows with no `submitted_at` excluded) and `workflow_state` (exact match)
+  narrow each student's `submissions` (source: submissions_api_controller.rb#for_students).
+  Without `assignment_ids[]` it covers every published assignment.
+  It returns only published assignments, and an unpublished id gets 403; `late`, `missing`,
   `excused`, `workflow_state`, `submitted_at`, `graded_at` are on each row, and
   `include[]=submission_comments` adds each comment's `author_id` and `created_at` (docs:
   https://canvas.instructure.com/doc/api/submissions.html; source: lib/api/v1/submission.rb).

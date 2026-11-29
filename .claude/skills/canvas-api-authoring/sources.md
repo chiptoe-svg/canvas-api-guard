@@ -194,6 +194,32 @@ endpoints:
 params:
 - unread_count
 
+### https://canvas.instructure.com/doc/api/submissions.html
+fetched: 2026-11-29
+endpoints:
+- GET /api/v1/courses/:course_id/students/submissions
+params:
+- student_ids[]
+- assignment_ids[]
+- grouped
+- submitted_since
+- workflow_state
+
+### https://canvas.instructure.com/doc/api/assignments.html
+fetched: 2026-11-29
+endpoints:
+- GET /api/v1/courses/:course_id/assignments
+params:
+- all_dates
+
+### https://canvas.instructure.com/doc/api/courses.html
+fetched: 2026-11-29
+endpoints:
+- GET /api/v1/courses
+params:
+- enrollment_type
+- enrollment_state
+
 ## references/assignments.md
 
 ### https://canvas.instructure.com/doc/api/assignments.html

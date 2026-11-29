@@ -35,10 +35,15 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
   to fix before it is due, then late work and student comments waiting. Every list has a `more`
   count: say so rather than imply the list is complete. `courses_skipped` names a course Canvas
   refused; report it. Canvas may not count New Quizzes' items needing grading, so say that when
-  grading is shown. The week report's `students_to_contact` is a list of facts to check (missing
-  work, no activity, current score), with its thresholds, not a risk rating or a prediction. Name
+  grading is shown. Dates follow every section's own due date: a row with `sections: true` lists
+  them in `due_dates`, and a `note` or `dates_not_listed` means Canvas did not list every
+  section date, so say the dates may be incomplete. `comments_waiting` covers only work due in
+  the last `comments_window_days` (14) days: say so; late work covers every assignment. Work
+  handed in outside Canvas (`submissions: "not collected in Canvas"`) has no counts. The week report's `students_to_contact` is a list of facts to check
+  (missing work, no activity, current score), with its thresholds, not a risk rating or a prediction. Name
   students only when the instructor asked who to contact; otherwise give counts. `activity: not
-  available` means Canvas did not report last activity: never say a student is inactive then.
+  available` means Canvas did not report last activity: never say a student is inactive then. In a
+  course that does report it, "no recorded course activity" means Canvas has none for that student.
 
 ## Reading student work (a local copy is made)
 
