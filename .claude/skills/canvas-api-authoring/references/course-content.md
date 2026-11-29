@@ -645,3 +645,33 @@ Used by `course-check`. Evidence: the research notes of 2026-11-29, cited per li
   lists them as not checked.
 - Not readable as dates at all: dates typed into page, assignment or syllabus text, and the
   settings inside New Quizzes or an LTI tool.
+
+## What class covers: reads used by class-outlook
+
+Evidence: the research notes of 2026-11-29 (canvas-lms master 1c9f0bb), cited per line.
+
+- Modules: `GET /api/v1/courses/:course_id/modules?include[]=items&include[]=content_details&per_page=100`
+  (docs: https://canvas.instructure.com/doc/api/modules.html). Canvas inlines `items` only for a
+  module with 100 or fewer visible items; over that the key is absent and `items_count` says how
+  many (source: `lib/api/v1/context_module.rb#module_json`). The only module date is `unlock_at`;
+  a teacher's listing has no `state` and carries `published`. A module item's `content_details`
+  dates are the caller's overridden dates, so for a teacher the latest section date: take dates
+  from the assignment's `all_dates` entry with `base: true` instead.
+  A Quiz or Discussion item's `content_id` is the quiz or topic id, not an assignment id; the
+  assignment is the quiz's `assignment_id` or the topic's `assignment_id`.
+- Calendar events: `GET /api/v1/calendar_events?type=event&context_codes[]=course_N&start_date=S&end_date=E&per_page=100`
+  (docs: https://canvas.instructure.com/doc/api/calendar_events.html). Send both bounds, as `Z`
+  instants (a lone past `start_date` runs to the end of today); matching is overlap, inclusive at both
+  ends. A course event with section children is returned as a `hidden: true` parent plus the
+  children, so drop the parent. All-day events carry `all_day_date`. Office-hour slots carry
+  `appointment_group_id` (source: `app/controllers/calendar_events_api_controller.rb#index`,
+  `lib/api/v1/calendar_event.rb#calendar_event_json`).
+- Classic quizzes: `GET /api/v1/courses/:course_id/quizzes` has `quiz_type` (`assignment` is a
+  graded quiz), `question_count` and `assignment_id` (docs: https://canvas.instructure.com/doc/api/quizzes.html).
+  A New Quiz is not in that list: it is an assignment with `is_quiz_lti_assignment: true`
+  (source: `lib/api/v1/assignment.rb#assignment_json`); its questions are not readable.
+- Syllabus: `GET /api/v1/courses/:id?include[]=syllabus_body` is HTML, prose only (source:
+  `lib/api/v1/course.rb`).
+- Assignments have no "visible to students since" date; `created_at` is the copy time in a copied
+  course, so "introduced this week" uses `unlock_at`, the module's `unlock_at`, or the due date
+  (source: `lib/api/v1/assignment.rb#assignment_json`).
