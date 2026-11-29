@@ -1268,6 +1268,100 @@ def class_outlook(args):
     return result
 
 
+# course-check: every date in a course against its term, before a term starts or after a copy.
+DATE_FIELDS = ("due_at", "unlock_at", "lock_at", "peer_reviews_due_at", "delayed_post_at", "todo_date",
+               "publish_at", "start_at", "end_at")
+CHECK_READS = (("assignments", "courses/%s/assignments?include[]=all_dates&per_page=100"),
+               ("quizzes", "courses/%s/quizzes?per_page=100"),
+               ("discussion_topics", "courses/%s/discussion_topics?per_page=100"),
+               ("announcements", "courses/%s/discussion_topics?only_announcements=true&per_page=100"),
+               ("calendar_events", "calendar_events?type=event&context_codes[]=course_%s&all_events=true&per_page=100"),
+               ("modules", "courses/%s/modules?per_page=100"),
+               ("pages", "courses/%s/pages?per_page=100"))
+NOT_CHECKED = ["dates typed into page, assignment, announcement and syllabus text",
+               "New Quizzes and LTI tool dates: only the Canvas assignment's own dates are checked",
+               "file and folder availability dates"]
+
+
+def instructor_zone(course):
+    try:
+        profile = (guard_get("users/self/profile").get("object") or {}).get("time_zone")
+    except OperationError:
+        profile = None
+    return local_zone(profile, course.get("time_zone"))
+
+
+def local_day(value, label):
+    try:
+        return datetime.date.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise OperationError("%s must be a date written YYYY-MM-DD" % label)
+
+
+def whole_days(first, last, zone):
+    """[local midnight of the first day, the last instant of the last day]."""
+    return (datetime.datetime.combine(first, datetime.time(), zone),
+            datetime.datetime.combine(last, datetime.time.max, zone))
+
+
+def term_bounds(course, zone, start, end):
+    """The given days, else the course's own dates when enrollment is restricted to them, else
+    its term's, else its own: the first pair with both ends."""
+    flags = "pass --term-start YYYY-MM-DD --term-end YYYY-MM-DD"
+    if start or end:
+        if not (start and end):
+            raise OperationError("give both --term-start and --term-end, or neither")
+        bounds = whole_days(local_day(start, "--term-start"), local_day(end, "--term-end"), zone)
+    else:
+        term = course.get("term") or {}
+        pairs = [(instant(d.get("start_at")), instant(d.get("end_at")))
+                 for d in ((course, term) if course.get("restrict_enrollments_to_course_dates") else (term, course))]
+        bounds = next((pair for pair in pairs if all(pair)), None)
+        if not bounds:
+            raise OperationError("course %s has no term or course dates; %s" % (course.get("id"), flags))
+    if bounds[1] <= bounds[0]:
+        raise OperationError("the term must end after it starts; %s" % flags)
+    return bounds
+
+
+def date_problems(kind, obj, start, end):
+    """Each date of one object outside the term or out of order, and work due unpublished in
+    the first two weeks. An assignment's override dates (all_dates) are checked beside its own."""
+    rows, early = [], start + datetime.timedelta(days=14)
+    for dates in [obj] + [d for d in obj.get("all_dates") or [] if not d.get("base")]:
+        label = "" if dates is obj else " (%s)" % dates.get("title")
+        at = {field: instant(dates.get(field)) for field in DATE_FIELDS if instant(dates.get(field))}
+        due = at.get("due_at")
+        issues = [(field, "outside the term") for field, when in at.items() if when < start or when > end]
+        if due and at.get("unlock_at", due) > due:
+            issues.append(("unlock_at", "opens after it is due"))
+        if due and at.get("lock_at", due) < due:
+            issues.append(("lock_at", "closes before it is due"))
+        if due and obj.get("published") is False and start <= due < early:
+            issues.append(("due_at", "due in the first two weeks and not published"))
+        rows += [{"type": kind, "id": obj.get("id", obj.get("page_id")), "name": obj.get("name") or obj.get("title"),
+                  "field": field + label, "value": dates.get(field), "problem": problem} for field, problem in issues]
+    return rows
+
+
+def check_course(course_id, bounds):
+    counts, found = {}, []
+    for kind, path in CHECK_READS:
+        rows = all_items(path % course_id)
+        counts[kind] = len(rows)
+        found += [row for obj in rows for row in date_problems(kind, obj, *bounds)]
+    return {"term": {"start": bounds[0].isoformat(), "end": bounds[1].isoformat()}, "counts": counts,
+            "problems": cap(found, 50), "not_checked": NOT_CHECKED}
+
+
+def course_check(args):
+    course = guard_get("courses/%s?include[]=term" % args.course_id).get("object") or {}
+    zone, source = instructor_zone(course)
+    bounds = term_bounds(course, zone, args.term_start, args.term_end)
+    return dict(check_course(args.course_id, bounds), operation="course-check", course_id=args.course_id,
+                name=course.get("name"), time_zone={"name": str(zone), "source": source})
+
+
 # Each of these computes across several Canvas calls or validates structured input. An
 # operation that is one API call belongs in API Only, with the Canvas documentation.
 PLAN_STEP_LIMIT = 50
@@ -1364,7 +1458,7 @@ OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
               "student-attention": student_attention, "class-outlook": class_outlook,
-              "regrade-quiz-question": regrade_quiz_question}
+              "course-check": course_check, "regrade-quiz-question": regrade_quiz_question}
 
 
 def parser():
@@ -1406,6 +1500,10 @@ def parser():
     which = outlook.add_mutually_exclusive_group(required=True)
     which.add_argument("--course-id", action="append", type=lambda value: canvas_id(value, "course ID"))
     which.add_argument("--all-current", action="store_true")
+    check = subs.add_parser("course-check")
+    check.add_argument("--course-id", type=lambda value: canvas_id(value, "course ID"), required=True)
+    check.add_argument("--term-start", metavar="YYYY-MM-DD", help="default: the course's term dates")
+    check.add_argument("--term-end", metavar="YYYY-MM-DD")
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     return result

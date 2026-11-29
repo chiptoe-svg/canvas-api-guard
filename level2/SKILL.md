@@ -9,7 +9,7 @@ description: Use named Canvas Specialized Functions for rubric creation and rubr
 token and opens no network connection. Every Canvas request it makes goes through the
 root-owned API Only guard, with the same host pinning, approval, and audit record.
 
-There are eight operations, and each one exists because it computes something across several
+There are nine operations, and each one exists because it computes something across several
 Canvas calls or validates structured input. **Anything else - any documented Canvas endpoint,
 any one-off read, any write these do not cover - belongs to the `canvas-api-guard` skill, which
 can do all of it.** A missing named operation is never a reason to decline a Canvas task.
@@ -21,6 +21,7 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
 /usr/local/libexec/canvas_api_operations.py student-attention --course-id 123 --limit 20
 /usr/local/libexec/canvas_api_operations.py class-outlook --period today --all-current
 /usr/local/libexec/canvas_api_operations.py class-outlook --period week --course-id 123 --course-id 456
+/usr/local/libexec/canvas_api_operations.py course-check --course-id 123 --term-start 2027-01-11 --term-end 2027-05-07
 ```
 
 - `student-attention` joins Canvas’s analytics summaries with a name lookup for only the
@@ -39,6 +40,14 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
   work, no activity, current score), with its thresholds, not a risk rating or a prediction. Name
   students only when the instructor asked who to contact; otherwise give counts. `activity: not
   available` means Canvas did not report last activity: never say a student is inactive then.
+- `course-check` is the answer to "are my dates right for this term", before a term starts or
+  after a copy. It reads assignments (with their section and student dates), quizzes,
+  discussions, announcements, calendar events, modules and pages, and lists each date outside
+  the term, each item that opens after or closes before it is due, and unpublished work due in
+  the first two weeks. The term is the course's own (the result names it); `--term-start` and
+  `--term-end` (both, in the instructor's time zone, whole days) override it. Report `counts`,
+  then `problems` (say when `more` is not 0), and always say what `not_checked` lists: dates
+  typed into text, New Quizzes and LTI tool dates, and file dates are not checked.
 
 ## Reading student work (a local copy is made)
 

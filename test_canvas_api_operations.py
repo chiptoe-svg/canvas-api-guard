@@ -314,7 +314,7 @@ class TestLevel2Operations(unittest.TestCase):
 
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
-            "class-outlook", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
+            "class-outlook", "course-check", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
             "prepare-submission-review", "regrade-quiz-question", "run-plan", "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
@@ -2036,3 +2036,135 @@ class TestOutlookWeek(unittest.TestCase):
                          [(3, ["not published"]), (1, [])])
         self.assertEqual(ahead["to_grade"]["items"][0]["oldest_waiting_since"], "2026-11-25T12:00:00Z")
         self.assertNotIn("unread_messages", week)
+
+
+SPRING = term("2027-01-11T05:00:00Z", "2027-05-08T04:00:00Z")     # Jan 11 - May 8, New York
+
+
+class CheckCanvas(object):
+    """A fake guard_get for course-check and course-copy: the course, the profile's zone, and one
+    list per kind of object, keyed by course."""
+    def __init__(self, courses=None, zone="America/New_York", **rows):
+        self.courses = courses or {"12": {"id": 12, "name": "Bio 102", "term": SPRING}}
+        self.zone, self.rows, self.paths = zone, rows, []
+
+    def __call__(self, path):
+        self.paths.append(path)
+        if path.startswith("users/self/profile"):
+            return {"object": {"time_zone": self.zone}}
+        match = re.fullmatch(r"courses/(\d+)\?include\[\]=term", path)
+        if match:
+            if match.group(1) not in self.courses:
+                raise operations.OperationError("API Only guard failed: 404 not found")
+            return {"object": self.courses[match.group(1)]}
+        if path in self.rows:
+            return self.rows[path]
+        for kind, template in operations.CHECK_READS:
+            if path == template % 12:
+                return {"items": self.rows.get(kind, []), "next": None}
+        raise AssertionError("unexpected read %s" % path)
+
+
+def checked(canvas, start=None, end=None):
+    args = mock.Mock(course_id="12", term_start=start, term_end=end)
+    with mock.patch.object(operations, "guard_get", side_effect=canvas):
+        return json.loads(json.dumps(operations.course_check(args)))
+
+
+def found(report):
+    return [(row["type"], row["field"], row["problem"]) for row in report["problems"]["items"]]
+
+
+class TestCourseCheck(unittest.TestCase):
+    def test_a_date_outside_the_term_is_flagged_and_one_inside_is_not(self):
+        report = checked(CheckCanvas(assignments=[
+            assignment(1, "2026-12-20T04:59:00Z"),                       # 23:59 Dec 19: before the term
+            assignment(2, "2027-02-01T04:59:00Z"),
+            assignment(3, "2027-05-09T03:59:00Z", peer_reviews_due_at="2027-05-12T03:59:00Z")]))
+        self.assertEqual(found(report), [("assignments", "due_at", "outside the term"),
+                                         ("assignments", "due_at", "outside the term"),
+                                         ("assignments", "peer_reviews_due_at", "outside the term")])
+        row = report["problems"]["items"][0]
+        self.assertEqual((row["id"], row["name"], row["value"]), (1, "Work 1", "2026-12-20T04:59:00Z"))
+        self.assertEqual(report["counts"]["assignments"], 3)
+
+    def test_dates_out_of_order_are_flagged(self):
+        report = checked(CheckCanvas(assignments=[
+            assignment(1, "2027-02-01T04:59:00Z", unlock_at="2027-02-02T05:00:00Z"),
+            assignment(2, "2027-02-01T04:59:00Z", lock_at="2027-01-31T05:00:00Z"),
+            assignment(3, "2027-02-01T04:59:00Z", unlock_at="2027-01-25T05:00:00Z", lock_at="2027-02-08T05:00:00Z")]))
+        self.assertEqual(found(report), [("assignments", "unlock_at", "opens after it is due"),
+                                         ("assignments", "lock_at", "closes before it is due")])
+
+    def test_only_unpublished_work_due_in_the_first_two_weeks_is_flagged(self):
+        report = checked(CheckCanvas(assignments=[
+            assignment(1, "2027-01-20T04:59:00Z", published=False),       # week 2, unpublished
+            assignment(2, "2027-01-20T04:59:00Z"),                        # week 2, published
+            assignment(3, "2027-02-10T04:59:00Z", published=False)],      # week 5, unpublished
+            quizzes=[{"id": 5, "title": "Quiz 1", "due_at": "2027-01-14T04:59:00Z", "published": False}]))
+        self.assertEqual([(row["type"], row["id"], row["problem"]) for row in report["problems"]["items"]],
+                         [("assignments", 1, "due in the first two weeks and not published"),
+                          ("quizzes", 5, "due in the first two weeks and not published")])
+
+    def test_an_override_date_outside_the_term_names_its_section(self):
+        report = checked(CheckCanvas(assignments=[assignment(1, "2027-02-01T04:59:00Z", all_dates=[
+            {"base": True, "due_at": "2027-02-01T04:59:00Z"},
+            {"title": "Section 2", "due_at": "2027-06-01T04:59:00Z"}])]))
+        self.assertEqual(found(report), [("assignments", "due_at (Section 2)", "outside the term")])
+
+    def test_every_kind_of_object_is_read_and_its_dates_checked(self):
+        before = "2026-12-01T15:00:00Z"
+        report = checked(CheckCanvas(
+            quizzes=[{"id": 5, "title": "Quiz 1", "unlock_at": before, "published": True}],
+            announcements=[{"id": 6, "title": "Welcome", "delayed_post_at": before}],
+            discussion_topics=[{"id": 7, "title": "Intros", "todo_date": before, "published": True}],
+            calendar_events=[{"id": 8, "title": "Exam", "start_at": before, "end_at": before}],
+            modules=[{"id": 9, "name": "Week 1", "unlock_at": before, "published": True}],
+            pages=[{"page_id": 10, "title": "Syllabus", "url": "syllabus", "publish_at": before}]))
+        self.assertEqual(found(report), [
+            ("quizzes", "unlock_at", "outside the term"),
+            ("discussion_topics", "todo_date", "outside the term"),
+            ("announcements", "delayed_post_at", "outside the term"),
+            ("calendar_events", "start_at", "outside the term"),
+            ("calendar_events", "end_at", "outside the term"),
+            ("modules", "unlock_at", "outside the term"),
+            ("pages", "publish_at", "outside the term")])
+        self.assertEqual(report["problems"]["items"][-1]["id"], 10)
+        self.assertEqual(sorted(report["counts"]), sorted(kind for kind, _ in operations.CHECK_READS))
+        self.assertTrue(any("text" in line for line in report["not_checked"]))
+        self.assertTrue(any("New Quizzes" in line for line in report["not_checked"]))
+
+    def test_problems_are_capped_at_50_with_a_more_count(self):
+        report = checked(CheckCanvas(assignments=[assignment(n, "2026-12-01T15:00:00Z") for n in range(60)]))
+        self.assertEqual((len(report["problems"]["items"]), report["problems"]["more"]), (50, 10))
+
+    def test_the_term_comes_from_the_flags_read_as_whole_local_days(self):
+        report = checked(CheckCanvas(assignments=[assignment(1, "2027-01-11T04:59:00Z"),     # 23:59 Jan 10
+                                                  assignment(2, "2027-03-02T04:59:00Z")]),  # 23:59 Mar 1
+                         "2027-01-11", "2027-03-01")
+        self.assertEqual([row["id"] for row in report["problems"]["items"]], [1])
+        self.assertEqual(report["term"]["start"], "2027-01-11T00:00:00-05:00")
+        self.assertEqual(report["time_zone"], {"name": "America/New_York", "source": "your Canvas profile"})
+
+    def test_the_term_defaults_to_the_course_dates_when_it_is_restricted_to_them(self):
+        course = {"id": 12, "name": "Bio 102", "term": SPRING, "restrict_enrollments_to_course_dates": True,
+                  "start_at": "2027-02-01T05:00:00Z", "end_at": "2027-03-01T05:00:00Z"}
+        report = checked(CheckCanvas({"12": course}, assignments=[assignment(1, "2027-01-20T04:59:00Z")]))
+        self.assertEqual(found(report), [("assignments", "due_at", "outside the term")])
+        course = dict(course, restrict_enrollments_to_course_dates=False, term={})
+        self.assertEqual(checked(CheckCanvas({"12": course}))["term"]["start"], "2027-02-01T05:00:00+00:00")
+
+    def test_no_term_dates_anywhere_is_refused_with_the_flag_names(self):
+        for course, flags in (({"id": 12, "term": {"start_at": None, "end_at": None}}, (None, None)),
+                              ({"id": 12, "term": SPRING}, ("2027-01-11", None)),
+                              ({"id": 12, "term": SPRING}, ("2027-01-11", "2027-01-10")),
+                              ({"id": 12, "term": SPRING}, ("01/11/2027", "2027-05-01"))):
+            with self.assertRaises(operations.OperationError) as caught:
+                checked(CheckCanvas({"12": course}), *flags)
+            self.assertIn("--term-start", str(caught.exception))
+
+    def test_course_check_runs_without_a_prompt_and_is_parsed(self):
+        args = operations.parser().parse_args(["course-check", "--course-id", "12", "--term-start", "2027-01-11",
+                                               "--term-end", "2027-05-07"])
+        self.assertEqual((args.term_start, args.term_end), ("2027-01-11", "2027-05-07"))
+        self.assertIs(operations.OPERATIONS["course-check"], operations.course_check)
