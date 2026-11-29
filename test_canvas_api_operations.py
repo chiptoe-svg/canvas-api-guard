@@ -2642,6 +2642,88 @@ class TestOutlookCovering(unittest.TestCase):
         self.assertEqual(canvas.run("today")["courses_skipped"], [])
 
 
+def quiz(number, due, **fields):
+    row = {"id": number, "title": "Quiz %d" % number, "quiz_type": "assignment", "due_at": due, "published": True,
+           "question_count": 5, "points_possible": 10, "assignment_id": None}
+    row.update(fields)
+    return row
+
+
+class TestOutlookPrep(unittest.TestCase):
+    def prep(self, assignments=(), submissions=(), **course):
+        data = {"assignments": list(assignments), "enrollments": ROSTER, "students/submissions": list(submissions)}
+        data.update(course)
+        return OutlookCanvas([teaching(12)], c12=data).run("today")["courses"][0]["prep"]
+
+    def test_the_prep_carries_every_section(self):
+        self.assertEqual(sorted(self.prep()), ["covering", "discuss", "ready_before_class", "tests_coming"])
+
+    def test_tests_coming_names_each_kind_once_and_only_within_14_days(self):
+        assignments = [assignment(1, "2026-12-03T20:00:00Z", name="Unit 3 Exam"),
+                       assignment(2, "2026-12-04T20:00:00Z", name="Graded quiz assignment"),     # the classic quiz's own assignment
+                       assignment(3, "2026-12-05T20:00:00Z", name="Reading", is_quiz_lti_assignment=True),
+                       assignment(4, "2026-12-05T20:00:00Z", name="Final Project"),
+                       assignment(5, "2026-12-05T20:00:00Z", name="Test your microphone"),
+                       assignment(6, "2026-12-30T20:00:00Z", name="Far Exam"),
+                       assignment(7, "2026-12-15T05:00:00Z", name="Edge Midterm"),               # local midnight, day 14: out
+                       assignment(8, "2026-12-15T04:59:00Z", name="Last Midterm")]
+        quizzes = [quiz(9, "2026-12-04T20:00:00Z", assignment_id=2),
+                   quiz(10, "2026-12-06T20:00:00Z", quiz_type="practice_quiz"),
+                   quiz(11, "2026-12-07T20:00:00Z", quiz_type="graded_survey"),
+                   quiz(12, "2026-12-08T20:00:00Z", published=False, question_count=0)]
+        rows = self.prep(assignments, quizzes=quizzes)["tests_coming"]["items"]
+        self.assertEqual([(r["name"], r["kind"]) for r in rows], [
+            ("Unit 3 Exam", "assignment"), ("Quiz 9", "quiz"), ("Reading", "new_quiz"), ("Quiz 12", "quiz"),
+            ("Last Midterm", "assignment")])
+        self.assertEqual(rows[0]["why"], "name")
+        self.assertEqual({k: rows[1][k] for k in ("due_at", "published", "question_count", "points_possible")},
+                         {"due_at": "2026-12-04T20:00:00Z", "published": True, "question_count": 5, "points_possible": 10})
+        self.assertNotIn("question_count", rows[2])
+
+    def test_ready_before_class_says_each_problem_in_plain_phrases(self):
+        a = [assignment(1, "2026-12-02T20:00:00Z", name="Hidden Exam", published=False),
+             assignment(2, "2026-12-02T20:00:00Z", name="Early Exam", unlock_at="2026-12-03T00:00:00Z",
+                        all_dates=[base_dates(due_at="2026-12-02T20:00:00Z", unlock_at="2026-12-03T00:00:00Z")]),
+             assignment(3, "2026-12-09T20:00:00Z", name="Later Exam", published=False)]       # not within 2 days
+        modules = [module(1, [item("Page", 1, "Syllabus", published=False), item("File", 2, "Ok")],
+                          published=False, unlock_at="2026-12-01T12:00:00Z")]
+        quizzes = [quiz(4, "2026-12-02T20:00:00Z", question_count=0)]
+        prep = self.prep(a, modules=modules, quizzes=quizzes)
+        self.assertEqual(sorted(prep["ready_before_class"]["items"]), sorted([
+            "module 'Week 1' is not published", "'Syllabus' in module 'Week 1' is not published",
+            "'Hidden Exam' is not published", "'Early Exam' opens after it is due", "'Quiz 4' has no questions"]))
+
+    def test_discuss_reports_what_closed_in_the_last_three_days_and_live_topics(self):
+        a = [assignment(1, "2026-11-30T20:00:00Z", name="Closed", points_possible=10),
+             assignment(2, "2026-11-27T20:00:00Z", name="Too old"),
+             assignment(3, "2026-12-01T20:00:00Z", name="Not yet closed"),
+             assignment(4, "2026-11-29T20:00:00Z", name="Ungraded", points_possible=0)]
+        subs = [entry(ANA, 1, workflow_state="graded", submitted_at="2026-11-30T10:00:00Z", score=8),
+                entry(BEN, 1, workflow_state="graded", submitted_at="2026-11-30T11:00:00Z", score=6),
+                entry(103, 1, workflow_state="graded", excused=True, score=0),
+                entry(104, 1, missing=True), entry(ANA, 4, workflow_state="graded", score=3)]
+        roster = ROSTER + [student(103, "C"), student(104, "D")]
+        modules = [module(1, [item("Discussion", 70)], unlock_at="2026-12-01T12:00:00Z")]
+        topics = [{"id": 70, "title": "In module", "discussion_subentry_count": 4},
+                  {"id": 71, "title": "Due tomorrow", "discussion_subentry_count": 0, "assignment": {"due_at": "2026-12-02T20:00:00Z"}},
+                  {"id": 72, "title": "Due later", "assignment": {"due_at": "2026-12-04T20:00:00Z"}}]
+        canvas = OutlookCanvas([teaching(12)], c12={"assignments": a, "enrollments": roster, "students/submissions": subs,
+                                                    "modules": modules, "discussion_topics": topics})
+        discussed = canvas.run("today")["courses"][0]["prep"]["discuss"]
+        rows = {r["name"]: r for r in discussed["assignments"]["items"]}
+        self.assertEqual(sorted(rows), ["Closed", "Ungraded"])
+        self.assertEqual({k: rows["Closed"][k] for k in ("submitted", "missing", "graded", "mean_score_percent")},
+                         {"submitted": 2, "missing": 1, "graded": 2, "mean_score_percent": 70.0})
+        self.assertIsNone(rows["Ungraded"]["mean_score_percent"])
+        self.assertEqual([t["title"] for t in discussed["topics"]["items"]], ["In module", "Due tomorrow"])
+
+    def test_a_failed_quizzes_read_leaves_the_other_prep_and_says_what_was_not_checked(self):
+        prep = self.prep([assignment(1, "2026-12-02T20:00:00Z", name="Exam")], quizzes=operations.OperationError("403 tab hidden"))
+        self.assertEqual(prep["tests_coming"], {"not_available": "403 tab hidden"})
+        self.assertEqual(prep["ready_before_class"]["not_checked"], ["quizzes"])
+        self.assertIn("assignments", prep["discuss"])
+
+
 class TestOutlookCost(unittest.TestCase):
     """The reviewer's course: 300 students, 40 assignments, one due every 3 days from 90 days ago,
     all with work waiting and a comment from every student."""

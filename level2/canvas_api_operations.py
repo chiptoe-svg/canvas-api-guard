@@ -1398,6 +1398,80 @@ def cover(course_id, reads, look, first, last, now):
     return shown, current
 
 
+TEST_NAME = re.compile(r"\b(exam|midterm|quiz)\b", re.I)
+
+
+def mean_percent(a, rows):
+    """Mean score over points possible of the graded, non-excused rows; None when none or no points."""
+    scores = [r["score"] for r in rows if r.get("workflow_state") == "graded" and not r.get("excused")
+              and isinstance(r.get("score"), (int, float))]
+    return round(100 * sum(scores) / len(scores) / a["points_possible"], 1) if scores and number(a.get("points_possible")) > 0 else None
+
+
+def tests_coming(everything, quizzes, first, last):
+    """(row, date entry) for each test due in [first, last), earliest first: a classic graded quiz
+    (quiz_type assignment, listed once), a New Quiz, or an assignment named like an exam."""
+    tied = {str(q.get("assignment_id")) for q in quizzes if q.get("quiz_type") == "assignment"}
+    found = []
+    for q in quizzes:
+        hits = due_in(q, first, last) if q.get("quiz_type") == "assignment" else []
+        if hits:
+            found.append(({"name": q.get("title"), "kind": "quiz", "due_at": hits[0]["due_at"], "published": q.get("published"),
+                           "question_count": q.get("question_count"), "points_possible": q.get("points_possible")}, hits[0]))
+    for a in everything:
+        kind = "new_quiz" if a.get("is_quiz_lti_assignment") else "assignment" if TEST_NAME.search(a.get("name") or "") else None
+        hits = due_in(a, first, last) if kind and str(a.get("id")) not in tied else []
+        if hits:
+            found.append((dict({"name": a.get("name"), "kind": kind, "due_at": hits[0]["due_at"], "published": a.get("published"),
+                                "points_possible": a.get("points_possible")}, **({"why": "name"} if kind == "assignment" else {})), hits[0]))
+    return sorted(found, key=lambda pair: instant(pair[0]["due_at"]))
+
+
+def not_checked(shown, reads, names):
+    """The section, saying which of its reads failed."""
+    lost = [n for n in names if reads[n][1]]
+    return dict(shown, not_checked=lost) if lost else shown
+
+
+def ready_before_class(current, tests, soon):
+    """Plain phrases: a current module or item not published; a test due before `soon` with no questions,
+    not published, or opening after it is due."""
+    found = []
+    for m in current:
+        if m.get("published") is False:
+            found.append("module '%s' is not published" % m.get("name"))
+        found += ["'%s' in module '%s' is not published" % (i.get("title"), m.get("name"))
+                  for i in m.get("items") or [] if i.get("published") is False]
+    for row, hit in tests:
+        if instant(row["due_at"]) < soon:
+            unlock = instant(hit.get("unlock_at"))
+            found += [text % row["name"] for text, bad in (
+                ("'%s' is not published", row["published"] is False), ("'%s' has no questions", row.get("question_count") == 0),
+                ("'%s' opens after it is due", bool(unlock and unlock > instant(row["due_at"])))) if bad]
+    return found
+
+
+def discuss(assignments, subs, topics, current, first, now, day0, day2):
+    """What just closed (due in [first, now), with how it went) and the discussion topics in a current module or due soon."""
+    closed = []
+    for a in assignments:
+        hits = due_in(a, first, now)
+        if hits:
+            rows = subs.get(a["id"], [])
+            closed.append(dict({"name": a.get("name"), "due_at": hits[0]["due_at"]}, **NO_COUNTS if not counted(a) else {
+                "submitted": sum(1 for s in rows if s.get("submitted_at")),
+                "missing": sum(1 for s in rows if s.get("missing") and not s.get("excused")),
+                "graded": sum(1 for s in rows if s.get("workflow_state") == "graded" and not s.get("excused")),
+                "mean_score_percent": mean_percent(a, rows)}))
+    here = {str(i.get("content_id")) for m in current for i in m.get("items") or [] if i.get("type") == "Discussion"}
+    live = []
+    for t in topics:
+        due = (t.get("assignment") or {}).get("due_at")
+        if str(t.get("id")) in here or (instant(due) and day0 <= instant(due) < day2):
+            live.append({"title": t.get("title"), "discussion_subentry_count": t.get("discussion_subentry_count"), "due_at": due})
+    return {"assignments": cap(sorted(closed, key=lambda row: row["due_at"]), 10), "topics": cap(live, 10)}
+
+
 def outlook_course(course, zone, now, period):
     course_id = course["id"]
     everything = all_items("courses/%s/assignments?include[]=all_dates&per_page=100" % course_id)
@@ -1452,7 +1526,15 @@ def outlook_course(course, zone, now, period):
             this_week={"due": cap(sorted(ahead, key=lambda row: row["due_at"]), 10), "to_grade": cap(grading, 10)})
     else:
         result["to_grade"] = cap(grading, 10)
-        result["prep"] = {"covering": covering}
+        quizzes, bad_quizzes = reads["quizzes"]
+        tests = [] if bad_quizzes else tests_coming(everything, quizzes, day(0), day(14))
+        topics, bad_topics = reads["topics"]
+        result["prep"] = {
+            "covering": covering,
+            "discuss": {"not_available": bad_topics} if bad_topics else not_checked(
+                discuss(assignments, subs, topics, current, day(-3), now, day(0), day(2)), reads, ("modules",)),
+            "tests_coming": {"not_available": bad_quizzes} if bad_quizzes else cap([row for row, _ in tests], 10),
+            "ready_before_class": not_checked(cap(ready_before_class(current, tests, day(2)), 15), reads, ("modules", "quizzes"))}
         due = []
         for a in assignments:
             hits = due_in(a, day(0), day(2))
