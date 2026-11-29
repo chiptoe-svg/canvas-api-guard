@@ -4200,7 +4200,7 @@ class TestInstallerPlan(unittest.TestCase):
         fake_git = os.path.join(directory, "git")
         with open(fake_git, "w") as handle:
             handle.write('#!/bin/sh\ncase "$1" in\n'
-                         '  clone) mkdir -p "$3" ;;\n'
+                         '  clone) mkdir -p "$4" ;;\n'           # clone --quiet REPOSITORY CHECKOUT
                          '  -C) shift 2; [ "$1" = rev-parse ] && echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n'
                          "  --version) echo 'git version fake' ;;\nesac\nexit 0\n")
         os.chmod(fake_git, 0o755)
