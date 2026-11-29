@@ -645,3 +645,97 @@ Used by `course-check`. Evidence: the research notes of 2026-11-29, cited per li
   lists them as not checked.
 - Not readable as dates at all: dates typed into page, assignment or syllabus text, and the
   settings inside New Quizzes or an LTI tool.
+
+### Appointment groups (Scheduler)
+
+Used by `appointment-group`. Evidence: the research notes of 2026-11-29 and instructure/canvas-lms
+master, cited per line; nothing here was run against a live Canvas, and master is not Clemson's
+deployed version.
+
+**What Canvas does.** An appointment group is a bundle of time slots that students sign up for
+(office hours, presentation times). It is not a calendar event: the group is a separate object, and
+each slot and each reservation is a calendar event whose context is the group. "Both time slots and
+reservations of time slots are stored as Calendar Events" (docs:
+https://canvas.instructure.com/doc/api/appointment_groups.html). A group starts `pending`, invisible
+to students; publishing makes it `active` and cannot be undone (docs: the same page; source:
+`app/models/appointment_group.rb`, which has a `publish` event on `pending` only). There is no copy
+endpoint (source: `config/routes.rb`, the `appointment_groups` scope) and no evidence a course copy
+carries groups (source: the exporter and importer under `lib/cc` and `app/models/importers` never
+mention appointments), so duplicating one means creating it again from a read of the old one.
+
+**Endpoints.**
+
+| Verb | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/v1/appointment_groups?scope=manageable` | The groups the instructor manages; the default scope `reservable` is the student view |
+| GET | `/api/v1/appointment_groups/:id` | One group with all its slots, past ones too for a manager; `include[]=child_events` adds reservations |
+| POST | `/api/v1/appointment_groups` | Create a group, with its first slots |
+| PUT | `/api/v1/appointment_groups/:id` | Edit a group, add slots, publish |
+| DELETE | `/api/v1/appointment_groups/:id` | Delete the group, its slots and reservations, with `cancel_reason` |
+| PUT | `/api/v1/calendar_events/:slot_id` | Change one slot's times (see the traps: this is silent) |
+| DELETE | `/api/v1/calendar_events/:slot_id` | Remove one slot and its reservations, with `cancel_reason` |
+
+**Parameters** (create and update, all under `appointment_group[...]`).
+- `context_codes[]` - string, required on create: `course_N`. Never send it on an update: it adds
+  contexts (source: `app/controllers/appointment_groups_controller.rb#update`).
+- `sub_context_codes[]` - string: `course_section_N` entries, or one `group_category_N` for group
+  sign-up.
+- `title`, `description`, `location_name`, `location_address` - string.
+- `publish` - boolean, default false.
+- `participants_per_appointment` - integer, null means unlimited.
+- `min_appointments_per_participant`, `max_appointments_per_participant` - integer.
+- `new_appointments[X][]` - a start and an end per slot, X any index.
+- `participant_visibility` - `private` (default) or `protected`.
+- `allow_observer_signup` - boolean, default false; refused unless the account allows observers in
+  appointment groups.
+- `cancel_reason` - on either DELETE; send it as the JSON body (`{"cancel_reason": "..."}`), because a
+  space in the path or query is refused by the guard.
+
+**Traps.**
+- `publish` is read differently by the two verbs: create accepts any boolean form, update compares the
+  value to the string `"1"`. `true` on a PUT is silently ignored and the group stays `pending`
+  (source: `app/controllers/appointment_groups_controller.rb#update`). Prove it by reading
+  `workflow_state`.
+- `sub_context_codes` cannot be changed after creation, and `context_codes` can only be added to. A PUT
+  that sends them returns 200 with the object unchanged (source:
+  `app/models/appointment_group.rb#update_contexts_and_sub_contexts`). A group-category sign-up can only
+  be chosen at creation, with exactly one course and one category.
+- A new group given section codes that cover none of a course's sections gets every section of that
+  course, so `sub_context_codes` can read back longer than sent (same source).
+- `new_appointments` on a PUT only adds. A pair missing a start or an end is dropped without an error,
+  and slots may not overlap (source: `app/models/appointment_group.rb#new_appointments=`). An empty
+  `new_appointments` on an active group still notifies everyone, so omit it when there are no adds.
+- Removing the last slot deletes the whole group (source:
+  `app/controllers/calendar_events_api_controller.rb#destroy`), so replace slots by adding first, or by
+  removing only the old slots a new one overlaps, and keep one slot at every step.
+- Changing a slot's time with `PUT calendar_events/:slot_id` moves a booked student's appointment and
+  tells nobody: the locked reservations are updated with `update_all`, and the date-change notice skips
+  Scheduler slots (source: `app/models/calendar_event.rb`, `LOCKED_ATTRIBUTES`). A change of time is a
+  removal (students told, with `cancel_reason`) plus an add.
+- Strings without an offset in `new_appointments` are read in the requesting user's profile time zone,
+  else the account's (source: `app/controllers/application_controller.rb#set_time_zone`). Send explicit
+  UTC instants, worked out in the instructor's zone; a local time a daylight-saving change skips or
+  repeats has no single instant.
+- Lowering `participants_per_appointment` below existing sign-ups evicts no one; it only refuses new ones.
+  A slot may carry its own limit that overrides the group's (source:
+  `app/models/calendar_event.rb#participants_per_appointment`); a copy does not carry it.
+- Adding slots to an active group notifies every eligible student, and publishing does too; editing
+  title or limits does not; deleting an active group notifies them with `cancel_reason`; nobody is
+  notified while the course is unpublished (source: `app/models/appointment_group.rb#set_broadcast_policy`).
+- Update does not check that a course is concluded; create does (source: the same controller).
+
+**Read-back.** POST and PUT return the group without slots, so a generic read-back proves only the
+same-name fields: `title`, `description`, `location_name`, `location_address`,
+`participants_per_appointment`, `min_`/`max_appointments_per_participant`, `participant_visibility`,
+`context_codes`, `sub_context_codes`, `participant_type` (`User` for sections, `Group` for a group
+category) and `workflow_state`. `publish` and `new_appointments` come back as nothing: prove publishing
+by `workflow_state` and the slots by `GET appointment_groups/:id`, whose `appointments` carry `id`,
+`start_at`, `end_at`, `child_events_count` (the bookings) and `participants_per_appointment` (the
+effective limit), compared as instants (source: `lib/api/v1/calendar_event.rb#appointment_group_json`).
+
+**Permissions.** The instructor needs `manage_calendar` in the course; a section-limited teacher manages
+only groups whose sections they can see (source: `app/models/appointment_group.rb`, `set_policy`). The
+API does not check the account's Scheduler setting, which controls only the web UI.
+
+**Source.** https://canvas.instructure.com/doc/api/appointment_groups.html and
+https://canvas.instructure.com/doc/api/calendar_events.html, fetched 2026-11-29
