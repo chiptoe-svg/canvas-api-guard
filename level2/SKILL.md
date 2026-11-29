@@ -17,7 +17,14 @@ browser automation, Python HTTP code, or a source-tree copy.
 
 ## Reads
 
-Every list in a result has a `more` count; when it is not 0, say the list is incomplete.
+Every capped list in a result has a `more` count; when it is not 0, say the list is incomplete.
+
+Canvas IDs come from a read, never a guess. Find the course from what the instructor calls it, and
+the terms' dates for a copy, with:
+
+```sh
+/usr/local/libexec/canvas_api_guard.py get "courses?enrollment_type=teacher&include[]=term&per_page=100" --all-pages --fields id,name,course_code,term.name,term.start_at,term.end_at
+```
 
 ```sh
 /usr/local/libexec/canvas_api_operations.py student-attention --course-id 123 --limit 20
@@ -26,22 +33,26 @@ Every list in a result has a `more` count; when it is not 0, say the list is inc
 /usr/local/libexec/canvas_api_operations.py course-check --course-id 123 --term-start 2027-01-11 --term-end 2027-05-07
 ```
 
-- `student-attention` joins Canvas’s analytics summaries with a name lookup for only the students it
-  flagged, so the report names people without retrieving the whole roster. It is transparent signals
-  (missing, late, participations, page views), not a risk score.
+- `student-attention` ranks every student by missing work, then late work, then least activity,
+  and looks up names for only the top `--limit`, so the report never retrieves the whole roster. It
+  has no threshold and no `more`: in a healthy course the top 20 may all be zeros, so report only
+  students with missing or late work and say the list is the top `--limit`. It is transparent
+  signals (missing, late, participations, page views), not a risk score.
 - `class-outlook` answers "what is on my plate today" (`--period today`) and "how did last week go"
   (`--period week`). Name the courses with `--course-id` (repeatable), or `--all-current` for every
   available course the instructor teaches inside its dates (at most 10; more is refused with the
   list, so ask which). Lead with the to-do: grading waiting (oldest first, with its SpeedGrader
   link), what is due today and tomorrow, what to fix before it is due, then late work and student
-  comments waiting. Say what its `note`, `comments_window_days` and `courses_skipped` say. A row
+  comments waiting, and `unread_messages` (the inbox count). For `--period week`, give
+  `closed_last_week` (how each closed assignment went), then `this_week` (due and to grade). Say
+  what its `note`, `comments_window_days` and `courses_skipped` say. A row
   with `note`, or `dates_not_listed`, means the dates may be incomplete: say so.
   `students_to_contact` is facts to check, not a risk rating: name students only when the instructor
   asked who to contact, otherwise give counts. With `activity: not available`, never say a student
   is inactive.
 - `course-check` answers "are my dates right for this term", before a term or after a copy: each
   date outside the term, each item that opens after or closes before it is due, and unpublished work
-  due in the first two weeks. The term is the course's (the result names it); `--term-start` and
+  due in the first two weeks. The term is the course's (the result's `term` shows the dates used); `--term-start` and
   `--term-end` (both, whole days, the instructor's time zone) override it. Report `counts` and
   `problems`, and always say what `not_checked` lists.
 
@@ -67,15 +78,20 @@ Every list in a result has a `more` count; when it is not 0, say the list is inc
   student) as a link, and the local files that were reviewed. Then ask for approval of the dry run.
 
 Both copy confidential student records into a user-private review directory, so Codex prompts before
-either runs. Neither scores or writes; review the files against the live rubric, then use
+either runs. They read file attachments only: `prepare-submission-review` refuses a submission with
+no file and takes at most 20, and a text-entry answer is read with a guard `get` of that
+submission (its `body`). Neither scores or writes; review the files against the live rubric, then use
 `grade-with-rubric --dry-run`.
 
 To grade one student, do not download the assignment. Find who is ungraded with one projected read,
 then prepare only that submission:
 
 ```sh
-/usr/local/libexec/canvas_api_guard.py get "courses/123/assignments/20/submissions?per_page=100" --all-pages --fields user_id,workflow_state,score,graded_at
+/usr/local/libexec/canvas_api_guard.py get "courses/123/assignments/20/submissions?per_page=100" --all-pages --fields user_id,workflow_state,score,graded_at,grader_id,submitted_at,late,excused,grade_matches_current_submission
 ```
+
+`grader_id` above 0 is a person's grade; empty or 0 or below, with
+`grade_matches_current_submission` false, is Canvas's own missing-work zero, still to be graded.
 
 Scanned PDFs are usually one photo per page: check with `pdfimages -list`, extract a full-page image
 with `pdfimages` and downscale it to a 2048-pixel longest edge (enough for OCR and handwriting);
@@ -148,7 +164,8 @@ nothing: fix the request and propose a new dry run.
   points: the dry run shows each attempt's old points, new points and delta, negative ones included,
   and the instructor approves that table. Up to 100 changed attempts.
 - `course-copy` copies last term's course into a new, empty one and moves every date the way Canvas
-  does. The definition is `{"source_course_id": N, "old_start": "2026-01-12", "old_end":
+  does. `--course-id` is the new course; the old one is `source_course_id`, and the dry run's
+  `source` and `target` name both: check them with the instructor. The definition is `{"source_course_id": N, "old_start": "2026-01-12", "old_end":
   "2026-05-08", "new_start": "2026-08-19", "new_end": "2026-12-11"}`, plus optional
   `day_substitutions` (`{"1": 2}` moves Monday items to Tuesday; 0 is Sunday) and `into_nonempty`;
   ask the instructor before setting `into_nonempty`, since a copy never removes what is there.
@@ -160,15 +177,29 @@ nothing: fix the request and propose a new dry run.
   the term. Show the `samples` so they can check the shift. `--yes` sends one copy, waits up to 15
   minutes, and ends with `course_check` on the new term, whose `problems` and `issues` are the
   instructor's to fix. If it says the copy is still running, never run it again: run `course-check`
-  once Canvas shows it finished. Exit 3 means the copy was sent: never run it again, and point the
-  instructor to Settings > Import Course Content. On a Canvas not set to English an unshifted-dates
+  once Canvas shows it finished. Exit 3, or a `--yes` command cut off before it ended, means the
+  copy was sent: never run it again, and point the instructor to Settings > Import Course Content. On a Canvas not set to English an unshifted-dates
   warning may not be recognised, but `course_check` still lists the dates.
 
-Definitions are deliberately narrow: a rubric has `title` and criteria/rating points; a grading
-entry has `student_id`, points and comments keyed by the live rubric criterion IDs, and an optional
-`grade`; the file is `{"grades": [...]}` and is capped at 50 students. Always read the assignment's
-live rubric immediately before scoring, and apply the instructor's current grading direction; this
-skill supplies no scoring calibration examples.
+Definitions are deliberately narrow, and any other field is refused. A rubric:
+`{"title": "Lab report", "criteria": [{"description": "Method", "points": 10, "ratings": [{"description":
+"Complete", "points": 10}, {"description": "Missing", "points": 0}]}]}` (optional `long_description`
+on a criterion or rating, and `free_form_criterion_comments`). Grades, at most 50 students:
+`{"grades": [{"student_id": 456, "criteria": {"_1234": {"points": 8, "comments": "..."}}, "grade": 18}]}`,
+keyed by the live criterion IDs (`rubric[].id` from the read below), with `comments`, `rating_id` and `grade` optional. Always read the
+assignment's live rubric immediately before scoring, and apply the instructor's current grading
+direction; this skill supplies no scoring calibration examples:
+
+```sh
+/usr/local/libexec/canvas_api_guard.py get courses/123/assignments/20 --fields rubric,use_rubric_for_grading,post_manually,group_category_id,grade_group_students_individually
+```
+
+For a quiz regrade, "question 3" is a position: read the questions and answer IDs first, and ask
+which answers are now correct:
+
+```sh
+/usr/local/libexec/canvas_api_guard.py get "courses/123/quizzes/12/questions?per_page=100" --all-pages --fields id,position,question_type,question_text,answers
+```
 
 ## Not here
 

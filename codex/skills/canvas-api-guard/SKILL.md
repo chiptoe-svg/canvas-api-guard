@@ -1,6 +1,6 @@
 ---
 name: canvas-api-guard
-description: Read and change an instructor's Canvas LMS course - courses, assignments, submissions, grades, students, modules, pages, announcements - through canvas_api_guard.py, the only allowed path to the Canvas API. Use whenever the user asks about their Canvas course or wants something in Canvas read or changed.
+description: Read and change an instructor's Canvas LMS course - courses, assignments, quizzes, rubrics, submissions, grades, students, modules, pages, discussions, announcements - through canvas_api_guard.py, the only allowed path to the Canvas API. Use whenever the user asks about their Canvas course or wants something in Canvas read or changed.
 ---
 
 # canvas-api-guard
@@ -13,8 +13,8 @@ every write back so what Canvas stored is printed beside what was asked for. It 
 and it is the ONLY way you talk to Canvas: never curl, urllib, or a browser against the host; never read
 the credential store (`security`, `secret-tool`); never ask for or write a token anywhere.
 Every documented Canvas endpoint works through it as documented, with `get`, `put`, `post`, `patch`
-and `delete`; the Canvas API documentation is your reference, and a named operation is never required. When the `canvas-api-operations` skill is installed and names an operation for the task (a course copy, a class outlook, a course date check, rubric grading, a quiz regrade, a build of several writes), use that operation instead.
-Every documented Canvas endpoint is reachable except `accounts/...`, developer keys, and any path with a literal `%`, all refused by the program itself for every verb, not a rule here; encode only query parameters, never the path.
+and `delete`; the Canvas API documentation is your reference, and a named operation is never required. When the `canvas-api-operations` skill is installed and names an operation for the task (a course copy, a class outlook, a course date check, rubric grading, a quiz regrade, a build of several writes, reviewing or downloading submissions, students needing attention), use that operation instead.
+Every documented Canvas endpoint is reachable except `accounts/...`, developer keys, and any path with a literal `%`, all refused by the program itself for every verb, not a rule here, and a file upload (it goes to another host); encode only query parameters, never the path.
 
 ## How to call it
 
@@ -28,13 +28,13 @@ names, and do not decline a Canvas task because no example below matches it.
 ```sh
 /usr/local/libexec/canvas_api_guard.py get "courses/123/assignments?per_page=100"
 /usr/local/libexec/canvas_api_guard.py post courses/123/assignments -d '{"assignment": {"name": "Lab 4"}}' --yes
-/usr/local/libexec/canvas_api_guard.py put courses/123/assignments/9 -d '{"assignment": {"points_possible": 20}}' --yes
+/usr/local/libexec/canvas_api_guard.py put courses/123/assignments/9/submissions/456 -d '{"submission": {"posted_grade": 88}}' --yes
 /usr/local/libexec/canvas_api_guard.py patch courses/123/pages/syllabus -d '{"wiki_page": {"published": true}}' --yes
 /usr/local/libexec/canvas_api_guard.py delete courses/123/assignments/9 --yes
 /usr/local/libexec/canvas_api_guard.py draft post courses/123/quizzes -d '{"quiz": {"title": "Week 3", "published": false}}'
 /usr/local/libexec/canvas_api_guard.py draft post courses/123/quizzes/5/questions -d '{"question": {"question_name": "Q1", "points_possible": 2}}'
 ```
-`courses/123`, `api/v1/courses/123` and `/api/v1/courses/123` all mean the same path.
+`courses/123`, `api/v1/courses/123` and `/api/v1/courses/123` all mean the same path. A grade `put` on an assignment that posts grades automatically is visible to the student at once: say so in the dry run.
 A create whose new id is nested in the response takes `--created-id rubric.id`; the default is `id`.
 
 ## Two flags, so you never need a pipeline
@@ -43,11 +43,11 @@ A create whose new id is nested in the response takes `--created-id rubric.id`; 
 `pages` beside it. `--fields id,name,term.name` keeps only those dot-separated fields of every returned
 object (a field Canvas did not return comes back `null`). Combined they answer a count or a filter in one
 call: the active student count is one `--all-pages --fields id` read of enrollments. Output is complete
-JSON whenever stdout is not a terminal, so never pipe it through `jq`. Reads need no approval.
+JSON whenever stdout is not a terminal, so never pipe it through `jq`. Reads need no approval. Without `--all-pages` a list is one page, and a non-null `next` means there is more.
 
 ## download-submission-file
 
-Not a documented REST endpoint - one of the guard's two added verbs. It saves one submitted attachment to a private review directory, bearer-free, prints the local path and its sha256, and takes `--file-id` from that submission's `attachments[].id`; show it first, like a write, and the file stays here (rule below):
+Not a documented REST endpoint - an added verb; for a whole assignment or one student's work use `download-assignment-submissions` or `prepare-submission-review` instead. It saves one submitted attachment to a private review directory, bearer-free, prints the local path and its sha256, and takes `--file-id` from that submission's `attachments[].id`; show it first, like a write, and the file stays here (rule below):
 ```sh
 /usr/local/libexec/canvas_api_guard.py download-submission-file --course-id 123 --file-id 456 --submission-id 789 --suffix .pdf
 ```
@@ -63,7 +63,7 @@ is 180 days. It reaches no network:
 
 ## post-policy
 
-One of the guard's two non-REST verbs, each one fixed GraphQL mutation: this sets an assignment's grade post policy, read back from the assignment. `manual` hides new grades and rubric assessments from students until the instructor clicks Post grades; nothing already posted changes. The other, `hide-grades --course-id N --assignment-id N --student-id N ...`, hides named students' posted grades; `grade-with-rubric` uses both. Dry-run and show it, then:
+One of the guard's added verbs, each one fixed GraphQL mutation: this sets an assignment's grade post policy, read back from the assignment. `manual` hides new grades and rubric assessments from students until the instructor clicks Post grades; nothing already posted changes. The other, `hide-grades --course-id N --assignment-id N --student-id N ...`, hides named students' posted grades; `grade-with-rubric` uses both. Dry-run and show it, then:
 ```sh
 /usr/local/libexec/canvas_api_guard.py post-policy --course-id 123 --assignment-id 20 manual --yes
 ```
@@ -80,13 +80,13 @@ These are not style. Every object here is somebody's education record.
 approving the change - it passes through theirs. Never add it to a command they have not seen as
 a dry run.
 
-**3. "Done" means the read-back proved it.** The guard prints one row per field, for example a
+**3. "Done" means the read-back proved it.** The output's `changes` has one row per field, for example a
 grade Canvas reports back under a different field name:
 ```
-posted_grade (read entered_score)   88.0 -> 90.0   (requested 90, match: True)
+{"field": "posted_grade", "read_field": "entered_score", "before": 88.0, "after": 90.0, "requested": 90, "match": true}
 ```
-`match: True` on every row Canvas proved, and exit 0, is done. A requested field Canvas does not return
-at all reads `match: None`: it proves nothing, so it cannot fail - but a write with nothing proved is
+`match: true` on every row Canvas proved, `verification: passed`, and exit 0, is done. A requested field Canvas does not return
+at all reads `match: null`: it proves nothing, so it cannot fail - but a write with nothing proved is
 still exit 3. Exit 2 was refused or failed before anything was sent; exit 3 means the write WAS sent and
 could not be verified (`WRITE STATUS UNCERTAIN`). On a 3, do not send the same write again: `get` the
 object, tell the instructor what Canvas now holds and what is uncertain, and ask how to proceed.
