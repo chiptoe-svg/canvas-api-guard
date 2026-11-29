@@ -1452,15 +1452,10 @@ def resolve(value, captured):
     return value
 
 
-def run_plan(args):
-    """Show every step as one dry run, then, on --yes, send them in order through API Only,
-    capturing created ids for later steps and stopping at the first uncertain result."""
-    steps = plan_steps(definition_file(args.definition))
-    phase = operation_phase(args)
-    document = {"operation": "run-plan", "phase": phase, "course_id": args.course_id, "steps": steps}
-    digest = plan_digest(document)
-    bind(args, digest)
-    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+def run_steps(steps, phase):
+    """Send already validated steps in order through API Only (as dry runs when phase is dry-run),
+    capturing created ids for later steps and stopping at the first uncertain result. Never retries.
+    Returns (the indexes of the steps sent, what they captured)."""
     captured, done = {}, []
     try:
         for step in steps:
@@ -1485,6 +1480,18 @@ def run_plan(args):
             raise                 # nothing was written: an ordinary refusal
         raise GuardUncertain("plan stopped after %d of %d steps; the writes already made stand "
                              "and are not retried: %s" % (len(done), len(steps), err))
+    return done, captured
+
+
+def run_plan(args):
+    """Show every step as one dry run, then, on --yes, send them in order through API Only."""
+    steps = plan_steps(definition_file(args.definition))
+    phase = operation_phase(args)
+    document = {"operation": "run-plan", "phase": phase, "course_id": args.course_id, "steps": steps}
+    digest = plan_digest(document)
+    bind(args, digest)
+    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+    done, captured = run_steps(steps, phase)
     print(json.dumps({"operation": "run-plan", "phase": phase, "steps_written": len(done),
                       "steps_total": len(steps), "captured": captured}, separators=(",", ":"), sort_keys=True))
 

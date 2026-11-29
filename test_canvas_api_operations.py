@@ -593,6 +593,15 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertIn("stopped after 1 of 3 steps", str(caught.exception))
         self.assertEqual(len(written.call_args_list), 2)           # the publish step never ran
 
+    def test_the_shared_executor_takes_a_validated_list_and_leaves_the_50_step_limit_to_plan_steps(self):
+        steps = [{"index": n, "verb": "put", "path": "courses/12/modules/%d" % n, "body": {}, "capture": {}}
+                 for n in range(1, 61)]
+        with mock.patch.object(operations, "guard_write", return_value={"verification": "passed"}) as written:
+            done, captured = operations.run_steps(steps, "yes")
+        self.assertEqual((len(done), captured, len(written.call_args_list)), (60, {}, 60))
+        with self.assertRaises(operations.OperationError):
+            operations.plan_steps({"steps": [{"verb": "put", "path": "x", "body": {}}] * 60})
+
     def test_a_created_object_that_does_not_read_back_its_id_stops_the_plan(self):
         def write(verb, path, body, phase, extra=None):
             return {"verification": "passed", "object": {"title": "no id here"}}
