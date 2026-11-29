@@ -129,7 +129,8 @@ nothing: fix the request and propose a new dry run.
   student and what they hold. Usually the instructor wants those left alone: remove their entries
   and run the dry run again. Ask the instructor before adding `--replace-existing`, and show each
   row's `replaces`; an excusal is never replaced. A missing-work zero Canvas itself entered (before
-  the work) is replaced without the flag, listed as `replaces_score`. `--keep-post-policy` leaves an
+  the work) is replaced without the flag, listed as `replaces_score`. An entry with criteria and no
+  grade, on a student who has a score but no assessment, is fine: it leaves the score alone. `--keep-post-policy` leaves an
   automatic assignment automatic, and then everything is visible to each student the moment it is
   written. Never pass it unless the instructor asked for that.
 - **Releasing is the instructor's click, never this tool's.** The run ends with
@@ -159,7 +160,9 @@ nothing: fix the request and propose a new dry run.
   the term. Show the `samples` so they can check the shift. `--yes` sends one copy, waits up to 15
   minutes, and ends with `course_check` on the new term, whose `problems` and `issues` are the
   instructor's to fix. If it says the copy is still running, never run it again: run `course-check`
-  once Canvas shows it finished.
+  once Canvas shows it finished. Exit 3 means the copy was sent: never run it again, and point the
+  instructor to Settings > Import Course Content. On a Canvas not set to English an unshifted-dates
+  warning may not be recognised, but `course_check` still lists the dates.
 
 Definitions are deliberately narrow: a rubric has `title` and criteria/rating points; a grading
 entry has `student_id`, points and comments keyed by the live rubric criterion IDs, and an optional
