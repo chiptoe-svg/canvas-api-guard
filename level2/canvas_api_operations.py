@@ -90,13 +90,12 @@ def guard_command(command, phase):
                              % guard_failure(result.stderr))
     if result.returncode:
         raise OperationError("API Only guard failed: %s" % guard_failure(result.stderr))
-    if phase == "dry-run":
+    if phase == "dry-run":            # a dry run proves nothing; only JSON that is not an object is refused
         try:
-            parsed = json.loads(result.stdout)
+            if not isinstance(json.loads(result.stdout), dict):
+                raise OperationError("API Only guard returned JSON that is not an object: %.80s" % result.stdout.strip())
         except ValueError:
-            return None
-        if not isinstance(parsed, dict):
-            raise OperationError("API Only guard returned JSON that is not an object: %.80s" % result.stdout.strip())
+            pass
         return None
     # exit 0 means the request was sent, so from here a failure to prove it is exit 3, not a refusal
     try:
