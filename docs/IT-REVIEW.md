@@ -166,6 +166,13 @@ correlation sources.
   is disproved. For a quiz-submission score write this means the guard's `verification: passed`
   proves only that the named attempt number was accepted, not the score itself; the Level 2
   regrade operation proves each score by its own read-back of the resulting attempt.
+- Three corrections, each found on a live sandbox where a correct write ended uncertain (1.24.0).
+  After a POST the evidence object is the whole created object under `-o json` (a terminal still
+  prints ten keys), so a plan can capture a quiz's `id`; the audit log still records no object.
+  The group-category, group and late-policy creates are read where Canvas serves them (a fixed,
+  anchored table in `post_read_path`, built from the POST path and the validated id, never from
+  response URLs). A body wrapped in one key, `{"late_policy": {...}}`, is compared with the
+  read-back's single inner object of that same key.
 - For a rubric grading write the guard proves each criterion at `rubric_assessment.<id>`: a
   criterion the returned assessment omits is disproved, and only an assessment Canvas does not
   return at all is unknown. The grade itself is proved through `score`; the Level 2 grading

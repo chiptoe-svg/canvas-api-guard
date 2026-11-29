@@ -17,6 +17,7 @@ import urllib.parse
 import zoneinfo
 from unittest import mock
 
+import test_canvas_api_guard as guard_tests
 from test_canvas_api_guard import HOST, FakeResponse, GuardTestCase
 
 
@@ -5079,3 +5080,30 @@ class TestAppointmentGroupFixRound2(unittest.TestCase):
         canvas = AGCanvas(tamper=lambda g: g.update(participant_type="User"))
         with self.assertRaises(operations.GuardUncertain):
             approved(canvas, {"create": dict(AG_CREATE, who={"group_category_id": 5})})
+
+
+class TestRunPlanThroughTheRealGuard(GuardTestCase):
+    """The documented quiz build (create the quiz, capture {quiz}, change it) with every write sent
+    through the real guard. Found live: a real quiz's id is not in the first 10 sorted keys, so the
+    guard's summary dropped it and the capture could never succeed."""
+
+    def guard_write(self, verb, path, body, phase, extra=None):
+        code, out = self.run_main([verb, path, "--yes", "-o", "json", "-d", json.dumps(body)], stdout_is_tty=False)
+        self.assertEqual(code, 0, out)
+        return json.loads(out)
+
+    def test_a_captured_quiz_id_reaches_step_two(self):
+        quiz = dict(guard_tests.TestGuard124.QUIZ)
+        renamed = dict(quiz, title="Week 3 (final)")
+        plan = {"steps": [
+            {"verb": "post", "path": "courses/12/quizzes", "body": {"quiz": {"title": "Week 3"}},
+             "capture": {"quiz": "id"}},
+            {"verb": "put", "path": "courses/12/quizzes/{quiz}", "body": {"quiz": {"title": "Week 3 (final)"}}}]}
+        answers = [FakeResponse(status=201, payload=quiz), FakeResponse(payload=quiz),          # create, read back
+                   FakeResponse(payload=quiz), FakeResponse(payload=renamed), FakeResponse(payload=renamed)]
+        with mock.patch.object(operations, "guard_write", side_effect=self.guard_write), \
+                mock.patch("urllib.request.urlopen", side_effect=answers) as urlopen:
+            done, captured = operations.run_steps(operations.plan_steps(plan), "yes")
+        self.assertEqual((done, captured), ([1, 2], {"quiz": 5501}))
+        self.assertEqual(urlopen.call_args_list[2][0][0].full_url,
+                         "https://" + HOST + "/api/v1/courses/12/quizzes/5501")

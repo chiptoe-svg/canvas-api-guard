@@ -60,7 +60,7 @@ import argparse, datetime, getpass, hashlib, json, os, pwd, re, stat, subprocess
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.23.0"
+USER_AGENT = "canvas-api-guard/1.24.0"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -920,6 +920,12 @@ def compare_fields(body, before, after):
     A sub-key missing from an exposed parent is disproved; a parent the read-back does not
     expose at all proves nothing."""
     rows, plain = [], {}
+    if isinstance(after, dict) and len(after) == 1 and len(body or {}) == 1:
+        key = next(iter(after))         # Canvas's wrapped object: GET courses/:id/late_policy
+        if key in body and isinstance(after[key], dict) and isinstance(body[key], dict):
+            # returns {"late_policy": {...}} (LatePolicySerializer: root :late_policy)
+            before = before.get(key) if isinstance(before, dict) else before
+            body, after = body[key], after[key]
     after_obj = after if isinstance(after, dict) else {}
     before_obj = before if isinstance(before, dict) else {}
     for key in (body or {}):
@@ -1324,14 +1330,31 @@ def created_object_id(data, dotted):
         return None
     return urllib.parse.quote(str(value), safe="-._~")
 
+# Creates Canvas serves somewhere other than "<POST path>/<id>" (config/routes.rb in
+# instructure/canvas-lms): `resources :group_categories, except: [:index, :create]`,
+# `resources :groups`, and the singular `get/post/patch "courses/:id/late_policy"`.
+# (POST path, anchored) -> where the created object is read; None means the POST path itself.
+READ_ELSEWHERE = (
+    (re.compile(r"^/api/v1/courses/[^/]+/group_categories$"), "/api/v1/group_categories/"),
+    (re.compile(r"^/api/v1/group_categories/[^/]+/groups$"), "/api/v1/groups/"),
+    (re.compile(r"^/api/v1/courses/[^/]+/late_policy$"), None),
+)
+
 def post_read_path(cfg, path, response):
     """Choose the exact object to verify after a create, never following another host. The
     created object is read back beside the path that created it, under the id named by
-    --created-id (default: the response's own top-level id). Only when that flag was not given
-    and Canvas returned no id does a same-host Location header stand in."""
+    --created-id (default: the response's own top-level id), except the creates in
+    READ_ELSEWHERE, which Canvas serves at another path (routes.rb, cited there). The read
+    path is built only from the POST path and a validated id, never from response URLs. Only
+    when that flag was not given and Canvas returned no id does a same-host Location header
+    stand in."""
+    posted = normalise_path(path).split("?")[0]
+    elsewhere = next((where for pattern, where in READ_ELSEWHERE if pattern.match(posted)), False)
+    if elsewhere is None:
+        return posted
     new_id = created_object_id(response["data"], cfg.created_id or "id")
     if new_id is not None:
-        return normalise_path(path).split("?")[0] + "/" + new_id
+        return (elsewhere or posted + "/") + new_id
     if cfg.created_id:
         raise GuardError("the POST response carries no usable %r naming the created object"
                          % cfg.created_id)
@@ -1379,6 +1402,8 @@ def do_post(cfg, path, body):
     created = summarise(back["data"])
     if created is None:
         uncertain(cfg, evidence, "read-back at %s was not a Canvas object" % read_path)
+    if cfg.out == "json":       # complete, as GET is: the caller needs fields such as the new id
+        created = back["data"]
     evidence.update({"object": created, "target": target_identity(resp["data"], back["data"]),
                      "changes": compare_fields(body, None, back["data"])})
     mismatches = dict.fromkeys(row["field"] for row in evidence["changes"]

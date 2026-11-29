@@ -829,3 +829,22 @@ API does not check the account's Scheduler setting, which controls only the web 
 
 **Source.** https://canvas.instructure.com/doc/api/appointment_groups.html and
 https://canvas.instructure.com/doc/api/calendar_events.html, fetched 2026-11-29
+
+### Where Canvas serves a created group, group category and late policy
+
+Three creates are not read at "the POST path plus the new id". The API guard's read-back
+(`READ_ELSEWHERE` in `canvas_api_guard.py`) follows Canvas's routes, found when a correct write
+ended `WRITE STATUS UNCERTAIN` on a live sandbox.
+
+- `POST /api/v1/courses/:course_id/group_categories` is read at `GET /api/v1/group_categories/:id`
+  (`resources :group_categories, except: [:index, :create]`).
+- `POST /api/v1/group_categories/:group_category_id/groups` is read at `GET /api/v1/groups/:id`
+  (`resources :groups`).
+- The late policy is a singular resource, `GET`/`POST`/`PATCH /api/v1/courses/:course_id/late_policy`,
+  with no id to read back, and Canvas wraps it: `{"late_policy": {...}}` on `GET` and on the `POST`
+  response (`LatePolicySerializer`, `root :late_policy`). A body of `{"late_policy": {...}}` is
+  therefore compared against the inner object.
+
+**Source.** `config/routes.rb`, `app/controllers/late_policy_controller.rb` and
+`app/serializers/late_policy_serializer.rb` in https://github.com/instructure/canvas-lms (master),
+fetched 2026-11-29. These are source facts, not documented parameters, so `sources.md` has no entry.

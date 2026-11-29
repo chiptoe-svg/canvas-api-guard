@@ -3291,7 +3291,7 @@ class TestGuardHeader(unittest.TestCase):
             return handle.read()
 
     def test_the_version_is_pinned(self):
-        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.23.0")
+        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.24.0")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):
         """The map must be derived truth, not a copy that can silently go stale."""
@@ -4331,6 +4331,105 @@ class TestResponseSizeCap(GuardTestCase):
         notes = [line.get("note") for line in self.log_lines() if line.get("note")]
         self.assertTrue(any("read-back failed" in note for note in notes), notes)
         self.assertFalse(any("did not match requested field" in note for note in notes), notes)
+
+class TestGuard124(GuardTestCase):
+    """Found live: a correct create or late-policy write ended WRITE STATUS UNCERTAIN, or
+    returned an object without the id the next plan step needs."""
+
+    QUIZ = {"id": 5501, "title": "Week 3", "html_url": "https://canvas.example.edu/courses/1/quizzes/5501",
+            "mobile_url": "m", "description": "", "quiz_type": "assignment", "time_limit": None,
+            "timer_autosubmit_disabled": False, "shuffle_answers": False, "show_correct_answers": True,
+            "scoring_policy": "keep_highest", "allowed_attempts": 1, "one_question_at_a_time": False,
+            "question_count": 0, "points_possible": None, "cant_go_back": False, "ip_filter": None,
+            "due_at": None, "lock_at": None, "unlock_at": None, "published": False,
+            "unpublishable": True, "locked_for_user": False, "hide_results": None,
+            "show_correct_answers_at": None, "hide_correct_answers_at": None, "all_dates": [],
+            "can_update": True, "require_lockdown_browser": False, "assignment_group_id": 3}
+    TOPIC = {"id": 8801, "title": "Intro", "message": "<p>Hi</p>", "html_url": "u", "posted_at": "t",
+             "last_reply_at": "t", "require_initial_post": False, "user_can_see_posts": True,
+             "discussion_subentry_count": 0, "read_state": "read", "unread_count": 0,
+             "subscribed": True, "subscription_hold": None, "assignment_id": None, "delayed_post_at": None,
+             "published": True, "lock_at": None, "locked": False, "pinned": False,
+             "locked_for_user": False, "user_name": "T", "topic_children": [], "group_topic_children": [],
+             "root_topic_id": None, "podcast_url": None, "discussion_type": "threaded",
+             "group_category_id": None, "attachments": [], "permissions": {}, "allow_rating": False,
+             "only_graders_can_rate": False, "sort_by_rating": False, "can_group": True}
+
+    def post(self, path, body, created, stdout_is_tty=False, read=None):
+        responses = [FakeResponse(status=201, payload=created), FakeResponse(payload=read or created)]
+        argv = ["post", path, "--yes", "-d", json.dumps(body)] + ([] if stdout_is_tty else ["-o", "json"])
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as urlopen:
+            code, out = self.run_main(argv, stdout_is_tty=stdout_is_tty)
+        return code, out, urlopen
+
+    def test_a_created_quiz_or_topic_carries_its_id_and_every_key_in_json(self):
+        for path, body, obj in (("courses/1/quizzes", {"quiz": {"title": "Week 3"}}, self.QUIZ),
+                                ("courses/1/discussion_topics", {"title": "Intro"}, self.TOPIC)):
+            with self.subTest(path=path):
+                self.assertNotIn("id", sorted(obj)[:10])
+                code, out, _ = self.post(path, body, obj)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out)["object"], obj)
+
+    def test_a_terminal_run_still_prints_only_the_summary_and_the_log_holds_no_object(self):
+        code, out, _ = self.post("courses/1/quizzes", {"quiz": {"title": "Week 3"}}, self.QUIZ,
+                                 stdout_is_tty=True)
+        self.assertEqual(code, 0)
+        printed = out.split("object:\n")[1].splitlines()
+        self.assertEqual(len(printed), 10)
+        for line in self.log_lines():
+            self.assertNotIn("object", line)
+        self.assertNotIn("keep_highest", self.log_text())
+
+    def test_group_categories_and_groups_are_read_back_where_canvas_serves_them(self):
+        for path, new, read_at in (("courses/1/group_categories", {"id": 9, "name": "Teams"},
+                                    "/api/v1/group_categories/9"),
+                                   ("group_categories/9/groups", {"id": 31, "name": "Teams"},
+                                    "/api/v1/groups/31")):
+            with self.subTest(path=path):
+                code, _, urlopen = self.post(path, {"name": "Teams"}, new)
+                self.assertEqual(code, 0)
+                self.assertEqual(urlopen.call_args[0][0].full_url, "https://" + HOST + read_at)
+                code, out, _ = self.post(path, {"name": "Teams"}, new, read=dict(new, name="Other"))
+                self.assertEqual(code, 3)
+
+    def test_the_other_creates_keep_reading_back_beside_the_post_path(self):
+        code, _, urlopen = self.post("courses/1/assignments", {"name": "A"}, {"id": 4, "name": "A"})
+        self.assertEqual(urlopen.call_args[0][0].full_url,
+                         "https://" + HOST + "/api/v1/courses/1/assignments/4")
+        code, _, urlopen = self.post("courses/1/group_categories/5/x", {"name": "A"}, {"id": 4, "name": "A"})
+        self.assertEqual(urlopen.call_args[0][0].full_url,
+                         "https://" + HOST + "/api/v1/courses/1/group_categories/5/x/4")
+
+    POLICY = {"id": 3, "missing_submission_deduction_enabled": True, "missing_submission_deduction": 100.0,
+              "late_submission_deduction_enabled": False, "late_submission_deduction": 0.0,
+              "late_submission_interval": "day", "late_submission_minimum_percent_enabled": False,
+              "late_submission_minimum_percent": 0.0}
+    POLICY_BODY = {"late_policy": {"missing_submission_deduction_enabled": True,
+                                   "missing_submission_deduction": 100}}
+
+    def test_a_wrapped_late_policy_is_proved_on_post_and_patch(self):
+        wrapped = {"late_policy": self.POLICY}
+        off = {"late_policy": dict(self.POLICY, missing_submission_deduction=50.0)}
+        for read, want in ((wrapped, 0), (off, 3)):
+            with self.subTest(verb="post", want=want):
+                code, _, urlopen = self.post("courses/1/late_policy", self.POLICY_BODY, wrapped, read=read)
+                self.assertEqual(code, want)
+                self.assertEqual(urlopen.call_args[0][0].full_url,
+                                 "https://" + HOST + "/api/v1/courses/1/late_policy")
+            with self.subTest(verb="patch", want=want):
+                responses = [FakeResponse(payload=wrapped), FakeResponse(payload=wrapped),
+                             FakeResponse(payload=read)]
+                with mock.patch("urllib.request.urlopen", side_effect=responses):
+                    code, _ = self.run_main(["patch", "courses/1/late_policy", "--yes", "-o", "json",
+                                             "-d", json.dumps(self.POLICY_BODY)], stdout_is_tty=False)
+                self.assertEqual(code, want)
+
+    def test_unwrapping_needs_a_single_wrapper_key_on_both_sides(self):
+        rows = guard.compare_fields({"a": 1, "late_policy": {"x": 1}}, None, {"late_policy": {"x": 1}})
+        self.assertEqual([row["match"] for row in rows], [None, None])
+        rows = guard.compare_fields({"late_policy": {"x": 1}}, None, {"late_policy": {"x": 1}, "id": 3})
+        self.assertEqual([row["match"] for row in rows], [None])
 
 
 if __name__ == "__main__":
