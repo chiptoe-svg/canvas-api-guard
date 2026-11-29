@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline behavior tests for the optional Level 2 analysis program."""
 
+import argparse
 import copy
 import datetime
 import hashlib
@@ -75,6 +76,26 @@ class TestLevel2Operations(unittest.TestCase):
         for invalid in ("0", "-1", "course-12"):
             with self.assertRaises(operations.OperationError):
                 operations.canvas_id(invalid, "course ID")
+
+    def test_a_non_numeric_id_is_a_usage_error_on_every_operation(self):
+        """argparse reports only an ArgumentTypeError (or ValueError) from a type= as a usage
+        error; an OperationError there escapes as a traceback. Every *-id option of every
+        operation is tried, so a new one cannot miss the shared type."""
+        subs = next(action for action in operations.parser()._actions
+                    if isinstance(action, argparse._SubParsersAction))
+        checked = 0
+        for name, sub in subs.choices.items():
+            for action in sub._actions:
+                if not action.dest.endswith("_id"):
+                    continue
+                with self.subTest(operation=name, option=action.option_strings[0]), \
+                        mock.patch("sys.stderr", io.StringIO()) as err, \
+                        self.assertRaises(SystemExit) as caught:
+                    operations.parser().parse_args([name, action.option_strings[0], "abc"])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("must be a positive Canvas numeric ID", err.getvalue())
+                checked += 1
+        self.assertEqual(checked, 15)
 
     def test_rubric_definition_is_converted_to_the_canvas_indexed_shape(self):
         body = operations.rubric_body({"title": "Lab rubric", "criteria": [{

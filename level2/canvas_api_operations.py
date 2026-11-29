@@ -44,12 +44,14 @@ def canvas_id(value, label):
     return value
 
 
-def course_argument(value):
-    """A --course-id that argparse reports as a usage error, not a traceback."""
-    try:
-        return canvas_id(value, "course ID")
-    except OperationError as err:
-        raise argparse.ArgumentTypeError(str(err))
+def id_type(label):
+    """An argparse type for an ID option: a bad ID is a usage error (exit 2), not a traceback."""
+    def parse(value):
+        try:
+            return canvas_id(value, label)
+        except OperationError as err:
+            raise argparse.ArgumentTypeError(str(err))
+    return parse
 
 
 def guard_failure(stderr):
@@ -1801,17 +1803,17 @@ def parser():
     result.add_argument("--version", action="version", version=USER_AGENT)
     subs = result.add_subparsers(dest="operation", required=True)
     attention = subs.add_parser("student-attention")
-    attention.add_argument("--course-id", type=lambda value: canvas_id(value, "course ID"), required=True)
+    attention.add_argument("--course-id", type=id_type("course ID"), required=True)
     attention.add_argument("--limit", type=int, default=20)
     review = subs.add_parser("prepare-submission-review")
-    review.add_argument("--course-id", type=lambda value: canvas_id(value, "course ID"), required=True)
-    review.add_argument("--assignment-id", type=lambda value: canvas_id(value, "assignment ID"), required=True)
-    review.add_argument("--student-id", type=lambda value: canvas_id(value, "student ID"), required=True)
+    review.add_argument("--course-id", type=id_type("course ID"), required=True)
+    review.add_argument("--assignment-id", type=id_type("assignment ID"), required=True)
+    review.add_argument("--student-id", type=id_type("student ID"), required=True)
     download = subs.add_parser("download-assignment-submissions")
-    download.add_argument("--course-id", type=lambda value: canvas_id(value, "course ID"), required=True)
-    download.add_argument("--assignment-id", type=lambda value: canvas_id(value, "assignment ID"), required=True)
+    download.add_argument("--course-id", type=id_type("course ID"), required=True)
+    download.add_argument("--assignment-id", type=id_type("assignment ID"), required=True)
     write = argparse.ArgumentParser(add_help=False)
-    write.add_argument("--course-id", type=lambda value: canvas_id(value, "course ID"), required=True)
+    write.add_argument("--course-id", type=id_type("course ID"), required=True)
     write.add_argument("--definition", required=True, help="path to a reviewed JSON operation definition")
     write.add_argument("--expect-plan", metavar="DIGEST",
                        help="the plan_digest the dry run printed; --yes needs it, and is refused if "
@@ -1820,10 +1822,10 @@ def parser():
     phase.add_argument("--dry-run", action="store_true", help="read and show the exact write; send nothing")
     phase.add_argument("--yes", action="store_true", help="perform the previously reviewed write")
     create = subs.add_parser("create-rubric", parents=[write])
-    create.add_argument("--assignment-id", type=lambda value: canvas_id(value, "assignment ID"),
+    create.add_argument("--assignment-id", type=id_type("assignment ID"),
                         help="also attach the new rubric to this assignment for grading, in the same write")
     grade = subs.add_parser("grade-with-rubric", parents=[write])
-    grade.add_argument("--assignment-id", type=lambda value: canvas_id(value, "assignment ID"), required=True)
+    grade.add_argument("--assignment-id", type=id_type("assignment ID"), required=True)
     grade.add_argument("--keep-post-policy", action="store_true",
                        help="leave an automatic-posting assignment automatic: every grade, criterion "
                             "and comment is visible to its student the moment it is written")
@@ -1833,10 +1835,10 @@ def parser():
     outlook = subs.add_parser("class-outlook")
     outlook.add_argument("--period", choices=("today", "week"), required=True)
     which = outlook.add_mutually_exclusive_group(required=True)
-    which.add_argument("--course-id", action="append", type=course_argument)
+    which.add_argument("--course-id", action="append", type=id_type("course ID"))
     which.add_argument("--all-current", action="store_true")
     check = subs.add_parser("course-check")
-    check.add_argument("--course-id", type=lambda value: canvas_id(value, "course ID"), required=True)
+    check.add_argument("--course-id", type=id_type("course ID"), required=True)
     check.add_argument("--term-start", metavar="YYYY-MM-DD", help="default: the course's term dates")
     check.add_argument("--term-end", metavar="YYYY-MM-DD")
     subs.add_parser("course-copy", parents=[write])
