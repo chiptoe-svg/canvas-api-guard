@@ -3683,7 +3683,7 @@ class TestAppointmentGroupYes(unittest.TestCase):
                 self.assertIn(fragment, str(caught.exception))
                 self.assertEqual(sent(canvas), [("post", "appointment_groups")])      # never the publish
                 self.assertEqual(canvas.groups[701]["workflow_state"], "pending")
-                self.assertIn("Not sent: publish group", str(caught.exception))
+                self.assertIn("Not sent or refused: publish group", str(caught.exception))
 
     def test_a_publish_canvas_ignores_is_caught_by_its_own_read(self):
         canvas = AGCanvas(ignore={"publish"})
@@ -3903,14 +3903,15 @@ class TestAppointmentGroupFixRound1(unittest.TestCase):
         with self.assertRaises(operations.GuardUncertain) as caught:
             approved(canvas, {"create": dict(AG_CREATE, publish=True)})
         text_ = str(caught.exception)
-        for fragment in ("group 701 ('Office hours') on course 12", "Sent: create group.", "Not sent: publish group",
-                         "unpublished", "no publish was sent", "do not run this again"):
+        for fragment in ("group 701 ('Office hours') on course 12", "Sent: create group.", "Not sent or refused: publish group",
+                         "this run sent no publish; the last read showed workflow_state 'pending'", "do not run this again"):
             self.assertIn(fragment, text_)
+        self.assertNotIn("no student can see it", text_)
         canvas = AGCanvas(fail_at=2)
         with self.assertRaises(operations.GuardUncertain) as caught:
             approved(canvas, {"create": dict(AG_CREATE, publish=True)})
         text_ = str(caught.exception)
-        for fragment in ("the publish could not be proved", "may now be published", "students may have been notified", "Not sent: nothing"):
+        for fragment in ("the publish could not be proved", "may now be published", "students may have been notified", "Not sent or refused: nothing"):
             self.assertIn(fragment, text_)
         canvas = AGCanvas(fail_at=1)
         with self.assertRaises(operations.GuardUncertain) as caught:
@@ -3920,7 +3921,8 @@ class TestAppointmentGroupFixRound1(unittest.TestCase):
         canvas = AGCanvas([ag_group(state="active")], fail_at=1)
         with self.assertRaises(operations.GuardUncertain) as caught:
             approved(canvas, AG_EDIT(set={"title": "New"}))
-        self.assertIn("already published", str(caught.exception))
+        self.assertIn("the group was active when the plan read it", str(caught.exception))
+        self.assertIn("may be visible to its students", str(caught.exception))
 
     def test_a_block_that_crosses_a_daylight_saving_change_is_refused(self):
         for day, start, end in (("2027-11-07", "00:00", "03:00"), ("2027-03-14", "01:00", "04:00")):
@@ -3944,3 +3946,53 @@ class TestAppointmentGroupFixRound1(unittest.TestCase):
         plan, _ = run_ag(AGCanvas([ag_group(slots=booked, sub_context_codes=["group_category_5"], participant_type="Group")]),
                          AG_EDIT(remove_slots=[9001], cancel_reason="Closed"))
         self.assertEqual(plan["notifications"], ["removing booked slots notifies their 2 group(s), with the reason: Closed"])
+
+
+class TestAppointmentGroupFixRound2(unittest.TestCase):
+    def test_the_exit_3_message_claims_only_what_this_run_sent_and_last_read(self):
+        # someone else publishes between our write and our read: the message must not say unpublished
+        canvas = AGCanvas([ag_group()], tamper=lambda g: g.update(workflow_state="active"))
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, AG_EDIT(set={"title": "New"}, publish=True))
+        text_ = str(caught.exception)
+        self.assertIn("the last read showed workflow_state 'active'", text_)
+        for claim in ("unpublished", "no student can see it"):
+            self.assertNotIn(claim, text_)
+        # an unproved create: the group may not exist, and nothing says it does
+        canvas = AGCanvas(fail_at=1)
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, {"create": AG_CREATE})
+        text_ = str(caught.exception)
+        self.assertIn("if the create went through it was created unpublished", text_)
+        self.assertIn("a group, if it exists, whose id is not known here", text_)
+        self.assertNotIn("no student can see it", text_)
+
+    def test_an_edit_message_names_the_title_as_read_not_the_new_one(self):
+        canvas = AGCanvas([ag_group()], fail_at=1)
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, AG_EDIT(set={"title": "Renamed"}))
+        self.assertIn("group 543 ('Office hours')", str(caught.exception))
+
+    def test_a_duplicates_slots_are_only_the_new_ones(self):
+        source = ag_group(slots=[ag_slot(9001, "2027-01-12T15:00:00Z", "2027-01-12T15:15:00Z", reserved=2)])
+        plan, _ = run_ag(AGCanvas([source]), {"duplicate": {"source_id": 543, "shift_days": 7}})
+        self.assertEqual([(r["id"], r["change"], r["reserved"]) for r in plan["slots"]], [(None, "new", 0)])
+        self.assertEqual(plan["group"]["slots"][0]["reserved"], 2)          # the source stays bound in the digest
+
+    def test_any_removal_from_a_published_group_needs_a_reason(self):
+        active = ag_group(state="active")
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(AGCanvas([active]), AG_EDIT(remove_slots=[9002]))
+        self.assertIn("needs cancel_reason", str(caught.exception))
+        plan, _ = run_ag(AGCanvas([active]), AG_EDIT(remove_slots=[9002], cancel_reason="Closed"))
+        self.assertEqual(plan["steps"][0]["body"], {"cancel_reason": "Closed"})
+        self.assertIn("nobody is notified", plan["notifications"][0])       # nobody was booked
+        run_ag(AGCanvas([ag_group()]), AG_EDIT(remove_slots=[9002]))         # a pending group cannot have bookings
+
+    def test_a_group_set_signup_is_proved_as_group_participants(self):
+        canvas = AGCanvas()
+        approved(canvas, {"create": dict(AG_CREATE, who={"group_category_id": 5})})
+        self.assertEqual(canvas.groups[701]["participant_type"], "Group")
+        canvas = AGCanvas(tamper=lambda g: g.update(participant_type="User"))
+        with self.assertRaises(operations.GuardUncertain):
+            approved(canvas, {"create": dict(AG_CREATE, who={"group_category_id": 5})})

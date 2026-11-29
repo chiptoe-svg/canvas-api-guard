@@ -2006,9 +2006,9 @@ def ag_edit(value, course_id, zone, now):
         raise OperationError("slot(s) %s are not slots of group %s" % (", ".join(map(str, unknown)), group["id"]))
     booked = sum(known[item]["reserved"] for item in removing)
     reason = text(edit["cancel_reason"], "cancel_reason") if "cancel_reason" in edit else None
-    if booked and not reason:
-        raise OperationError("removing slot(s) with %d booking(s) needs cancel_reason: Canvas tells those "
-                             "students, with that reason" % booked)
+    if (booked or removing and group["workflow_state"] == "active") and not reason:
+        raise OperationError("removing slots from a published group needs cancel_reason (%d booking(s)): Canvas tells "
+                             "the booked students with that reason, and a booking can land after this was read" % booked)
     publish = edit.get("publish")
     if publish is not None and not isinstance(publish, bool):
         raise OperationError("publish must be true or false")
@@ -2139,7 +2139,7 @@ def ag_plan(args):
     unit = "group" if kind_of_who == "Group" else "student"
     rows = sorted([{"id": row["id"], "when": ag_when((row["start"], row["end"]), zone), "start": ag_iso(row["start"]),
                     "end": ag_iso(row["end"]), "reserved": row["reserved"],
-                    "change": "remove" if row["id"] in removing else "keep"} for row in existing]
+                    "change": "remove" if row["id"] in removing else "keep"} for row in existing if kind == "edit"]
                   + [{"id": None, "when": ag_when(slot, zone), "start": ag_iso(slot[0]), "end": ag_iso(slot[1]),
                       "reserved": 0, "change": "add" if kind == "edit" else "new"} for slot in adds],
                   key=lambda row: row["start"])
@@ -2177,26 +2177,33 @@ def ag_check(group_id, expected, stored):
         problems.append("the slots read back differently: missing %s, unexpected %s"
                         % (shown(stored - (have or set())), shown((have or set()) - stored)))
     if problems:
-        raise OperationError("Canvas holds something other than what was sent: " + "; ".join(problems))
+        error = OperationError("Canvas holds something other than what was sent: " + "; ".join(problems))
+        error.state = group.get("workflow_state")       # what this read showed, for the exit-3 message
+        raise error
 
 
 def ag_uncertain(document, steps, publish, expected, sent, unproved, group_id, err):
     """The one exit-3 message: which steps were sent (the last unproved, when `unproved`), which were not,
-    and what that leaves in Canvas, so the instructor knows what to look for and whether students may know."""
+    and what that leaves in Canvas. It claims only what this run sent and last read, never what Canvas holds."""
     done, todo = steps[:sent + unproved], steps[sent + unproved:]
     names = lambda items: ", ".join(step["what"] for step in items) or "nothing"
+    seen = getattr(err, "state", None)
     if publish and publish[0] in done:
         state = "the publish %s, so the group may now be published and its students may have been notified" % (
             "could not be proved" if unproved and done[-1] is publish[0] else "was sent")
-    elif expected["workflow_state"] == "pending":
-        state = "the group is unpublished (no student can see it) and no publish was sent"
     else:
-        state = "the group was already published, so what was sent may be visible to its students"
-    which = "group %s" % group_id if group_id else "a group whose id is not known here"
-    return GuardUncertain("%s. Sent: %s%s. Not sent: %s. %s. Look for %s ('%s') on course %s, in its Calendar (Scheduler); "
-                          "do not run this again"
+        state = "this run sent no publish; " + (
+            "the last read showed workflow_state %r" % seen if seen else
+            "the group was %s when the plan read it" % expected["workflow_state"] if document["kind"] == "edit" else
+            "if the create went through it was created unpublished")
+        if (seen or expected["workflow_state"]) == "active" and document["kind"] == "edit":
+            state += ", so what was sent may be visible to its students"
+    which = "group %s" % group_id if group_id else "a group, if it exists, whose id is not known here"
+    title = document["group"]["title"] if document["kind"] == "edit" else document["title"]
+    return GuardUncertain("%s. Sent: %s%s. Not sent or refused: %s. %s. Look for %s ('%s') on course %s, in its Calendar "
+                          "(Scheduler); do not run this again"
                           % (err, names(done), " (the last could not be proved)" if unproved else "", names(todo), state,
-                             which, document["title"], document["course_id"]))
+                             which, title, document["course_id"]))
 
 
 def appointment_group(args):

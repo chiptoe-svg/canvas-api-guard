@@ -199,7 +199,7 @@ nothing: fix the request and propose a new dry run.
   {"id": 543, "set": {"location_name": "..."}, "add_slots": [...], "remove_slots": [9002],
   "cancel_reason": "...", "publish": true}}` changes settings, adds and removes slots. Who can sign
   up cannot be edited (duplicate with a new `who`), and a slot is never moved: a new time is a
-  removal plus an add. Removing a booked slot needs `cancel_reason` and tells those students.
+  removal plus an add. Removing a booked slot, or any slot of a published group, needs `cancel_reason`; booked students are told with it.
   The group is always created pending. **Publishing cannot be undone and notifies every student who
   can sign up, and adding slots to a published group notifies them too:** read the dry run's `who`,
   `limits`, `slots` and `notifications` to the instructor and get a yes before `--yes`. The
