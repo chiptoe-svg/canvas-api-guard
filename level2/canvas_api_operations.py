@@ -2164,11 +2164,35 @@ def ag_plan(args):
                           "sub_context_codes": group[0].get("sub_context_codes"),
                           "slots": [{"id": row["id"], "start": ag_iso(row["start"]), "end": ag_iso(row["end"]),
                                      "reserved": row["reserved"], "limit": row["limit"]} for row in existing]} if group else None}
-    return document, steps, expected, stored
+    return document, steps, expected, stored, group[0]["id"] if kind == "edit" else None
+
+
+def ag_check(group_id, expected, stored):
+    """The proof the guard cannot give: one read of the group, compared with what it must hold. The
+    guard's pass on these writes covers only the settings sent; the slots, publish and sign-up rules
+    are proved here, the slots and sub_context_codes as sets."""
+    group = guard_get("appointment_groups/%s" % group_id).get("object") or {}
+    problems = []
+    for key, want in sorted(expected.items()):
+        got = set(group.get(key) or []) if isinstance(want, set) else group.get(key)
+        if got != want:
+            problems.append("%s reads %r, expected %r" % (key, sorted(got) if isinstance(got, set) else got,
+                                                          sorted(want) if isinstance(want, set) else want))
+    rows = group.get("appointments")
+    have = {(instant(row.get("start_at")), instant(row.get("end_at"))) for row in rows} if isinstance(rows, list) else None
+    if have != stored:
+        shown = lambda slots: sorted(ag_iso(slot[0]) if slot[0] else "?" for slot in slots or ())
+        problems.append("the slots read back differently: missing %s, unexpected %s"
+                        % (shown(stored - (have or set())), shown((have or set()) - stored)))
+    if problems:
+        raise OperationError("Canvas holds something other than what was sent: " + "; ".join(problems))
+
+
+PUBLISH_STEP = "publish group (cannot be undone)"
 
 
 def appointment_group(args):
-    document, steps, expected, stored = ag_plan(args)
+    document, steps, expected, stored, group_id = ag_plan(args)
     digest = plan_digest(document)
     bind(args, digest)
     print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
@@ -2177,7 +2201,33 @@ def appointment_group(args):
             if "{id}" not in step["path"]:
                 guard_write(step["verb"], step["path"], step["body"], "dry-run")
         return None
-    raise OperationError("--yes is not implemented yet")
+    writes = [step for step in steps if step["what"] != PUBLISH_STEP]
+    publish = [step for step in steps if step["what"] == PUBLISH_STEP]
+    sent, where = 0, "Inspect group %s in Canvas (Calendar > Scheduler) rather than running this again"
+    try:
+        for step in writes:
+            evidence = guard_write(step["verb"], step["path"], step["body"], "yes")
+            sent += 1
+            if step["verb"] == "post":
+                group_id = ((evidence or {}).get("object") or {}).get("id")
+                if not isinstance(group_id, int):
+                    raise OperationError("Canvas created the group but its id did not come back")
+        ag_check(group_id, expected, stored)           # before anything cannot be undone
+        for step in publish:                           # the publish, always last
+            guard_write(step["verb"], step["path"].replace("{id}", str(group_id)), step["body"], "yes")
+            sent += 1
+            ag_check(group_id, dict(expected, workflow_state="active"), stored)
+    except GuardUncertain as err:      # the write after the `sent` proved ones was sent and not proved
+        raise GuardUncertain("write %d of %d was sent and could not be proved, and the rest are not attempted: %s. %s"
+                             % (sent + 1, len(steps), err, where % (group_id or "(its id is not known here)")))
+    except OperationError as err:
+        if not sent:
+            raise                  # nothing was sent: an ordinary refusal
+        raise GuardUncertain("%d of %d writes were sent and the rest are not attempted or retried: %s. %s"
+                             % (sent, len(steps), err, where % (group_id or "(its id is not known here)")))
+    return {"operation": "appointment-group", "phase": "yes", "group_id": group_id, "writes": sent,
+            "workflow_state": "active" if publish else expected["workflow_state"], "slots": len(stored),
+            "read_back": True}
 
 
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import unittest
+import urllib.error
 import urllib.parse
 import zoneinfo
 from unittest import mock
@@ -3271,11 +3272,12 @@ class AGCanvas(object):
     `ignore` names a stored field Canvas silently drops: limit, slots, publish."""
     def __init__(self, groups=(), ignore=(), course=None, fail_at=None, zone="America/New_York"):
         self.groups = {item["id"]: copy.deepcopy(item) for item in groups}
-        self.ignore, self.fail_at, self.writes, self.next_id = set(ignore), fail_at, [], 700
+        self.ignore, self.fail_at, self.writes, self.next_id, self.log = set(ignore), fail_at, [], 700, []
         self.zone = zone
         self.course = dict({"id": 12, "name": "Bio 102", "workflow_state": "available", "time_zone": zone}, **(course or {}))
 
     def __call__(self, path):
+        self.log.append(("read", path))
         if path == "courses/12":
             return {"object": self.course}
         if path == "users/self/profile":
@@ -3293,6 +3295,7 @@ class AGCanvas(object):
         self.writes.append((verb, path, body, phase))
         if phase == "dry-run":
             return None
+        self.log.append(("write", verb, path))
         if self.fail_at == len([w for w in self.writes if w[3] != "dry-run"]):
             raise operations.GuardUncertain("API Only sent the write but did not prove it")
         if verb == "delete":
@@ -3631,3 +3634,200 @@ class TestAppointmentGroupDryRun(unittest.TestCase):
         args = operations.parser().parse_args(["appointment-group", "--course-id", "12", "--definition", "g.json", "--dry-run"])
         self.assertTrue(args.dry_run)
         self.assertIs(operations.OPERATIONS["appointment-group"], operations.appointment_group)
+
+
+def approved(canvas, definition):
+    """The dry run's digest, then the --yes run that names it."""
+    plan, _ = run_ag(canvas, definition)
+    return run_ag(canvas, definition, yes=True, expect=plan["plan_digest"])[1]
+
+
+def sent(canvas):
+    return [(verb, path) for verb, path, body, phase in canvas.writes if phase == "yes"]
+
+
+class TestAppointmentGroupYes(unittest.TestCase):
+    def test_a_create_is_one_post_then_a_read_proving_the_slots_and_the_pending_state(self):
+        canvas = AGCanvas()
+        result = approved(canvas, {"create": AG_CREATE})
+        self.assertEqual(sent(canvas), [("post", "appointment_groups")])
+        self.assertEqual(result["workflow_state"], "pending")
+        self.assertEqual((result["group_id"], result["slots"]), (701, 8))
+        self.assertEqual(canvas.log[-1], ("read", "appointment_groups/701"))
+        self.assertEqual(canvas.groups[701]["workflow_state"], "pending")
+
+    def test_publish_is_the_last_write_and_only_after_the_comparison_passes(self):
+        canvas = AGCanvas()
+        result = approved(canvas, {"create": dict(AG_CREATE, publish=True)})
+        self.assertEqual(sent(canvas), [("post", "appointment_groups"), ("put", "appointment_groups/701")])
+        self.assertEqual(canvas.writes[-1][2], {"appointment_group": {"publish": "1", "title": "Office hours"}})
+        self.assertEqual(result["workflow_state"], "active")
+        yes = [entry for entry in canvas.log[canvas.log.index(("write", "post", "appointment_groups")):]]
+        self.assertEqual(yes, [("write", "post", "appointment_groups"), ("read", "appointment_groups/701"),
+                               ("write", "put", "appointment_groups/701"), ("read", "appointment_groups/701")])
+
+    def test_a_failed_comparison_sends_no_publish_write(self):
+        for flaw, fragment in (("slots", "the slots read back differently"), ("limit", "participants_per_appointment reads None")):
+            with self.subTest(flaw=flaw):
+                canvas = AGCanvas(ignore={flaw})
+                with self.assertRaises(operations.GuardUncertain) as caught:
+                    approved(canvas, {"create": dict(AG_CREATE, publish=True)})
+                self.assertIn(fragment, str(caught.exception))
+                self.assertEqual(sent(canvas), [("post", "appointment_groups")])      # never the publish
+                self.assertEqual(canvas.groups[701]["workflow_state"], "pending")
+                self.assertIn("not attempted", str(caught.exception))
+
+    def test_a_publish_canvas_ignores_is_caught_by_its_own_read(self):
+        canvas = AGCanvas(ignore={"publish"})
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, {"create": dict(AG_CREATE, publish=True)})
+        self.assertIn("workflow_state reads 'pending', expected 'active'", str(caught.exception))
+        self.assertEqual(len(sent(canvas)), 2)
+
+    def test_an_edit_writes_in_order_and_reads_the_result_back(self):
+        group = ag_group(slots=AG_TWO + [ag_slot(9003, "2027-01-12T16:00:00Z", "2027-01-12T16:15:00Z", reserved=1)])
+        canvas = AGCanvas([group])
+        approved(canvas, AG_EDIT(remove_slots=[9001, 9002, 9003], cancel_reason="New times", set={"participants_per_appointment": 2},
+                                 add_slots=[{"date": "2027-01-12", "from": "10:00", "to": "10:40", "minutes": 20}], publish=True))
+        self.assertEqual(sent(canvas), [("delete", "calendar_events/9001"), ("delete", "calendar_events/9002"),
+                                        ("put", "appointment_groups/543"), ("delete", "calendar_events/9003"),
+                                        ("put", "appointment_groups/543")])
+        stored = canvas.groups[543]
+        self.assertEqual([(row["start_at"], row["end_at"]) for row in stored["appointments"]],
+                         [("2027-01-12T15:00:00Z", "2027-01-12T15:20:00Z"), ("2027-01-12T15:20:00Z", "2027-01-12T15:40:00Z")])
+        self.assertEqual((stored["workflow_state"], stored["participants_per_appointment"]), ("active", 2))
+
+    def test_an_ignored_limit_on_an_edit_is_exit_3_and_the_publish_is_not_sent(self):
+        canvas = AGCanvas([ag_group()], ignore={"limit"})
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, AG_EDIT(set={"participants_per_appointment": 3}, publish=True))
+        self.assertIn("participants_per_appointment reads 1, expected 3", str(caught.exception))
+        self.assertEqual(sent(canvas), [("put", "appointment_groups/543")])
+
+    def test_a_publish_only_edit_still_compares_before_it_publishes(self):
+        canvas = AGCanvas([ag_group()])
+        canvas.groups[543]["participants_per_appointment"] = 5     # changed by someone else after the dry run
+        plan, _ = run_ag(AGCanvas([ag_group()]), AG_EDIT(publish=True))
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(canvas, AG_EDIT(publish=True), yes=True, expect=plan["plan_digest"])
+        self.assertNotIsInstance(caught.exception, operations.GuardUncertain)       # nothing was sent: a refusal
+        self.assertEqual(sent(canvas), [])
+
+    def test_a_write_that_fails_is_not_retried_and_stops_the_rest(self):
+        canvas = AGCanvas([ag_group()], fail_at=2)
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            approved(canvas, AG_EDIT(set={"title": "New title"}, remove_slots=[9002]))
+        self.assertIn("write 2 of 2 was sent and could not be proved", str(caught.exception))
+        self.assertEqual(len(sent(canvas)), 2)
+        # the guard refusing (exit 2) the first write sent nothing; refusing a later one is exit 3
+        for index, expected in ((1, False), (2, True)):
+            canvas = AGCanvas([ag_group()])
+            definition = AG_EDIT(set={"title": "New title"}, remove_slots=[9002])
+            plan, _ = run_ag(canvas, definition)
+            args = mock.Mock(course_id="12", definition="g.json", dry_run=False, yes=True, expect_plan=plan["plan_digest"])
+            seen = []
+
+            def refusing(verb, path, body, phase, extra=None):
+                seen.append(path)
+                if len(seen) == index:
+                    raise operations.OperationError("API Only guard failed: 422 refused")
+                return canvas.write(verb, path, body, phase, extra)
+            with mock.patch.object(operations, "definition_file", return_value=definition), \
+                    mock.patch.object(operations, "guard_get", side_effect=canvas), \
+                    mock.patch.object(operations, "guard_write", side_effect=refusing), \
+                    mock.patch.object(operations, "utcnow", return_value=AG_NOW), \
+                    mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(operations.OperationError) as caught:
+                    operations.appointment_group(args)
+            self.assertEqual(isinstance(caught.exception, operations.GuardUncertain), expected)
+            self.assertEqual(len(seen), index)                      # nothing after the refusal, nothing retried
+
+    def test_a_created_group_whose_id_does_not_come_back_is_exit_3_naming_where_to_look(self):
+        canvas = AGCanvas()
+        plan, _ = run_ag(canvas, {"create": AG_CREATE})
+        with mock.patch.object(operations, "definition_file", return_value=copy.deepcopy({"create": AG_CREATE})), \
+                mock.patch.object(operations, "guard_get", side_effect=canvas), \
+                mock.patch.object(operations, "guard_write", return_value={"verification": "passed", "object": {}}), \
+                mock.patch.object(operations, "utcnow", return_value=AG_NOW), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(operations.GuardUncertain) as caught:
+                operations.appointment_group(mock.Mock(course_id="12", definition="g.json", dry_run=False, yes=True,
+                                                       expect_plan=plan["plan_digest"]))
+        self.assertIn("its id did not come back", str(caught.exception))
+        self.assertIn("Calendar > Scheduler", str(caught.exception))
+
+    def test_a_booking_made_after_the_dry_run_refuses_the_yes_run_with_nothing_sent(self):
+        canvas = AGCanvas([ag_group()])
+        definition = AG_EDIT(remove_slots=[9002], cancel_reason="Closed")
+        plan, _ = run_ag(canvas, definition)
+        canvas.groups[543]["appointments"][1]["child_events_count"] = 1
+        with self.assertRaises(operations.OperationError) as caught:
+            run_ag(canvas, definition, yes=True, expect=plan["plan_digest"])
+        self.assertIn("not the plan that was approved", str(caught.exception))
+        self.assertEqual(sent(canvas), [])
+
+    def test_the_exit_codes_through_main(self):
+        canvas = AGCanvas(fail_at=1)
+        plan, _ = run_ag(canvas, {"create": AG_CREATE})
+        argv = ["appointment-group", "--course-id", "12", "--definition", "g.json", "--yes", "--expect-plan", plan["plan_digest"]]
+        with mock.patch.object(operations, "definition_file", return_value=copy.deepcopy({"create": AG_CREATE})), \
+                mock.patch.object(operations, "guard_get", side_effect=canvas), \
+                mock.patch.object(operations, "guard_write", side_effect=canvas.write), \
+                mock.patch.object(operations, "utcnow", return_value=AG_NOW), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(operations.main(argv), 3)                       # sent, not proved
+            self.assertEqual(operations.main(argv[:-1] + ["0" * 64]), 2)      # not the approved plan
+            self.assertEqual(operations.main(argv[:-2]), 2)                   # no --expect-plan at all
+
+
+class TestAppointmentGroupThroughTheRealGuard(GuardTestCase):
+    """Every write the operation plans, sent through the real guard with Canvas-shaped answers: each
+    must pass the guard's own read-back (exit 0), or an honest run would end in exit 3. What the guard
+    proves is only the settings; the slots and publish are the operation's own read (above)."""
+
+    def through_guard(self, step, answers, ok=True):
+        body = json.dumps(step["body"]) if step["body"] is not None else None
+        argv = [step["verb"], step["path"], "--yes", "-o", "json"] + (["-d", body] if body is not None else [])
+        with mock.patch("urllib.request.urlopen", side_effect=[answer if isinstance(answer, Exception) else FakeResponse(**answer)
+                                                                  for answer in answers]) as urlopen:
+            code, out = self.run_main(argv, stdout_is_tty=False)
+        self.assertEqual(code, 0 if ok else 3, self.last_stderr)
+        return json.loads(out.splitlines()[-1]), urlopen
+
+    def test_every_planned_write_passes_the_guards_read_back(self):
+        full = dict(AG_CREATE, publish=True)
+        plan, _ = run_ag(AGCanvas(), {"create": full})
+        created = ag_group(701, slots=[], title="Office hours", sub_context_codes=["course_section_7012", "course_section_7013"])
+        evidence, urlopen = self.through_guard(plan["steps"][0], [{"status": 201, "payload": created}, {"payload": created}])
+        proved = {row["field"]: row["match"] for row in evidence["changes"]}
+        self.assertEqual((evidence["verification"], evidence["object"]["id"]), ("passed", 701))
+        self.assertIs(proved["title"], True)
+        self.assertIs(proved["sub_context_codes"], True)
+        self.assertIsNone(proved["0"])                                       # the slots: not visible to the guard
+        self.assertTrue(urlopen.call_args_list[1][0][0].full_url.endswith("/api/v1/appointment_groups/701"))
+        publish = dict(plan["steps"][1], path="appointment_groups/701")
+        active = dict(created, workflow_state="active")
+        evidence, _ = self.through_guard(publish, [{"payload": created}, {"payload": active}, {"payload": active}])
+        self.assertEqual({row["field"]: row["match"] for row in evidence["changes"]}, {"publish": None, "title": True})
+
+        group = ag_group()
+        edit, _ = run_ag(AGCanvas([group]), AG_EDIT(set={"location_name": "Lab 216", "participants_per_appointment": None},
+                                                    add_slots=[{"date": "2027-01-19", "from": "10:00", "to": "10:15"}],
+                                                    remove_slots=[9002], cancel_reason="Room closed"))
+        changed = dict(group, location_name="Lab 216", participants_per_appointment=None)
+        put, delete = edit["steps"]
+        evidence, _ = self.through_guard(put, [{"payload": group}, {"payload": changed}, {"payload": changed}])
+        self.assertEqual(evidence["verification"], "passed")
+        adding, _ = run_ag(AGCanvas([group]), AG_EDIT(add_slots=[{"date": "2027-01-19", "from": "10:00", "to": "10:15"}]))
+        evidence, _ = self.through_guard(adding["steps"][0], [{"payload": group}, {"payload": group}, {"payload": group}])
+        self.assertEqual({row["field"]: row["match"] for row in evidence["changes"]}, {"0": None, "title": True})
+        slot = {"id": 9002, "workflow_state": "deleted", "title": "Office hours"}
+        for after in ({"payload": slot}, urllib.error.HTTPError("https://" + HOST, 404, "Not Found", {}, io.BytesIO(b""))):
+            evidence, urlopen = self.through_guard(delete, [{"payload": dict(slot, workflow_state="active")}, {"payload": {}}, after])
+            self.assertEqual(evidence["verification"], "passed")
+        self.assertEqual(json.loads(urlopen.call_args_list[1][0][0].data), {"cancel_reason": "Room closed"})
+
+    def test_the_guard_would_not_prove_a_group_canvas_left_unchanged(self):
+        group = ag_group()
+        plan, _ = run_ag(AGCanvas([group]), AG_EDIT(set={"participants_per_appointment": 3}))
+        self.through_guard(plan["steps"][0], [{"payload": group}, {"payload": group}, {"payload": group}], ok=False)
