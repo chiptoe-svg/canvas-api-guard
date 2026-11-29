@@ -18,7 +18,7 @@ those, with the Canvas documentation, and does them as well.
 | Operation | Why it is not a single API call |
 | --- | --- |
 | `student-attention` | joins analytics summaries with a name lookup for only the flagged students; transparent signals, not a risk score or a roster dump |
-| `class-outlook` | one read-only report across the instructor's chosen courses: today's to-do (grading waiting, what is due, what to fix before it is due, late work, student comments) or last week's wrap-up and this week ahead, in the instructor's own time zone |
+| `class-outlook` | one read-only report across the instructor's chosen courses: today's prep (what class covers from modules and calendar events, what to discuss, tests coming, what must be ready) and to-do (grading waiting, what is due, what to fix before it is due, late work, student comments) or last week's wrap-up and this week ahead (covering, newly introduced work, tests, class trends), in the instructor's own time zone |
 | `course-check` | reads seven kinds of course object and checks every date against the term: outside it, out of order (opens after due, closes before due), or due unpublished in the first two weeks; lists what it cannot check |
 | `prepare-submission-review` | resolves one submission, deduplicates files across attempts, downloads each through API Only, reports provenance and SHA-256 |
 | `download-assignment-submissions` | the same across one assignment, up to 500 files and 5 GiB (500 MiB per file), with file/student/attempt provenance and no submission text |

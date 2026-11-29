@@ -345,7 +345,7 @@ sudo ./install.sh --profile specialized-functions --host school.instructure.com
 ```
 
 The read operations are `student-attention`, which reports Canvas activity, not verified
-attendance, `class-outlook` (today's to-do or last week's wrap-up) and `course-check` (every
+attendance, `class-outlook` (today's class prep and to-do, or last week's wrap-up and the week ahead) and `course-check` (every
 date against the term). The write operations are rubric creation and rubric grading for up to 50 students, with the grade optional per
 student and the assignment switched to manual posting so nothing is visible until the instructor
 posts, a classic quiz question regrade, `run-plan` for several writes approved once, and

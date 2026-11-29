@@ -186,6 +186,7 @@ params:
 - quiz[assignment_group_id]
 - speedgrader_url
 - assignment_id
+- question_count
 
 ### https://canvas.instructure.com/doc/api/conversations.html
 fetched: 2026-11-29
@@ -1300,6 +1301,9 @@ params:
 - AiExperience
 - module_item[completion_requirement][min_score]
 - module_item[published]
+- include[]
+- content_details
+- items_count
 
 ### https://canvas.instructure.com/doc/api/pages.html
 fetched: 2026-09-10
@@ -1398,6 +1402,12 @@ params:
 - all_events
 - start_at
 - end_at
+- type
+- start_date
+- end_date
+- hidden
+- all_day_date
+- appointment_group_id
 
 ### https://canvas.instructure.com/doc/api/assignments.html
 fetched: 2026-11-29
