@@ -600,7 +600,8 @@ The course's own start and end are set only if blank.
   `app/models/importers/course_content_importer.rb#adjust_dates`). Read the issues, and check
   the dates yourself. The text is translated, so a non-English Canvas may word it differently.
 - A copy queued but not yet run adds nothing yet, so the target still reads empty. List the
-  target's migrations first, or a second copy can be queued behind the first.
+  target's migrations first, or a second copy can be queued behind the first; any unfinished
+  migration, whatever its `migration_type`, is still to land.
 - Section, student and group due dates are not copied at all. The exporter writes only Mastery
   Paths (`Noop`) overrides (source: `lib/cc/assignment_resources.rb#create_canvas_assignment`).
   A copied assignment has only its "Everyone" dates.

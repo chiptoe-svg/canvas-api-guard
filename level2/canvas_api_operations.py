@@ -1466,7 +1466,7 @@ def course_check(args):
 COPY_EMPTY = ("assignments", "quizzes", "discussion_topics", "pages", "modules")
 WEEKDAYS = set("0123456")      # Canvas's day numbers, 0 is Sunday
 SOURCE_ASSIGNMENTS = "courses/%s/assignments?include[]=all_dates&override_assignment_dates=false&per_page=100"
-UNFINISHED = "a course copy is already under way in course %s (%s); wait for it and run course-check, or check Settings > Import Course Content"
+UNFINISHED = "an import or copy is already under way in course %s (%s); wait for it and run course-check, or check Settings > Import Course Content"
 OVERRIDES_UNKNOWN = ("override information is not visible from the source course; check each assignment's Assign "
                      "To before the term")
 OVERRIDES_HEADING = ("Canvas does not copy section or student due dates: these assignments have them "
@@ -1539,9 +1539,11 @@ def copy_plan(args):
     if not isinstance(zone, zoneinfo.ZoneInfo):
         raise OperationError("no usable time zone in your Canvas profile or the course; set your profile's "
                              "time zone first, because Canvas decides each copied date's day in it")
-    copies = [{"id": m.get("id"), "workflow_state": m.get("workflow_state")} for m in all_items(
-        "courses/%s/content_migrations?per_page=100" % args.course_id) if m.get("migration_type") == "course_copy_importer"]
-    pending = ["copy %s is %r" % (m["id"], m["workflow_state"]) for m in copies if m["workflow_state"] not in ("completed", "failed")]
+    migrations = all_items("courses/%s/content_migrations?per_page=100" % args.course_id)
+    pending = ["migration %s (%s) is %r" % (m.get("id"), m.get("migration_type"), m.get("workflow_state"))
+               for m in migrations if m.get("workflow_state") not in ("completed", "failed")]   # of any type
+    copies = [{"id": m.get("id"), "workflow_state": m.get("workflow_state")} for m in migrations
+              if m.get("migration_type") == "course_copy_importer"]
     if pending:
         raise OperationError(UNFINISHED % (args.course_id, "; ".join(pending)))
     counts = {kind: len(all_items("courses/%s/%s?per_page=100" % (args.course_id, kind))) for kind in COPY_EMPTY}

@@ -178,7 +178,7 @@ names the dry run the instructor read, and nothing else.
   re-created. When it carries a `warning` (`overrides_unknown` above 0, typical of a concluded
   source course), say it: override information is not visible from the source course, so the
   instructor checks each assignment's Assign To before the term. Show the `samples` so they can
-  check the shift. A copy already under way into the target is refused, and so is a target an
+  check the shift. Any import or copy still under way into the target is refused, and so is a target an
   earlier copy completed into, unless `into_nonempty`. `--yes` sends one copy, waits up to 15
   minutes, and ends with `course_check` on the new term: exit 0 means Canvas completed the copy
   and did not report its dates unshifted; the `problems` and `issues` warnings it lists are the

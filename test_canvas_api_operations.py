@@ -2397,11 +2397,22 @@ class TestCourseCopyPlan(unittest.TestCase):
             self.assertIn("55", str(caught.exception))
             self.assertIn(repr(state), str(caught.exception))
 
+    def test_any_unfinished_migration_into_the_target_is_refused_whatever_its_type(self):
+        for kind, state in (("zip_file_importer", "running"), ("common_cartridge_importer", "pre_processing"),
+                            ("canvas_cartridge_importer", "waiting_for_select")):
+            canvas = copy_canvas(**{"courses/12/content_migrations?per_page=100": {"items": [
+                {"id": 61, "migration_type": kind, "workflow_state": state}], "next": None}})
+            with mock.patch.object(operations, "guard_write") as write:
+                with self.assertRaises(operations.OperationError) as caught:
+                    run_copy(canvas, dict(COPY, into_nonempty=True))
+            write.assert_not_called()
+            self.assertIn("61 (%s) is %r" % (kind, state), str(caught.exception))
+
     def test_a_completed_earlier_copy_counts_as_content_and_is_in_the_digest(self):
         earlier = {"courses/12/content_migrations?per_page=100": {"items": [
             {"id": 54, "migration_type": "course_copy_importer", "workflow_state": "completed"},
             {"id": 53, "migration_type": "course_copy_importer", "workflow_state": "failed"},
-            {"id": 52, "migration_type": "zip_file_importer", "workflow_state": "running"}], "next": None}}
+            {"id": 52, "migration_type": "zip_file_importer", "workflow_state": "completed"}], "next": None}}
         with mock.patch.object(operations, "guard_write") as write:
             with self.assertRaises(operations.OperationError) as caught:
                 run_copy(copy_canvas(**earlier))
@@ -2669,7 +2680,7 @@ class TestCourseCopyYes(unittest.TestCase):
         self.assertIsInstance(attempt(approved), operations.GuardUncertain)      # sent, still queued
         again = attempt(None)                                                   # a fresh dry run
         self.assertIsInstance(again, operations.OperationError)
-        self.assertIn("copy 55 is 'running'", str(again))
+        self.assertIn("migration 55 (course_copy_importer) is 'running'", str(again))
         self.assertIsInstance(attempt(approved), operations.OperationError)     # the old approval
         self.assertEqual(len(posts), 1)
 

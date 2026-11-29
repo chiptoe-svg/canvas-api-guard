@@ -411,7 +411,7 @@ and releasing grades is the instructor's own Post grades click in Canvas, never 
 this program; batches are capped at 50 students and are individually audited
 and read back rather than sent through an opaque asynchronous bulk endpoint. `course-copy` is the
 one exception to that last rule, because a course copy has no other API: one guard `post` creates
-a Canvas content migration into an empty course with no copy already under way (refused otherwise,
+a Canvas content migration into an empty course with no import or copy still under way (refused otherwise,
 unless the definition allows a non-empty course), proved by its `migration_type`; the operation
 then reads back the source and date options Canvas stored, watches the migration for up to 15
 minutes, and checks the copied dates. A failure, an error issue, a mismatch or a time-out after
