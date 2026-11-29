@@ -1568,6 +1568,10 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
         first_document = self.out.splitlines()[0]      # the plan, printed first
         digest = json.loads(first_document)["plan_digest"]
         self.assertEqual(len(digest), 64)
+        # the one plan document also names the answer-key write; only the summary follows it
+        self.assertEqual(json.loads(first_document)["target"], "courses/12/quizzes/5/questions/789")
+        self.assertIn("answers", json.loads(first_document)["body"]["question"])
+        self.assertEqual(len(self.out.splitlines()), 2)
         _, written = self.run_regrade(expect_plan=digest)          # same plan: proceeds
         self.assertEqual(len(written.call_args_list), 3)
 

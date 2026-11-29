@@ -1027,10 +1027,10 @@ def regrade_quiz_question(args):
                       "points_possible": number(question.get("points_possible")),
                       "correct_answer_ids": answer_ids, "attempts_considered": len(rows),
                       "attempts_changed": len(changed), "rows": rows, "plan_digest": digest,
+                      "target": path, "body": body,
                       "warning": "every answer not listed is now worth 0; a student who picked "
                                  "one of those loses the points, shown as a negative delta"},
                      separators=(",", ":"), sort_keys=True))
-    write_plan("regrade-quiz-question", args, path, body)
     guard_write("put", path, body, operation_phase(args))
     written = []
     try:
