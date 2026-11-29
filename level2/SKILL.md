@@ -149,7 +149,8 @@ nothing: fix the request and propose a new dry run.
 - `course-copy` copies last term's course into a new, empty one and moves every date the way Canvas
   does. The definition is `{"source_course_id": N, "old_start": "2026-01-12", "old_end":
   "2026-05-08", "new_start": "2026-08-19", "new_end": "2026-12-11"}`, plus optional
-  `day_substitutions` (`{"1": 2}` moves Monday items to Tuesday; 0 is Sunday) and `into_nonempty`.
+  `day_substitutions` (`{"1": 2}` moves Monday items to Tuesday; 0 is Sunday) and `into_nonempty`;
+  ask the instructor before setting `into_nonempty`, since a copy never removes what is there.
   Take the old dates from the old term's first and last days and the new ones from the new term's;
   all four are required, because without them Canvas silently shifts nothing. Dates scale to the new
   term's length and keep their weekday and local time. **Always tell the instructor what
