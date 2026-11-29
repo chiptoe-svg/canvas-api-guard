@@ -385,8 +385,17 @@ for every write verb and for `download-submission-file`, which copies student wo
 
 Specialized Functions are optional rather than a replacement for API Only. Their installed
 program contains no token logic and no HTTP client; it invokes only the installed API Only guard,
-so every underlying Canvas request keeps API Only's host pinning and audit. The one read
-operation is `student-attention`, an activity signal, not verified attendance.
+so every underlying Canvas request keeps API Only's host pinning and audit. The read
+operations are `student-attention`, an activity signal, not verified attendance, and
+`class-outlook`. `class-outlook` only calls the guard's `get`, and reads the instructor's
+courses, assignments, the active student roster (names, current score, last activity),
+submission states, grades and times, and submission comments, plus the instructor's
+unread-message count. Every submissions read asks Canvas to leave out each submission's text
+body, attachments, preview URL and discussion entries (`exclude_response_fields[]`), so student
+work does not pass through. Comment text does pass through the guard to the program, which
+outputs only each comment's author and time, never the text. If a Canvas deployment ignored
+that parameter, those fields would reach the program but still never the output. It writes
+nothing.
 
 It also provides named rubric, rubric-grading, and submission-review workflows. Each accepts
 only an allowlisted JSON definition, resolves the live Canvas target before acting, requires a

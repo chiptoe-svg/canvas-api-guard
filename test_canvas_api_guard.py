@@ -2728,13 +2728,13 @@ def rule_lists(rules_path):
                 in re.findall(r"^([A-Z_]+) = \[(.*?)\]", text, re.S | re.M))
 
 
-# The only three commands that may run without a prompt: the guard's read verb, its draft verb
-# (a write the guard itself proves touches only unpublished content, TestDraft) and the Level 2
-# read operation. Pinning the allow side - rather than listing every name that must prompt -
+# The only commands that may run without a prompt: the guard's read verb, its draft verb
+# (a write the guard itself proves touches only unpublished content, TestDraft) and the two
+# Level 2 read operations. Pinning the allow side - rather than listing every name that must prompt -
 # means a new subcommand or operation defaults to prompt with no list here to update, and a
 # rules-file edit that promotes anything else is caught both offline (TestRulesCoverage) and by
 # the real Codex matrix (TestCodexRules).
-ALLOWED_WITHOUT_PROMPT = ["get", "draft", "student-attention"]
+ALLOWED_WITHOUT_PROMPT = ["get", "draft", "student-attention", "class-outlook"]
 
 
 class TestCodexRules(unittest.TestCase):
@@ -2820,7 +2820,7 @@ class TestRulesCoverage(unittest.TestCase):
         self.assertEqual(sorted(classified), subcommand_names(load_operations().parser()))
         self.assertEqual(len(classified), len(set(classified)))
 
-    def test_only_the_three_unprompted_commands_are_allowed_without_a_prompt(self):
+    def test_only_the_four_unprompted_commands_are_allowed_without_a_prompt(self):
         """Classifying every subcommand exactly once (the tests above) still accepts a write
         landing in the wrong list, as long as it lands in some list. Pin the allow side: these
         are the only three names the rules may allow, and every other subcommand and operation

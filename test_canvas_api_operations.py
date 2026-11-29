@@ -2,12 +2,16 @@
 """Offline behavior tests for the optional Level 2 analysis program."""
 
 import copy
+import datetime
 import hashlib
 import importlib.util
 import io
 import json
 import os
+import re
 import unittest
+import urllib.parse
+import zoneinfo
 from unittest import mock
 
 from test_canvas_api_guard import HOST, FakeResponse, GuardTestCase
@@ -310,9 +314,9 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertNotIn("--yes", command)
         self.assertEqual(command[-3:], ["-o", "json", "--dry-run"])
 
-    def test_only_the_seven_operations_remain(self):
+    def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
-            "create-rubric", "download-assignment-submissions", "grade-with-rubric",
+            "class-outlook", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
             "prepare-submission-review", "regrade-quiz-question", "run-plan", "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
@@ -1926,3 +1930,605 @@ class TestGuardWriteContract(GuardTestCase):
         self.assertEqual(sorted(row["field"] for row in evidence["changes"]),
                          ["posted_grade", "rubric_assessment._1"])
         self.assertTrue(all(row["match"] is True for row in evidence["changes"]))
+
+
+NOW = datetime.datetime(2026, 12, 1, 15, 0, tzinfo=datetime.timezone.utc)    # Tue 10:00 in New York
+
+
+def term(start, end):
+    return {"start_at": start, "end_at": end}
+
+
+def teaching(course_id, **fields):
+    course = {"id": course_id, "name": "Course %s" % course_id, "workflow_state": "available",
+              "enrollments": [{"type": "teacher", "enrollment_state": "active"}]}
+    course.update(fields)
+    return course
+
+
+class TestOutlookSelection(unittest.TestCase):
+    def test_the_day_starts_at_local_midnight_not_utc_midnight(self):
+        zone = zoneinfo.ZoneInfo("America/New_York")
+        start = operations.day_start(zone, NOW, 0)
+        self.assertEqual(start.astimezone(datetime.timezone.utc).isoformat(), "2026-12-01T05:00:00+00:00")
+        late = datetime.datetime(2026, 12, 2, 3, 30, tzinfo=datetime.timezone.utc)   # 22:30 Dec 1 local
+        self.assertEqual(operations.day_start(zone, late, 0), start)
+        self.assertEqual(operations.day_start(zone, NOW, -7).day, 24)     # Nov 24 local midnight
+
+    def test_the_zone_falls_back_from_profile_to_course_to_utc_and_says_which(self):
+        self.assertEqual(operations.local_zone("America/Chicago", "Asia/Tokyo")[1], "your Canvas profile")
+        zone, source = operations.local_zone("Not/AZone", "Asia/Tokyo")
+        self.assertEqual((str(zone), source), ("Asia/Tokyo", "the course"))
+        zone, source = operations.local_zone(None, "Eastern Time (US & Canada)")
+        self.assertEqual(zone, datetime.timezone.utc)
+        self.assertIn("UTC", source)
+
+    def test_all_current_keeps_available_courses_inside_their_dates(self):
+        courses = [teaching(1, term=term("2026-08-20T00:00:00Z", "2026-12-20T00:00:00Z")),
+                   teaching(2, term=term("2026-01-10T00:00:00Z", "2026-05-01T00:00:00Z")),
+                   teaching(3),                                                   # no dates: current
+                   teaching(4, workflow_state="unpublished"),
+                   teaching(5, restrict_enrollments_to_course_dates=True,
+                            start_at="2026-12-10T00:00:00Z", term=term(None, None)),
+                   teaching(6, enrollments=[{"type": "student", "enrollment_state": "active"}])]
+        args = mock.Mock(all_current=True, course_id=None)
+        with mock.patch.object(operations, "all_items", return_value=courses):
+            chosen, skipped = operations.outlook_courses(args, NOW)
+        self.assertEqual([course["id"] for course in chosen], [1, 3])
+        self.assertEqual(skipped, [])
+
+    def test_a_named_course_the_user_does_not_teach_is_skipped_with_a_reason(self):
+        args = mock.Mock(all_current=False, course_id=["1", "9"])
+        with mock.patch.object(operations, "all_items", return_value=[teaching(1)]):
+            chosen, skipped = operations.outlook_courses(args, NOW)
+        self.assertEqual([course["id"] for course in chosen], [1])
+        self.assertEqual(skipped[0]["course_id"], "9")
+        self.assertIn("teach", skipped[0]["reason"])
+
+    def test_more_than_ten_courses_is_refused_naming_them(self):
+        args = mock.Mock(all_current=True, course_id=None)
+        with mock.patch.object(operations, "all_items", return_value=[teaching(n) for n in range(1, 12)]):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.outlook_courses(args, NOW)
+        self.assertIn("Course 11", str(caught.exception))
+        self.assertIn("10", str(caught.exception))
+
+    def test_exactly_one_way_of_choosing_courses(self):
+        parse = operations.parser().parse_args
+        self.assertEqual(parse(["class-outlook", "--period", "week", "--course-id", "1",
+                                "--course-id", "2"]).course_id, ["1", "2"])
+        self.assertTrue(parse(["class-outlook", "--period", "today", "--all-current"]).all_current)
+        for bad in (["--period", "today"], ["--period", "today", "--all-current", "--course-id", "1"],
+                    ["--course-id", "1"], ["--period", "month", "--course-id", "1"],
+                    ["--period", "today", "--course-id", "abc"]):
+            with self.assertRaises(SystemExit), mock.patch("sys.stderr", io.StringIO()):
+                parse(["class-outlook"] + bad)
+
+
+class OutlookCanvas(object):
+    """A fake guard_get that answers the way Canvas does: 100 rows to a page with a next link,
+    submissions read `grouped` (a list of students, each with a `submissions` array, paged by
+    student), and only published assignments readable (an unpublished id is refused)."""
+    def __init__(self, courses, zone="America/New_York", unread="3", **by_course):
+        self.courses, self.zone, self.unread, self.by_course, self.paths = courses, zone, unread, by_course, []
+
+    def page(self, rows, path):
+        number = int((re.search(r"[&?]page=(\d+)", path) or [0, 1])[1])
+        more = len(rows) > number * 100
+        return {"items": rows[(number - 1) * 100:number * 100],
+                "next": re.sub(r"&page=\d+", "", path) + "&page=%d" % (number + 1) if more else None}
+
+    def grouped(self, course, path, assignments):
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+        assert "grouped" in query and query["student_ids[]"] == ["all"], path
+        assert set(query["exclude_response_fields[]"]) == {"body", "attachments", "preview_url", "discussion_entries"}, path
+        published = {str(a["id"]) for a in assignments if a.get("published")}
+        ids = set(query.get("assignment_ids[]", published))
+        if ids - published:
+            raise operations.OperationError("API Only guard failed: 403 invalid assignment ids requested")
+        since, state = query.get("submitted_since", [None])[0], query.get("workflow_state", [None])[0]
+        wants_comments = "submission_comments" in query.get("include[]", [])
+        students = {str(e["user_id"]): [] for e in course["enrollments"]}       # a student with nothing still appears
+        for row in course["students/submissions"]:
+            students.setdefault(str(row["user_id"]), [])
+            if (str(row["assignment_id"]) in ids and (state is None or row["workflow_state"] == state)
+                    and (since is None or (row["submitted_at"] or "") > since)):
+                students[str(row["user_id"])].append(
+                    row if wants_comments else {k: v for k, v in row.items() if k != "submission_comments"})
+        return [{"user_id": int(user), "submissions": rows} for user, rows in sorted(students.items())]
+
+    def __call__(self, path):
+        self.paths.append(path)
+        if path.startswith("users/self/profile"):
+            return {"object": {"time_zone": self.zone} if self.zone else None}
+        if path.startswith("conversations/unread_count"):
+            return {"object": {"unread_count": self.unread} if self.unread else None}
+        if path.startswith("courses?"):
+            return {"items": self.courses, "next": None}
+        number, kind = re.match(r"courses/(\d+)/(assignments|enrollments|students/submissions)", path).groups()
+        course = self.by_course["c" + number]
+        if isinstance(course[kind], Exception):
+            raise course[kind]
+        if kind == "assignments":
+            assert "include[]=all_dates" in path, path
+        if kind == "students/submissions":
+            return self.page(self.grouped(course, path, course["assignments"]), path)
+        return self.page(course[kind], path)
+
+    def run(self, period, course_ids=("12",), now=NOW):
+        args = mock.Mock(period=period, all_current=False, course_id=list(course_ids))
+        with mock.patch.object(operations, "guard_get", side_effect=self), \
+                mock.patch.object(operations, "utcnow", return_value=now):
+            return json.loads(json.dumps(operations.class_outlook(args)))
+
+    def reads(self, kind="students/submissions"):
+        return [path for path in self.paths if kind in path]
+
+
+def assignment(number, due, **fields):
+    row = {"id": number, "name": "Work %d" % number, "due_at": due, "published": True, "points_possible": 10,
+           "grading_type": "points", "needs_grading_count": 0, "has_overrides": False,
+           "html_url": "https://canvas.test/courses/12/assignments/%d" % number}
+    row.update(fields)
+    return row
+
+
+def entry(user, assignment_id, **fields):
+    row = {"user_id": user, "assignment_id": assignment_id, "workflow_state": "unsubmitted",
+           "submitted_at": None, "graded_at": None, "late": False, "missing": False, "excused": False}
+    row.update(fields)
+    return row
+
+
+ANA, BEN = 101, 102
+ROSTER = [{"user_id": ANA, "user": {"name": "Ana"}, "last_activity_at": "2026-11-30T12:00:00Z",
+           "grades": {"current_score": 91.0}},
+          {"user_id": BEN, "user": {"name": "Ben"}, "last_activity_at": "2026-11-20T12:00:00Z",
+           "grades": {"current_score": 64.5}}]
+LOCAL_LATE_NIGHT = "2026-12-02T04:30:00Z"     # 23:30 local on Dec 1: due today; naive UTC says tomorrow
+LOCAL_LATE_LAST_NIGHT = "2026-12-01T04:30:00Z"  # 23:30 local on Nov 30: NOT today; naive UTC says today
+
+
+class TestOutlookToday(unittest.TestCase):
+    def canvas(self, assignments, submissions=(), roster=ROSTER, unread="3"):
+        return OutlookCanvas([teaching(12)], unread=unread,
+                             c12={"assignments": assignments, "enrollments": roster,
+                                  "students/submissions": list(submissions)})
+
+    def test_due_today_and_tomorrow_follow_the_local_day(self):
+        canvas = self.canvas([assignment(1, LOCAL_LATE_NIGHT, has_overrides=True),
+                              assignment(2, LOCAL_LATE_LAST_NIGHT),
+                              assignment(3, "2026-12-03T03:00:00Z"),      # 22:00 local Dec 2
+                              assignment(4, "2026-12-04T03:00:00Z")],
+                             [entry(ANA, 1, submitted_at="2026-11-30T12:00:00Z", workflow_state="submitted")])
+        due = canvas.run("today")["courses"][0]["due"]["items"]
+        self.assertEqual([(row["assignment_id"], row["day"]) for row in due], [(1, "today"), (3, "tomorrow")])
+        self.assertEqual((due[0]["submitted"], due[0]["expected"], due[0]["expected_is_approximate"]),
+                         (1, 2, True))
+        self.assertFalse(due[1]["expected_is_approximate"])
+
+    def test_to_grade_is_ordered_by_the_oldest_waiting_and_capped_with_a_more_count(self):
+        assignments = [assignment(n, "2026-11-20T12:00:00Z", needs_grading_count=n) for n in range(1, 13)]
+        waiting = [entry(ANA, n, workflow_state="submitted", submitted_at="2026-11-%02dT12:00:00Z" % (30 - n))
+                   for n in range(1, 13)]
+        waiting += [entry(BEN, 12, workflow_state="graded", submitted_at="2026-10-01T12:00:00Z"),   # not waiting
+                    entry(BEN, 12, workflow_state="submitted", submitted_at="2026-10-03T12:00:00Z", excused=True),
+                    entry(999, 12, workflow_state="submitted", submitted_at="2026-10-02T12:00:00Z")]  # not in the class
+        course = self.canvas(assignments, waiting).run("today")["courses"][0]
+        self.assertEqual(len(course["to_grade"]["items"]), 10)
+        self.assertEqual(course["to_grade"]["more"], 2)
+        self.assertEqual(course["to_grade"]["items"][0]["assignment_id"], 12)    # oldest: Nov 18
+        self.assertEqual(course["to_grade"]["items"][0]["oldest_waiting_since"], "2026-11-18T12:00:00Z")
+        self.assertEqual(course["to_grade"]["items"][0]["speedgrader_url"],
+                         "https://canvas.test/courses/12/gradebook/speed_grader?assignment_id=12")
+        self.assertEqual(course["to_grade_total"], sum(range(1, 13)))
+
+    def test_fix_before_due_names_each_problem_in_plain_words(self):
+        canvas = self.canvas([
+            assignment(1, "2026-12-03T03:00:00Z", published=False),
+            assignment(2, "2026-12-03T03:00:00Z", points_possible=0),
+            assignment(3, "2026-12-03T03:00:00Z", unlock_at="2026-12-04T00:00:00Z"),
+            assignment(4, "2026-12-03T03:00:00Z", lock_at="2026-12-02T00:00:00Z"),
+            assignment(5, "2026-12-03T03:00:00Z"),
+            assignment(6, "2026-12-20T03:00:00Z", published=False)])
+        rows = {row["assignment_id"]: row["problems"]
+                for row in canvas.run("today")["courses"][0]["fix_before_due"]["items"]}
+        self.assertEqual(rows, {1: ["not published"], 2: ["no points set"],
+                                3: ["opens after it is due"], 4: ["closes before it is due"]})
+
+    def test_late_work_counts_from_the_start_of_yesterday_local(self):
+        canvas = self.canvas([assignment(2, LOCAL_LATE_LAST_NIGHT)], [
+            entry(ANA, 2, late=True, submitted_at="2026-12-01T04:30:00Z"),    # 23:30 local Nov 30: counts
+            entry(BEN, 2, late=True, submitted_at="2026-11-30T04:30:00Z")])   # 23:30 local Nov 29: before
+        late = canvas.run("today")["courses"][0]["late_since_yesterday"]["items"]
+        self.assertEqual([(row["assignment_id"], row["late"]) for row in late], [(2, 1)])
+
+    def test_a_comment_waits_only_when_the_student_wrote_last_and_after_the_grade(self):
+        def comments(author, at):
+            return [{"author_id": 900, "created_at": "2026-11-29T00:00:00Z"}, {"author_id": author, "created_at": at}]
+        canvas = self.canvas([assignment(2, "2026-11-28T12:00:00Z")], [
+            entry(ANA, 2, graded_at="2026-11-30T10:00:00Z", submission_comments=comments(ANA, "2026-12-01T10:00:00Z")),
+            entry(BEN, 2, graded_at="2026-11-30T10:00:00Z", submission_comments=comments(900, "2026-12-01T10:00:00Z"))])
+        waiting = canvas.run("today")["courses"][0]["comments_waiting"]["items"]
+        self.assertEqual([(row["student"], row["assignment_id"], row["comment_at"]) for row in waiting],
+                         [("Ana", 2, "2026-12-01T10:00:00Z")])
+        self.assertEqual(set(waiting[0]), {"student", "student_id", "assignment_id", "assignment", "comment_at"})
+        older = self.canvas([assignment(2, "2026-11-28T12:00:00Z")], [
+            entry(ANA, 2, graded_at="2026-12-01T12:00:00Z", submission_comments=comments(ANA, "2026-12-01T10:00:00Z"))])
+        self.assertEqual(older.run("today")["courses"][0]["comments_waiting"]["items"], [])
+        ungraded = self.canvas([assignment(2, "2026-11-28T12:00:00Z")], [      # ungraded work is already in to_grade
+            entry(ANA, 2, submission_comments=comments(ANA, "2026-12-01T10:00:00Z"))])
+        self.assertEqual(ungraded.run("today")["courses"][0]["comments_waiting"]["items"], [])
+
+    def test_comments_are_requested_only_for_assignments_due_in_the_last_14_days(self):
+        canvas = self.canvas([assignment(1, "2026-11-28T12:00:00Z"), assignment(2, "2026-10-01T12:00:00Z",
+                                                                                  needs_grading_count=1)])
+        result = canvas.run("today")
+        reads = [path for path in canvas.reads() if "assignment_ids[]" in path]
+        self.assertEqual([("include[]=submission_comments" in path, "assignment_ids[]=1" in path) for path in reads],
+                         [(True, True), (False, False)])
+        self.assertEqual(result["comments_window_days"], 14)
+
+    def test_submissions_are_read_fifty_assignments_at_a_time_and_only_for_published_ones(self):
+        many = [assignment(n, "2026-12-01T20:00:00Z") for n in range(1, 121)] + [
+            assignment(500, "2026-12-01T20:00:00Z", published=False)]
+        canvas = self.canvas(many)
+        canvas.run("today")
+        reads = [path for path in canvas.reads() if "assignment_ids[]" in path]
+        self.assertEqual([path.count("assignment_ids[]=") for path in reads], [50, 50, 20])
+        self.assertTrue(all("assignment_ids[]=500" not in path for path in reads))
+
+    def test_an_assignment_dated_only_per_section_is_found_by_any_of_its_dates(self):
+        later = "2026-12-20T05:00:00Z"
+        canvas = self.canvas([
+            assignment(1, None, has_overrides=True, all_dates=[{"due_at": LOCAL_LATE_NIGHT}, {"due_at": later}]),
+            assignment(2, later, has_overrides=True, all_dates=[{"base": True, "due_at": later},
+                                                                {"due_at": "2026-12-03T03:00:00Z"}]),
+            assignment(3, None, has_overrides=True, all_dates=[{"due_at": later}])])
+        due = canvas.run("today")["courses"][0]["due"]["items"]
+        self.assertEqual([(row["assignment_id"], row["day"], row["due_at"]) for row in due],
+                         [(1, "today", LOCAL_LATE_NIGHT), (2, "tomorrow", "2026-12-03T03:00:00Z")])
+        self.assertEqual((due[0]["sections"], due[0]["due_dates"]), (True, [LOCAL_LATE_NIGHT]))
+        self.assertNotIn("sections", self.canvas([assignment(4, LOCAL_LATE_NIGHT)]).run(
+            "today")["courses"][0]["due"]["items"][0])
+
+    def test_fix_before_due_judges_each_section_date_by_its_own_unlock_and_lock(self):
+        soon, later = "2026-12-03T03:00:00Z", "2026-12-04T03:00:00Z"
+        canvas = self.canvas([
+            assignment(1, None, published=False, all_dates=[{"due_at": soon}]),
+            assignment(2, None, all_dates=[{"due_at": soon, "lock_at": "2026-12-02T00:00:00Z", "title": "Section B"},
+                                           {"due_at": later, "lock_at": "2026-12-10T00:00:00Z", "title": "Section C"}]),
+            assignment(3, soon, lock_at="2026-12-01T00:00:00Z",           # the base lock is not the section's
+                       all_dates=[{"due_at": soon, "lock_at": "2026-12-10T00:00:00Z"}]),
+            assignment(4, None, all_dates=[{"due_at": soon, "unlock_at": "2026-12-05T00:00:00Z"}])])
+        rows = {row["assignment_id"]: row["problems"]
+                for row in canvas.run("today")["courses"][0]["fix_before_due"]["items"]}
+        self.assertEqual(rows, {1: ["not published"], 2: ["closes before it is due (Section B)"],
+                                4: ["opens after it is due"]})
+
+    def test_a_section_that_opens_after_it_is_due_is_named(self):
+        soon = "2026-12-03T03:00:00Z"
+        canvas = self.canvas([assignment(1, None, all_dates=[
+            {"due_at": soon, "unlock_at": "2026-12-05T00:00:00Z", "title": "Section A"},
+            {"due_at": soon, "unlock_at": "2026-12-01T00:00:00Z", "title": "Section B"}])])
+        rows = canvas.run("today")["courses"][0]["fix_before_due"]["items"]
+        self.assertEqual([row["problems"] for row in rows], [["opens after it is due (Section A)"]])
+
+    def test_section_dates_canvas_did_not_list_are_flagged_not_dropped(self):
+        canvas = self.canvas([
+            assignment(1, None, has_overrides=True, all_dates_count=30, all_dates=[{"due_at": LOCAL_LATE_NIGHT}]),
+            assignment(2, "2026-12-30T00:00:00Z", has_overrides=True, all_dates_count=30, all_dates=[])])
+        course = canvas.run("today")["courses"][0]
+        self.assertEqual(course["due"]["items"][0]["note"], "more section dates than Canvas listed")
+        self.assertEqual([row["assignment_id"] for row in course["dates_not_listed"]["items"]], [1, 2])
+
+    def test_late_work_is_read_for_every_assignment_whatever_its_age(self):
+        canvas = self.canvas([assignment(2, "2026-09-01T12:00:00Z")], [
+            entry(ANA, 2, late=True, submitted_at="2026-11-30T05:00:00Z"),      # exactly the start of yesterday
+            entry(BEN, 2, late=True, submitted_at="2026-11-30T04:59:00Z")])     # a minute before it
+        late = canvas.run("today")["courses"][0]["late_since_yesterday"]["items"]
+        self.assertEqual([(row["assignment_id"], row["late"]) for row in late], [(2, 1)])
+        read = [path for path in canvas.reads() if "submitted_since" in path]
+        self.assertEqual(len(read), 1)
+        self.assertIn("submitted_since=2026-11-30T04:59:59Z", read[0])
+        self.assertNotIn("assignment_ids[]", read[0])
+
+    def test_every_submissions_read_leaves_out_bodies_attachments_and_previews(self):
+        canvas = self.canvas([assignment(1, LOCAL_LATE_NIGHT, needs_grading_count=1)])
+        for period in ("today", "week"):
+            canvas.paths.clear()
+            canvas.run(period)
+            reads = canvas.reads()
+            self.assertTrue(reads)
+            for field in ("body", "attachments", "preview_url", "discussion_entries"):
+                self.assertTrue(all("&exclude_response_fields[]=%s" % field in path for path in reads), (period, field))
+
+    def test_late_work_from_someone_not_on_the_roster_is_not_counted(self):
+        canvas = self.canvas([assignment(2, "2026-11-20T12:00:00Z")], [
+            entry(ANA, 2, late=True, submitted_at="2026-12-01T10:00:00Z"),
+            entry(999, 2, late=True, submitted_at="2026-12-01T10:00:00Z")])      # a concluded student
+        late = canvas.run("today")["courses"][0]["late_since_yesterday"]["items"]
+        self.assertEqual([(row["assignment_id"], row["late"]) for row in late], [(2, 1)])
+
+    def test_a_null_guard_object_does_not_stop_the_run(self):
+        result = OutlookCanvas([teaching(12, time_zone="Asia/Tokyo")], zone=None, unread=None,
+                               c12={"assignments": [], "enrollments": [], "students/submissions": []}).run("today")
+        self.assertIsNone(result["unread_messages"])
+        self.assertEqual(result["time_zone"], {"name": "Asia/Tokyo", "source": "the course"})
+
+    def test_work_collected_outside_canvas_shows_no_counts(self):
+        canvas = self.canvas([assignment(1, LOCAL_LATE_NIGHT, submission_types=["on_paper"]),
+                              assignment(2, LOCAL_LATE_NIGHT, submission_types=["external_tool", "none"]),
+                              assignment(3, LOCAL_LATE_NIGHT, submission_types=["on_paper", "online_upload"])])
+        due = {row["assignment_id"]: row for row in canvas.run("today")["courses"][0]["due"]["items"]}
+        for number in (1, 2):
+            self.assertEqual(due[number]["submissions"], "not collected in Canvas")
+            self.assertNotIn("submitted", due[number])
+            self.assertNotIn("expected", due[number])
+        self.assertEqual(due[3]["submitted"], 0)
+
+    def test_a_named_course_that_has_ended_says_so(self):
+        canvas = OutlookCanvas([teaching(12, enrollments=[{"type": "teacher", "enrollment_state": "completed"}])],
+                               c12={"assignments": [], "enrollments": [], "students/submissions": []})
+        with self.assertRaises(operations.OperationError) as caught:
+            canvas.run("today")
+        self.assertIn("the course or its term has ended", str(caught.exception))
+
+    def test_unread_messages_are_reported_once_for_all_courses(self):
+        result = self.canvas([assignment(1, "2026-11-28T12:00:00Z")]).run("today")
+        self.assertEqual(result["unread_messages"], 3)
+        self.assertEqual(result["to_grade_total"], 0)
+        self.assertEqual(result["time_zone"], {"name": "America/New_York", "source": "your Canvas profile"})
+
+    def test_a_course_canvas_refuses_is_skipped_and_the_rest_continue(self):
+        canvas = OutlookCanvas([teaching(12), teaching(13)],
+                               c12={"assignments": [], "enrollments": ROSTER, "students/submissions": []},
+                               c13={"assignments": operations.OperationError("API Only guard failed: 403"),
+                                    "enrollments": [], "students/submissions": []})
+        result = canvas.run("today", ("12", "13"))
+        self.assertEqual([course["course_id"] for course in result["courses"]], ["12"])
+        self.assertEqual(result["courses_skipped"][0]["course_id"], "13")
+        self.assertIn("403", result["courses_skipped"][0]["reason"])
+
+    def test_when_every_course_fails_the_run_fails(self):
+        canvas = OutlookCanvas([teaching(13)], c13={"assignments": operations.OperationError("denied"),
+                                                    "enrollments": [], "students/submissions": []})
+        with self.assertRaises(operations.OperationError):
+            canvas.run("today", ("13",))
+
+    def test_the_operation_only_reads(self):
+        with open(SOURCE) as handle:
+            source = handle.read()
+        start = source.index("# class-outlook:")
+        body = source[start:source.index("# Each of these computes across several Canvas calls")]
+        for write in ("guard_write", "guard_command", "guard_post_policy", "guard_hide_grades", "subprocess"):
+            self.assertNotIn(write, body)
+
+
+def student(user, name, score=90.0, active="2026-11-30T12:00:00Z"):
+    row = {"user_id": user, "user": {"name": name}, "grades": {"current_score": score}}
+    if active:
+        row["last_activity_at"] = active
+    return row
+
+
+class TestOutlookWeek(unittest.TestCase):
+    def canvas(self, assignments, submissions=(), roster=ROSTER):
+        return OutlookCanvas([teaching(12)], c12={"assignments": assignments, "enrollments": roster,
+                                                  "students/submissions": list(submissions)})
+
+    def week(self, assignments, submissions=(), roster=ROSTER):
+        return self.canvas(assignments, submissions, roster).run("week")
+
+    def test_last_week_counts_exclude_excused_from_missing(self):
+        subs = [entry(ANA, 1, workflow_state="graded", submitted_at="2026-11-27T19:00:00Z", graded_at="2026-11-28T10:00:00Z"),
+                entry(BEN, 1, missing=True),
+                entry(103, 1, missing=True, excused=True),
+                entry(104, 1, workflow_state="submitted", late=True, submitted_at="2026-11-28T10:00:00Z"),
+                entry(105, 1, workflow_state="graded", excused=True),
+                entry(106, 1, workflow_state="submitted", submitted_at="2026-11-28T11:00:00Z",
+                      graded_at="2026-11-27T21:00:00Z")]          # resubmitted after grading: not graded now
+        roster = ROSTER + [student(n, "S%d" % n) for n in (103, 104, 105, 106)]
+        row = self.week([assignment(1, "2026-11-27T20:00:00Z", needs_grading_count=1),
+                         assignment(2, "2026-11-20T20:00:00Z")], subs, roster)["courses"][0]["closed_last_week"]
+        self.assertEqual([r["assignment_id"] for r in row["items"]], [1])     # the 11-day-old one is not last week's
+        self.assertEqual({k: row["items"][0][k] for k in ("submitted", "missing", "late", "graded", "still_to_grade")},
+                         {"submitted": 3, "missing": 1, "late": 1, "graded": 1, "still_to_grade": 1})
+
+    def test_who_to_contact_gives_each_reason_its_value_and_sorts_by_reason_count_then_missing(self):
+        roster = [student(1, "Ben", score=64.5, active="2026-11-20T12:00:00Z"),
+                  student(2, "Dee", score=60.0),
+                  student(3, "Eli", score=61.0),
+                  student(4, "Abe", score=62.0, active="2026-11-01T12:00:00Z"),
+                  student(5, "Gus")]
+        subs = [entry(user, number, missing=True) for user in (1, 3) for number in (1, 2)] + [entry(5, 1, missing=True), entry(2, 1, missing=True)]
+        result = self.week([assignment(1, "2026-11-20T20:00:00Z"), assignment(2, "2026-11-10T20:00:00Z")], subs, roster)
+        rows = result["courses"][0]["students_to_contact"]["items"]
+        self.assertEqual([row["student"] for row in rows], ["Ben", "Eli", "Abe", "Dee"])   # Gus: one miss, no reason
+        self.assertEqual(rows[0]["reasons"], [{"reason": "missing", "value": 2},
+                                              {"reason": "no_activity", "value": 11},
+                                              {"reason": "current_score", "value": 64.5}])
+        self.assertEqual(result["thresholds"], operations.THRESHOLDS)
+        self.assertIn("not a risk rating", result["note"])
+        self.assertNotIn("thresholds", result["courses"][0])
+
+    def test_missing_only_counts_the_last_28_days(self):
+        subs = [entry(BEN, 1, missing=True), entry(BEN, 2, missing=True)]
+        result = self.week([assignment(1, "2026-11-20T20:00:00Z"), assignment(2, "2026-10-01T20:00:00Z")], subs)
+        reasons = [r["reason"] for row in result["courses"][0]["students_to_contact"]["items"] for r in row["reasons"]]
+        self.assertNotIn("missing", reasons)
+
+    def test_no_activity_data_is_never_reported_as_inactive(self):
+        roster = [student(1, "Ben", score=90.0, active=None), student(2, "Ana", score=90.0, active=None)]
+        result = self.week([assignment(1, "2026-11-20T20:00:00Z")], [entry(1, 1, missing=True)], roster)
+        course = result["courses"][0]
+        self.assertEqual(course["activity"], "not available")
+        self.assertEqual(course["students_to_contact"]["items"], [])
+        quiet = [student(1, "Ben", active="2026-10-01T00:00:00Z")]
+        self.assertEqual(self.week([], [], quiet)["courses"][0]["activity"], "available")
+
+    def test_a_course_that_hides_current_scores_never_flags_a_score(self):
+        roster = [student(1, "Ben", score=None)]
+        self.assertEqual(self.week([], [], roster)["courses"][0]["students_to_contact"]["items"], [])
+
+    def test_the_contact_list_is_capped_at_15_with_a_more_count(self):
+        roster = [student(n, "S%02d" % n, score=50.0) for n in range(1, 17)]
+        contact = self.week([], [], roster)["courses"][0]["students_to_contact"]
+        self.assertEqual((len(contact["items"]), contact["more"]), (15, 1))
+
+    def test_closed_assignments_are_capped_at_15(self):
+        closed = [assignment(n, "2026-11-27T20:00:00Z") for n in range(1, 18)]
+        row = self.week(closed)["courses"][0]["closed_last_week"]
+        self.assertEqual((len(row["items"]), row["more"]), (15, 2))
+
+    def test_this_week_lists_the_next_seven_local_days_with_problems_and_the_backlog(self):
+        week = self.week([assignment(1, "2026-12-08T04:30:00Z"),                       # 23:30 local Dec 7: in
+                          assignment(2, "2026-12-08T05:30:00Z"),                       # 00:30 local Dec 8: out
+                          assignment(3, "2026-12-03T03:00:00Z", published=False),
+                          assignment(4, "2026-11-20T12:00:00Z", needs_grading_count=3)],
+                         [entry(ANA, 4, workflow_state="submitted", submitted_at="2026-11-25T12:00:00Z")])
+        ahead = week["courses"][0]["this_week"]
+        self.assertEqual([(r["assignment_id"], r["problems"]) for r in ahead["due"]["items"]],
+                         [(3, ["not published"]), (1, [])])
+        self.assertEqual(ahead["to_grade"]["items"][0]["oldest_waiting_since"], "2026-11-25T12:00:00Z")
+        self.assertNotIn("unread_messages", week)
+
+    def test_last_week_and_the_missing_window_follow_any_section_date(self):
+        both = [{"due_at": "2026-11-27T20:00:00Z"}, {"due_at": "2026-11-26T20:00:00Z"}]
+        row = self.week([assignment(1, "2026-12-20T00:00:00Z", has_overrides=True, all_dates=both),
+                         assignment(2, None, has_overrides=True, all_dates=[{"due_at": "2026-12-20T00:00:00Z"}])],
+                        [entry(BEN, 1, missing=True)])["courses"][0]["closed_last_week"]["items"]
+        self.assertEqual([(r["assignment_id"], r["due_at"], r["sections"], r["due_dates"]) for r in row],
+                         [(1, "2026-11-26T20:00:00Z", True, ["2026-11-26T20:00:00Z", "2026-11-27T20:00:00Z"])])
+        self.assertEqual(row[0]["missing"], 1)
+
+    def test_excused_work_is_not_missing_when_deciding_who_to_contact(self):
+        roster = [student(1, "Ben")]
+        subs = [entry(1, 1, missing=True, excused=True), entry(1, 2, missing=True, excused=True)]
+        result = self.week([assignment(1, "2026-11-20T20:00:00Z"), assignment(2, "2026-11-21T20:00:00Z")], subs, roster)
+        self.assertEqual(result["courses"][0]["students_to_contact"]["items"], [])
+
+    def test_a_score_of_exactly_70_is_not_flagged_and_just_under_is(self):
+        rows = self.week([], [], [student(1, "Ben", score=70.0), student(2, "Dee", score=69.9)]
+                         )["courses"][0]["students_to_contact"]["items"]
+        self.assertEqual([row["student"] for row in rows], ["Dee"])
+
+    def test_exactly_seven_days_without_activity_is_flagged_and_just_under_is_not(self):
+        rows = self.week([], [], [student(1, "Ben", active="2026-11-24T15:00:00Z"),
+                                  student(2, "Dee", active="2026-11-24T15:00:01Z")]
+                         )["courses"][0]["students_to_contact"]["items"]
+        self.assertEqual([(row["student"], row["reasons"]) for row in rows],
+                         [("Ben", [{"reason": "no_activity", "value": 7}])])
+
+    def test_a_student_with_no_recorded_activity_is_named_only_when_the_course_reports_activity(self):
+        null = student(2, "Dee", active=None)
+        null["last_activity_at"] = None
+        rows = self.week([], [], [student(1, "Ana"), null])["courses"][0]["students_to_contact"]["items"]
+        self.assertEqual([(row["student"], row["reasons"]) for row in rows],
+                         [("Dee", [{"reason": "no recorded course activity"}])])
+        nobody = student(3, "Eli", active=None)
+        nobody["last_activity_at"] = None
+        course = self.week([], [], [nobody, student(4, "Fay", active=None)])["courses"][0]
+        self.assertEqual((course["students_to_contact"]["items"], course["activity"]), ([], "not available"))
+
+    def test_work_collected_outside_canvas_shows_no_counts_last_week(self):
+        row = self.week([assignment(1, "2026-11-27T20:00:00Z", submission_types=["on_paper"])]
+                        )["courses"][0]["closed_last_week"]["items"][0]
+        self.assertEqual(row["submissions"], "not collected in Canvas")
+        self.assertTrue(all(key not in row for key in ("submitted", "missing", "late")))
+
+    def test_the_week_follows_the_local_day_on_the_days_the_clocks_change(self):
+        zone = zoneinfo.ZoneInfo("America/New_York")
+        for day, hours in (((2026, 11, 1), 25), ((2026, 3, 8), 23)):
+            noon = datetime.datetime(*day, 17, 0, tzinfo=datetime.timezone.utc)
+            utc = lambda offset: operations.day_start(zone, noon, offset).astimezone(datetime.timezone.utc)
+            self.assertEqual((utc(1) - utc(0)).total_seconds(), hours * 3600)
+        fall = datetime.datetime(2026, 11, 1, 17, 0, tzinfo=datetime.timezone.utc)       # noon, after the clocks went back
+        canvas = self.canvas([
+            assignment(1, "2026-11-02T04:59:00Z"),      # 23:59 local Nov 1: today
+            assignment(2, "2026-11-02T05:00:00Z"),      # 00:00 local Nov 2: tomorrow
+            assignment(3, "2026-11-01T03:59:00Z")])     # 23:59 local Oct 31: neither
+        due = canvas.run("today", now=fall)["courses"][0]["due"]["items"]
+        self.assertEqual([(row["assignment_id"], row["day"]) for row in due], [(1, "today"), (2, "tomorrow")])
+
+
+class TestOutlookCost(unittest.TestCase):
+    """The reviewer's course: 300 students, 40 assignments, one due every 3 days from 90 days ago,
+    all with work waiting and a comment from every student."""
+    def canvas(self):
+        roster = [student(n, "S%03d" % n) for n in range(1000, 1300)]
+        assignments = [assignment(n, (NOW + datetime.timedelta(days=3 * n - 90)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                  needs_grading_count=5) for n in range(1, 41)]
+        subs = [entry(row["user_id"], a["id"], workflow_state="submitted", submitted_at=a["due_at"],
+                      submission_comments=[{"author_id": row["user_id"], "created_at": a["due_at"]}])
+                for a in assignments for row in roster]
+        return OutlookCanvas([teaching(12)], c12={"assignments": assignments, "enrollments": roster,
+                                                  "students/submissions": subs})
+
+    def test_one_large_course_takes_20_guard_calls_or_fewer_for_either_period(self):
+        for period in ("today", "week"):
+            canvas = self.canvas()
+            result = canvas.run(period)
+            self.assertEqual(result["courses_skipped"], [])
+            self.assertLessEqual(len(canvas.paths), 20, (period, len(canvas.paths)))
+            self.assertTrue(all("grouped=1" in path for path in canvas.reads()))
+            self.assertEqual(result["courses"][0]["to_grade_total"], 200)
+            self.assertEqual(len(canvas.reads("enrollments")), 3)         # the roster is 300 students
+
+    def test_every_page_of_students_is_followed(self):
+        canvas = self.canvas()
+        late_row = [entry(1299, 40, late=True, submitted_at="2026-12-01T10:00:00Z")]
+        canvas.by_course["c12"]["students/submissions"] += late_row
+        late = canvas.run("today")["courses"][0]["late_since_yesterday"]["items"]
+        self.assertEqual([(row["assignment_id"], row["late"]) for row in late], [(40, 1)])   # the 3rd page of students
+
+
+class TestOutlookThroughTheRealGuard(GuardTestCase):
+    """What the real guard prints for a `get -o json` read is what class-outlook parses: a list
+    is {"items", "next"}, an object is {"object"}, and `next` is followed."""
+    def test_class_outlook_reads_the_real_guards_output(self):
+        base = "https://%s/api/v1/" % HOST
+        roster = [student(n, "S%03d" % n) for n in range(1000, 1101)]            # 101 students: two pages
+        secret = "SECRET COMMENT TEXT"
+        rows = lambda users: [{"user_id": n, "submissions": [dict(entry(n, 7, workflow_state="submitted",
+                              submitted_at="2026-11-30T12:00:00Z", submission_comments=[
+                                  {"author_id": n, "created_at": "2026-12-01T10:00:00Z", "comment": secret}]))]}
+                              for n in users]
+        seen = []
+
+        def canvas(request, *args, **kwargs):
+            url = request.full_url
+            seen.append(url)
+            path = urllib.parse.urlsplit(url).path[len("/api/v1/"):]
+            second = "page=2" in url
+            if path == "courses":
+                return FakeResponse(payload=[teaching(12)])
+            if path == "users/self/profile":
+                return FakeResponse(payload={"time_zone": "America/New_York"})
+            if path == "conversations/unread_count":
+                return FakeResponse(payload={"unread_count": "3"})
+            if path.endswith("/assignments"):
+                return FakeResponse(payload=[assignment(7, "2026-11-20T12:00:00Z", needs_grading_count=101)])
+            if path.endswith("/enrollments"):
+                return FakeResponse(payload=roster)
+            self.assertIn("grouped=1", url)
+            nxt = {} if second else {"Link": '<%s%s?%s&page=2>; rel="next"' % (
+                base, path, urllib.parse.urlsplit(url).query)}
+            return FakeResponse(headers=nxt, payload=rows(range(1100, 1101) if second else range(1000, 1100)))
+
+        def real_guard_get(path):
+            code, out = self.run_main(["get", path, "-o", "json"])
+            self.assertEqual(code, 0, self.last_stderr)
+            return json.loads(out)
+
+        args = mock.Mock(period="today", all_current=False, course_id=["12"])
+        with mock.patch("urllib.request.urlopen", side_effect=canvas), \
+                mock.patch.object(operations, "guard_get", side_effect=real_guard_get), \
+                mock.patch.object(operations, "utcnow", return_value=NOW):
+            result = operations.class_outlook(args)
+        self.assertEqual(result["unread_messages"], 3)
+        self.assertEqual(result["time_zone"]["name"], "America/New_York")
+        self.assertEqual(result["courses"][0]["to_grade"]["items"][0]["needs_grading"], 101)
+        self.assertEqual(result["courses"][0]["to_grade"]["items"][0]["oldest_waiting_since"], "2026-11-30T12:00:00Z")
+        self.assertTrue(any("page=2" in url for url in seen))
+        self.assertNotIn(secret, json.dumps(result))

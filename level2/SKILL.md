@@ -9,7 +9,7 @@ description: Use named Canvas Specialized Functions for rubric creation and rubr
 token and opens no network connection. Every Canvas request it makes goes through the
 root-owned API Only guard, with the same host pinning, approval, and audit record.
 
-There are seven operations, and each one exists because it computes something across several
+There are eight operations, and each one exists because it computes something across several
 Canvas calls or validates structured input. **Anything else - any documented Canvas endpoint,
 any one-off read, any write these do not cover - belongs to the `canvas-api-guard` skill, which
 can do all of it.** A missing named operation is never a reason to decline a Canvas task.
@@ -19,11 +19,31 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
 
 ```sh
 /usr/local/libexec/canvas_api_operations.py student-attention --course-id 123 --limit 20
+/usr/local/libexec/canvas_api_operations.py class-outlook --period today --all-current
+/usr/local/libexec/canvas_api_operations.py class-outlook --period week --course-id 123 --course-id 456
 ```
 
 - `student-attention` joins Canvas’s analytics summaries with a name lookup for only the
   students it flagged, so the report names people without retrieving the whole roster. It is
   transparent signals - missing, late, participations, page views - not a risk score.
+- `class-outlook` is the answer to "what is on my plate today" (`--period today`) and "how did
+  last week go" (`--period week`). It is read-only and runs on request; name the courses with
+  `--course-id` (repeatable), or `--all-current` for every course the instructor teaches that is
+  available and inside its dates (at most 10; more is refused with the course list, so ask which).
+  Dates are in the instructor's own time zone, which the result names. Lead with the to-do:
+  grading waiting (oldest first, with its SpeedGrader link), what is due today and tomorrow, what
+  to fix before it is due, then late work and student comments waiting. Every list has a `more`
+  count: say so rather than imply the list is complete. `courses_skipped` names a course Canvas
+  refused or whose reads were over the guard's size limit (never truncated); report it. Canvas may not count New Quizzes' items needing grading, so say that when
+  grading is shown. Dates follow every section's own due date: a row with `sections: true` lists
+  them in `due_dates`, and a `note` or `dates_not_listed` means Canvas did not list every
+  section date, so say the dates may be incomplete. `comments_waiting` covers only work due in
+  the last `comments_window_days` (14) days: say so; late work covers every assignment. Work
+  handed in outside Canvas (`submissions: "not collected in Canvas"`) has no counts. The week report's `students_to_contact` is a list of facts to check
+  (missing work, no activity, current score), with its thresholds, not a risk rating or a prediction. Name
+  students only when the instructor asked who to contact; otherwise give counts. `activity: not
+  available` means Canvas did not report last activity: never say a student is inactive then. In a
+  course that does report it, "no recorded course activity" means Canvas has none for that student.
 
 ## Reading student work (a local copy is made)
 

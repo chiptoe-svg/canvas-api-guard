@@ -30,7 +30,7 @@ and help are byte-identical before and after a change; it runs on every change t
   separate, token-free request, described under "Optional Specialized Functions" below.
 
 **Specialized Functions** are an additive layer, not a second transport, an allow-list, or a
-more privileged token. They leave API Only available for all general API work and add the seven
+more privileged token. They leave API Only available for all general API work and add the eight
 operations that compute across several Canvas calls or validate structured input: participation
 and activity analysis, submission-file review for one student or a whole assignment, and rubric
 creation and rubric grading with a hidden review window. An operation that would be a single documented API call is
