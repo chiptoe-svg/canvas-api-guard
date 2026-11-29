@@ -1344,6 +1344,11 @@ READ_ELSEWHERE = (
     (re.compile(r"^/api/v1/courses/[^/]+/late_policy$"), None),
 )
 
+def read_target(path):
+    """(the POST path without its query, its READ_ELSEWHERE entry or False)."""
+    posted = normalise_path(path).split("?")[0]
+    return posted, next((where for pattern, where in READ_ELSEWHERE if pattern.match(posted)), False)
+
 def post_read_path(cfg, path, response):
     """Choose the exact object to verify after a create, never following another host. The
     created object is read back beside the path that created it, under the id named by
@@ -1352,11 +1357,8 @@ def post_read_path(cfg, path, response):
     path is built only from the POST path and a validated id, never from response URLs. Only
     when that flag was not given and Canvas returned no id does a same-host Location header
     stand in."""
-    posted = normalise_path(path).split("?")[0]
-    elsewhere = next((where for pattern, where in READ_ELSEWHERE if pattern.match(posted)), False)
+    posted, elsewhere = read_target(path)
     if elsewhere is None:
-        if cfg.created_id:
-            raise GuardError("--created-id does not apply: %s is a singular resource with no id" % posted)
         return posted
     new_id = created_object_id(response["data"], cfg.created_id or "id")
     if new_id is not None:
@@ -1377,6 +1379,9 @@ def do_post(cfg, path, body):
     if body is None:
         raise GuardError("post needs a JSON body: -d '{\"...\": ...}'")
     refuse_premature_publish(cfg, "POST", path, body)
+    if cfg.created_id and read_target(path)[1] is None:
+        raise GuardError("--created-id does not apply: %s is a singular resource with no id"
+                         % normalise_path(path))
     cfg.confirmation = confirm(cfg, [
         "about to POST %s" % canvas_url(cfg.host, path), "request body:",
         "  " + json.dumps(body, sort_keys=True),

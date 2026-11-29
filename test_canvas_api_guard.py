@@ -4399,21 +4399,23 @@ class TestGuard124(GuardTestCase):
                          "https://" + HOST + "/api/v1/courses/1/assignments/4")
         for path in ("courses/1/group_categories/5/x", "group_categories/9/groups/x", "courses/1/late_policy/x",
                      "users/1/courses/1/group_categories", "group_categories/9/x/groups",
-                     "courses/1/late_policy/x/groups"):
+                     "courses/1/late_policy/x/groups", "x/api/v1/courses/1/group_categories"):
             with self.subTest(path=path):
                 code, _, urlopen = self.post(path, {"name": "A"}, {"id": 4, "name": "A"})
                 self.assertEqual(urlopen.call_args[0][0].full_url,
                                  "https://" + HOST + "/api/v1/" + path + "/4")
 
-    def test_a_late_policy_post_reads_the_bare_path_and_refuses_created_id(self):
+    def test_a_late_policy_post_reads_the_bare_path(self):
         wrapped = {"late_policy": self.POLICY}
         code, _, urlopen = self.post("courses/1/late_policy?x=1", self.POLICY_BODY, wrapped)
         self.assertEqual(urlopen.call_args[0][0].full_url, "https://" + HOST + "/api/v1/courses/1/late_policy")
-        with mock.patch("urllib.request.urlopen", side_effect=[FakeResponse(status=201, payload=wrapped),
-                                                                FakeResponse(payload=wrapped)]):
+
+    def test_created_id_on_a_late_policy_post_is_refused_before_anything_is_sent(self):
+        with mock.patch("urllib.request.urlopen") as urlopen:
             code, _ = self.run_main(["post", "courses/1/late_policy", "--yes", "-o", "json", "--created-id",
                                      "nope", "-d", json.dumps(self.POLICY_BODY)], stdout_is_tty=False)
-        self.assertEqual(code, 3)
+        self.assertEqual(code, 2)
+        urlopen.assert_not_called()
 
     def test_a_wrapped_patch_shows_canvas_current_value_before_it_is_sent(self):
         wrapped = {"late_policy": dict(self.POLICY, missing_submission_deduction=50.0)}
