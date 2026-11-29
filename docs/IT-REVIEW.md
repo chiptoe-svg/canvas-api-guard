@@ -184,7 +184,11 @@ correlation sources.
   name or title, is compared exactly. This is safe because Canvas's sanitizer
   (`canvas_sanitize.rb`) allows neither `<link>` nor `<script>` in rich text, so such a tag there
   can only be the injected one; the remainder is compared by the usual rule and any other difference
-  still fails. A page create is read back at `courses/N/pages/page_id:<page_id>`, since a page
+  still fails. The field is matched by name, so a few plain-text fields that share a name (a
+  group's or appointment group's `description`, a rubric criterion's `description`) get the same
+  treatment; there it could pass a write Canvas acknowledged but did not apply only if the stored
+  value already began with that exact tag. Accepted as negligible (review of 1.25.0).
+  A page create is read back at `courses/N/pages/page_id:<page_id>`, since a page
   response carries `page_id` and `url`, no `id`.
 - For a rubric grading write the guard proves each criterion at `rubric_assessment.<id>`: a
   criterion the returned assessment omits is disproved, and only an assessment Canvas does not
