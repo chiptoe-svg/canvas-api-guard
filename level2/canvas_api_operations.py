@@ -1545,7 +1545,73 @@ def course_copy(args):
     digest = plan_digest(document)
     bind(args, digest)
     print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
-    guard_write("post", "courses/%s/content_migrations" % args.course_id, body, operation_phase(args))
+    evidence = guard_write("post", "courses/%s/content_migrations" % args.course_id, body, operation_phase(args))
+    if operation_phase(args) == "dry-run":
+        return None
+    try:                       # the copy is sent and running: from here, anything unproved is exit 3
+        return copy_outcome(args, evidence, body, dates, zone)
+    except GuardUncertain:
+        raise
+    except OperationError as err:
+        raise GuardUncertain("the copy was sent, and then %s; inspect the course in Canvas rather than "
+                             "running this again" % err)
+
+
+COPY_POLL, COPY_WAIT = 10, 15 * 60      # seconds
+
+
+def watch_progress(path):
+    """The copy's Progress state once it leaves queued/running, or the last one seen at the limit."""
+    deadline = time.monotonic() + COPY_WAIT
+    while True:
+        state = (guard_get(path).get("object") or {}).get("workflow_state")
+        if state not in ("queued", "running") or time.monotonic() >= deadline:
+            return state
+        time.sleep(COPY_POLL)
+
+
+def copy_outcome(args, evidence, body, dates, zone):
+    """What Canvas stored, the copy's end, its issues, then course-check on the new term. The guard
+    proved migration_type; the source and date options are read back here, where Canvas shows them
+    (audit_info; source: lib/api/v1/content_migration.rb#content_migration_json)."""
+    migration_id = canvas_id(str(((evidence or {}).get("object") or {}).get("id", "")), "content migration ID")
+    path = "courses/%s/content_migrations/%s" % (args.course_id, migration_id)
+    migration = guard_get(path + "?include[]=audit_info").get("object") or {}
+    sent, source = body["date_shift_options"], str(body["settings"]["source_course_id"])
+    stored = ((migration.get("audit_info") or {}).get("migration_settings") or {}).get("date_shift_options")
+    plain = lambda options: {key: ({str(k): str(v) for k, v in value.items()} if isinstance(value, dict)
+                                   else str(value).lower()) for key, value in options.items()}
+    copied_from = str((migration.get("settings") or {}).get("source_course_id"))
+    if copied_from not in ("None", source):
+        raise GuardUncertain("Canvas started copy %s from source course %s, not %s" % (migration_id, copied_from, source))
+    if isinstance(stored, dict) and plain({key: stored.get(key) for key in sent}) != plain(sent):
+        raise GuardUncertain("Canvas stored date options other than the ones approved for copy %s, so its dates "
+                             "may not shift as planned: %s" % (migration_id, json.dumps(stored, sort_keys=True)))
+    read_back = {"source_course_id": copied_from == source or None,
+                 "date_shift_options": True if isinstance(stored, dict) else None}
+    progress = re.search(r"/api/v1/progress/(\d+)$", str(migration.get("progress_url") or ""))
+    if not progress:
+        raise GuardUncertain("Canvas started copy %s but gave no progress to watch; run course-check when "
+                             "Canvas shows it finished" % migration_id)
+    state = watch_progress("progress/%s" % progress.group(1))
+    issues = lambda: [{"issue_type": i.get("issue_type"), "description": i.get("description")}
+                      for i in all_items(path + "/migration_issues?per_page=100")]
+    if state in ("queued", "running"):
+        raise GuardUncertain("the copy was started and is still running; run course-check when Canvas shows it finished")
+    if state == "failed":
+        raise GuardUncertain("copy %s failed in Canvas: %s" % (migration_id, json.dumps(issues()[:10])))
+    final = (guard_get(path).get("object") or {}).get("workflow_state")
+    if state != "completed" or final != "completed":
+        raise GuardUncertain("Canvas reports copy %s as %r (progress %r), which is not treated as success; "
+                             "check it in Canvas" % (migration_id, final, state))
+    found = issues()
+    errors = [issue for issue in found if issue["issue_type"] == "error"]
+    if errors:
+        raise GuardUncertain("copy %s completed with %d error issue(s): %s"
+                             % (migration_id, len(errors), json.dumps(errors[:10])))
+    return {"operation": "course-copy", "phase": "yes", "migration_id": migration_id, "workflow_state": final,
+            "read_back": read_back, "issues": cap(found, 50),
+            "course_check": check_course(args.course_id, whole_days(dates["new_start"], dates["new_end"], zone))}
 
 
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
