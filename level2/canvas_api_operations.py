@@ -25,6 +25,9 @@ MAX_FILE_BYTES = 500 * 1024 ** 2   # API Only's per-attachment limit (MAX_DOWNLO
 SCORE_TOLERANCE = 0.005        # API Only's own tolerance: Canvas rounds a score to two decimals
 
 
+NEEDS_PLAN = "run the dry run and pass its plan_digest as --expect-plan; --yes is refused without it"
+
+
 class OperationError(Exception):
     pass
 
@@ -179,12 +182,36 @@ def operation_phase(args):
     return "dry-run" if args.dry_run else "yes"
 
 
-def write_plan(operation, args, target, body):
+def plan_digest(document):
+    """SHA-256 of a plan document's canonical JSON, without its phase, so a dry run and the --yes
+    run of the same plan name the same digest."""
+    document = {key: value for key, value in document.items() if key != "phase"}
+    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":"),
+                                     default=str).encode("utf-8")).hexdigest()
+
+
+def bind(args, digest):
+    """A --yes run does only what the dry run it names showed: refuse, before any write, unless
+    --expect-plan is the digest just recomputed from live state. A dry run is never bound."""
+    if operation_phase(args) == "dry-run":
+        return
+    expected = getattr(args, "expect_plan", None)
+    if not expected:
+        raise OperationError(NEEDS_PLAN)
+    if expected != digest:
+        raise OperationError("this is not the plan that was approved (plan %s, approved %s): the "
+                             "definition or Canvas changed since the dry run; run the dry run again "
+                             "and approve that plan" % (digest[:12], expected[:12]))
+
+
+def write_plan(operation, args, target, body, digest=None):
     """Read the course first, then show the exact specialized write before API Only sends it."""
     guard_get("courses/%s" % args.course_id)
-    print(json.dumps({"operation": operation, "phase": operation_phase(args),
-                      "course_id": args.course_id, "target": target, "body": body},
-                     separators=(",", ":"), sort_keys=True))
+    document = {"operation": operation, "phase": operation_phase(args),
+                "course_id": args.course_id, "target": target, "body": body}
+    if digest:
+        document["plan_digest"] = digest
+    print(json.dumps(document, separators=(",", ":"), sort_keys=True))
 
 
 def criterion(value):
@@ -243,7 +270,10 @@ def create_rubric(args):
     else:
         body["rubric_association"]["association_id"] = int(args.course_id)
     path = "courses/%s/rubrics" % args.course_id
-    write_plan("create-rubric", args, path, body)
+    digest = plan_digest({"operation": "create-rubric", "course_id": args.course_id,
+                          "target": path, "body": body})
+    bind(args, digest)
+    write_plan("create-rubric", args, path, body, digest)
     evidence = guard_write("post", path, body, operation_phase(args),
                            ["--created-id", "rubric.id"])
     if evidence:
@@ -595,10 +625,13 @@ def grade_with_rubric(args):
     if switch and ungraded:
         policy["left_manual_because"] = ("%d entr%s carry criteria but no grade, which automatic "
                                          "posting would show" % (len(ungraded), "y" if len(ungraded) == 1 else "ies"))
-    print(json.dumps({"operation": "grade-with-rubric", "phase": phase,
-                      "course_id": args.course_id, "assignment_id": args.assignment_id,
-                      "post_policy": policy, "student_visibility": VISIBILITY[after_policy],
-                      "hidden_first": hide, "grades": rows}, separators=(",", ":"), sort_keys=True))
+    document = {"operation": "grade-with-rubric", "phase": phase,
+                "course_id": args.course_id, "assignment_id": args.assignment_id,
+                "post_policy": policy, "student_visibility": VISIBILITY[after_policy],
+                "hidden_first": hide, "grades": rows}
+    digest = plan_digest(document)
+    bind(args, digest)                        # before the switch, the hide and every write
+    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
     if switch:                                # before the first student; a refusal or an
         guard_post_policy(args.course_id, args.assignment_id, "manual", phase)   # uncertain ends it
     done = ["the assignment is now on manual posting"] if switch else []
@@ -869,26 +902,21 @@ def write_attempt_score(args, quiz_id, question_id, row):
         read_back_attempt(path, row)
 
 
-def plan_digest(changed):
-    """One string naming exactly which attempts would be written and to what. The dry run prints
-    it; --expect-plan on the --yes run refuses if a recomputed plan differs, so an attempt that
-    arrived between the approval and the write is never scored unseen."""
-    rows = sorted((str(row["submission_id"]), int(row["attempt"]), float(number(row["new_points"])))
-                  for row in changed)
-    return hashlib.sha256(json.dumps(rows).encode("utf-8")).hexdigest()
-
-
 def regrade_quiz_question(args):
     """Rewrite one classic-quiz question's answer key and rescore every completed attempt of
     that question: the answer key first, so a failure there touches no score, then one audited
     write per attempt, each read back at its own attempt number."""
     quiz_id, question_id, answer_ids, question, rows, changed = regrade_plan(args)
-    digest = plan_digest(changed)
-    expected = getattr(args, "expect_plan", None)
-    if expected and expected != digest:
-        raise OperationError("the attempts that would change are not the ones that were approved "
-                             "(plan %s, approved %s): an attempt or score moved since the dry run; "
-                             "run the dry run again and approve that plan" % (digest[:12], expected[:12]))
+    path = "courses/%s/quizzes/%s/questions/%s" % (args.course_id, quiz_id, question_id)
+    body = {"question": {"answers": regrade_answer_key(question, answer_ids)}}
+    # the rows, and the answer key as it will be written: an edited key can change what is
+    # written without changing any row
+    digest = plan_digest({"operation": "regrade-quiz-question", "course_id": args.course_id,
+                          "key": {"question_id": question_id, "correct_answer_ids": sorted(answer_ids),
+                                  "body": body},
+                          "rows": sorted((str(row["submission_id"]), int(row["attempt"]),
+                                          float(number(row["new_points"]))) for row in changed)})
+    bind(args, digest)
     print(json.dumps({"operation": "regrade-quiz-question", "phase": operation_phase(args),
                       "course_id": args.course_id, "quiz_id": quiz_id,
                       "question_id": question_id, "question_type": question.get("question_type"),
@@ -898,8 +926,6 @@ def regrade_quiz_question(args):
                       "warning": "every answer not listed is now worth 0; a student who picked "
                                  "one of those loses the points, shown as a negative delta"},
                      separators=(",", ":"), sort_keys=True))
-    path = "courses/%s/quizzes/%s/questions/%s" % (args.course_id, quiz_id, question_id)
-    body = {"question": {"answers": regrade_answer_key(question, answer_ids)}}
     write_plan("regrade-quiz-question", args, path, body)
     guard_write("put", path, body, operation_phase(args))
     written = []
@@ -1042,8 +1068,10 @@ def run_plan(args):
     capturing created ids for later steps and stopping at the first uncertain result."""
     steps = plan_steps(definition_file(args.definition))
     phase = operation_phase(args)
-    print(json.dumps({"operation": "run-plan", "phase": phase, "course_id": args.course_id,
-                      "steps": steps}, separators=(",", ":"), sort_keys=True))
+    document = {"operation": "run-plan", "phase": phase, "course_id": args.course_id, "steps": steps}
+    digest = plan_digest(document)
+    bind(args, digest)
+    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
     captured, done = {}, []
     try:
         for step in steps:
@@ -1096,6 +1124,9 @@ def parser():
     write = argparse.ArgumentParser(add_help=False)
     write.add_argument("--course-id", type=lambda value: canvas_id(value, "course ID"), required=True)
     write.add_argument("--definition", required=True, help="path to a reviewed JSON operation definition")
+    write.add_argument("--expect-plan", metavar="DIGEST",
+                       help="the plan_digest the dry run printed; --yes needs it, and is refused if "
+                            "the plan, read again now, is no longer exactly that")
     phase = write.add_mutually_exclusive_group(required=True)
     phase.add_argument("--dry-run", action="store_true", help="read and show the exact write; send nothing")
     phase.add_argument("--yes", action="store_true", help="perform the previously reviewed write")
@@ -1108,10 +1139,7 @@ def parser():
                        help="leave an automatic-posting assignment automatic: every grade, criterion "
                             "and comment is visible to its student the moment it is written")
     subs.add_parser("run-plan", parents=[write])
-    regrade = subs.add_parser("regrade-quiz-question", parents=[write])
-    regrade.add_argument("--expect-plan", metavar="DIGEST",
-                         help="the plan_digest the dry run printed; the write is refused if the "
-                              "attempts that would change are no longer exactly those")
+    subs.add_parser("regrade-quiz-question", parents=[write])
     return result
 
 
@@ -1120,6 +1148,8 @@ def main(argv=None):
     try:
         if getattr(args, "limit", 1) < 1 or getattr(args, "limit", 1) > 1000:
             raise OperationError("--limit must be between 1 and 1000")
+        if getattr(args, "yes", False) and not args.expect_plan:   # before anything is read or sent
+            raise OperationError(NEEDS_PLAN)
         result = OPERATIONS[args.operation](args)
         if result is not None:        # a grading operation prints its own evidence as it goes
             print(json.dumps(result, separators=(",", ":"), sort_keys=True))

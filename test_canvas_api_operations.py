@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline behavior tests for the optional Level 2 analysis program."""
 
+import copy
 import importlib.util
 import io
 import json
@@ -24,6 +25,20 @@ class Args(object):
 
 
 class TestLevel2Operations(unittest.TestCase):
+    def approve(self, operation, args, definition, get=None):
+        """Set --expect-plan the way a person would: from the digest a dry run of the same
+        inputs prints first."""
+        dry = copy.copy(args)
+        dry.dry_run, dry.yes = True, False
+        with mock.patch.object(operations, "definition_file", return_value=definition), \
+                mock.patch.object(operations, "guard_get",
+                                  side_effect=get or (lambda path: {"object": {"id": 12}})), \
+                mock.patch.object(operations, "guard_write", return_value=None), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            operation(dry)
+        args.expect_plan = json.loads(out.getvalue().splitlines()[0])["plan_digest"]
+        return args
+
     def test_level2_has_no_credential_or_http_client_code(self):
         with open(SOURCE) as handle:
             source = handle.read()
@@ -318,6 +333,7 @@ class TestLevel2Operations(unittest.TestCase):
         definition = {"title": "Lab", "criteria": [
             {"description": "Craft", "points": 10,
              "ratings": [{"description": "Complete", "points": 10}]}]}
+        self.approve(operations.create_rubric, args, definition)
         with mock.patch.object(operations, "definition_file", return_value=definition), \
                 mock.patch.object(operations, "guard_get",
                                   side_effect=[{"object": {"id": 12}},
@@ -338,6 +354,8 @@ class TestLevel2Operations(unittest.TestCase):
             {"description": "Screenshot", "points": 15,
              "ratings": [{"description": "Shown", "points": 15}]}]}
         bare = {"id": 22, "html_url": "https://canvas.example.edu/courses/12/assignments/22"}
+        self.approve(operations.create_rubric, args, definition,
+                     lambda path: {"object": bare if "assignments" in path else {"id": 12}})
         created = {"id": 7, "data": [{"description": "Screenshot", "points": 15,
                                       "ratings": [{"description": "Shown", "points": 15}]}]}
         reads = [{"object": bare}, {"object": {"id": 12}}, {"object": created},
@@ -401,6 +419,79 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertEqual(write.call_args[0][2]["rubric_association"],
                          {"association_type": "Course", "purpose": "bookmark", "association_id": 12})
 
+    RUBRIC = {"title": "Lab", "criteria": [
+        {"description": "Craft", "points": 10, "ratings": [{"description": "Done", "points": 10}]}]}
+    CREATED = {"id": 7, "data": [{"description": "Craft", "points": 10,
+                                  "ratings": [{"description": "Done", "points": 10}]}]}
+
+    def test_yes_without_expect_plan_is_refused_before_anything_is_read_or_sent(self):
+        common = ["--course-id", "12", "--definition", "d.json", "--yes"]
+        for argv in (["create-rubric"] + common,
+                     ["grade-with-rubric", "--assignment-id", "22"] + common,
+                     ["run-plan"] + common,
+                     ["regrade-quiz-question"] + common):
+            with self.subTest(operation=argv[0]):
+                with mock.patch.object(operations, "definition_file") as definition, \
+                        mock.patch.object(operations, "guard_get") as get, \
+                        mock.patch.object(operations, "guard_write") as write, \
+                        mock.patch.object(operations.subprocess, "run") as run, \
+                        mock.patch("sys.stderr", io.StringIO()) as err:
+                    code = operations.main(argv)
+                self.assertEqual(code, 2)
+                self.assertIn("--expect-plan", err.getvalue())
+                for touched in (definition, get, write, run):
+                    touched.assert_not_called()
+
+    def test_bind_refuses_a_yes_run_with_no_digest_and_never_binds_a_dry_run(self):
+        yes, dry = Args(), Args()
+        yes.dry_run, yes.yes, dry.dry_run, dry.yes = False, True, True, False
+        with self.assertRaises(operations.OperationError) as caught:
+            operations.bind(yes, "a" * 64)
+        self.assertIn("--expect-plan", str(caught.exception))
+        operations.bind(dry, "a" * 64)
+
+    def test_a_dry_run_needs_no_expect_plan(self):
+        with mock.patch.object(operations, "definition_file", return_value=self.SURVEY_PLAN), \
+                mock.patch.object(operations, "guard_write", return_value=None), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            code = operations.main(["run-plan", "--course-id", "12", "--definition", "d.json", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out.getvalue().splitlines()[0])["plan_digest"]), 64)
+
+    def test_create_rubric_and_run_plan_are_bound_to_the_dry_run_they_name(self):
+        edited_rubric = dict(self.RUBRIC, title="Lab, edited")
+        edited_plan = {"steps": self.SURVEY_PLAN["steps"][:2]}
+
+        def get(path):
+            return {"object": self.CREATED if path.endswith("/rubrics/7") else {"id": 12}}
+
+        def write(verb, path, body, phase, extra=None):
+            return {"verification": "passed", "object": {"id": 7 if "rubrics" in path else 77}}
+
+        for operation, approved, edited in ((operations.create_rubric, self.RUBRIC, edited_rubric),
+                                            (operations.run_plan, self.SURVEY_PLAN, edited_plan)):
+            with self.subTest(operation=operation.__name__):
+                args = Args()
+                args.definition, args.dry_run, args.yes = "unused", False, True
+                self.approve(operation, args, approved, get)
+                with mock.patch.object(operations, "definition_file", return_value=edited), \
+                        mock.patch.object(operations, "guard_get", side_effect=get), \
+                        mock.patch.object(operations, "guard_write", side_effect=write) as written, \
+                        mock.patch("sys.stdout", io.StringIO()) as out:
+                    with self.assertRaises(operations.OperationError) as caught:
+                        operation(args)
+                self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+                self.assertIn("not the plan that was approved", str(caught.exception))
+                written.assert_not_called()
+                with mock.patch.object(operations, "definition_file", return_value=approved), \
+                        mock.patch.object(operations, "guard_get", side_effect=get), \
+                        mock.patch.object(operations, "guard_write", side_effect=write) as written, \
+                        mock.patch("sys.stdout", io.StringIO()) as out:
+                    operation(args)
+                self.assertTrue(written.called)
+                # the digest does not depend on the phase: the --yes run prints the one it was given
+                self.assertEqual(json.loads(out.getvalue().splitlines()[0])["plan_digest"], args.expect_plan)
+
     def test_speedgrader_url_is_the_assignment_page_without_a_student(self):
         assignment = {"html_url": "https://canvas.example.edu/courses/12/assignments/22"}
         self.assertEqual(operations.speedgrader_url(assignment),
@@ -409,6 +500,8 @@ class TestLevel2Operations(unittest.TestCase):
     def plan_args(self, dry_run):
         args = Args()
         args.definition, args.dry_run, args.yes = "unused", dry_run, not dry_run
+        if not dry_run:
+            self.approve(operations.run_plan, args, self.SURVEY_PLAN)
         return args
 
     SURVEY_PLAN = {"steps": [
@@ -620,9 +713,25 @@ class GradeFixtures(object):
             raise AssertionError("unexpected read %s" % path)
         return read
 
+    def approve(self, args, assignment=None, submissions=None):
+        """Set --expect-plan from a clean dry run of the same inputs, as a person would."""
+        dry = copy.copy(args)
+        dry.dry_run, dry.yes = True, False
+        with mock.patch.object(operations, "definition_file", return_value=self.definition), \
+                mock.patch.object(operations, "guard_get", side_effect=self.reads(assignment, submissions)), \
+                mock.patch.object(operations, "guard_post_policy"), \
+                mock.patch.object(operations, "guard_hide_grades"), \
+                mock.patch.object(operations, "guard_write"), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            operations.grade_with_rubric(dry)
+        args.expect_plan = json.loads(out.getvalue().splitlines()[0])["plan_digest"]
+        return args
+
     def run_grade(self, args, assignment=None, submissions=None, switch=None, fail_write=None,
                   restore=None, hide_fail=None):
-        calls = []
+        if args.yes and getattr(args, "expect_plan", None) is None:
+            self.approve(args, assignment, submissions)
+        calls = self.calls = []
         def policy(course_id, assignment_id, policy, phase):
             calls.append(("post-policy", course_id, assignment_id, policy, phase))
             if switch and policy == "manual":
@@ -666,6 +775,29 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertEqual(result["grades_not_yet_visible"], 1)
         self.assertIn("Post grades, then Graded", result["release"])
         self.assertEqual(result["post_policy"]["switched_by_this_run"], True)
+
+    def test_a_definition_edited_after_the_dry_run_is_refused_with_nothing_sent(self):
+        approved = self.approve(self.args()).expect_plan              # approved: DEFINITION
+        args = self.args(definition=self.ALL_GRADED)
+        args.expect_plan = approved
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_grade(args)
+        self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+        self.assertIn("not the plan that was approved", str(caught.exception))
+        self.assertEqual(self.calls, [])
+
+    def test_a_score_that_appears_between_the_dry_run_and_yes_is_refused_before_the_switch(self):
+        args = self.approve(self.args())
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_grade(args, submissions={5: self.submission(5, score=7.0, matches=True)})
+        self.assertIn("not the plan that was approved", str(caught.exception))
+        self.assertEqual(self.calls, [])                  # no post-policy switch, hide or write
+
+    def test_the_yes_run_prints_the_digest_its_dry_run_printed(self):
+        dry, _, _ = self.run_grade(self.args(dry_run=True))
+        yes, _, _ = self.run_grade(self.args())
+        self.assertEqual(len(dry["plan_digest"]), 64)
+        self.assertEqual(yes["plan_digest"], dry["plan_digest"])
 
     def test_an_entry_with_a_grade_writes_both_and_an_entry_without_writes_criteria_only(self):
         _, _, calls = self.run_grade(self.args())
@@ -734,7 +866,7 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
                     mock.patch.object(operations, "guard_write", side_effect=lambda *a, **k: puts.append(a)), \
                     mock.patch("sys.stdout", io.StringIO()):
                 with self.assertRaises(type(failure)):
-                    operations.grade_with_rubric(self.args())
+                    operations.grade_with_rubric(self.approve(self.args()))
             self.assertEqual(puts, [])
 
     def test_refusals_happen_before_any_write(self):
@@ -893,7 +1025,7 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
                 mock.patch.object(operations, "guard_write", side_effect=put), \
                 mock.patch("sys.stdout", io.StringIO()):
             with self.assertRaises(operations.GuardUncertain) as caught:
-                operations.grade_with_rubric(self.args())
+                operations.grade_with_rubric(self.approve(self.args()))
         self.assertIn("student 4", str(caught.exception))
         self.assertIn("0 of 2", str(caught.exception))
 
@@ -1146,7 +1278,11 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
     here: it is not a field API Only can prove on the submission object."""
 
     def run_regrade(self, dry_run=False, scores=(8.0, 6.0), key=(1003, 1004), expect_plan=None):
-        """Returns (guard_get mock, guard_write mock). scores are what each read-back reports."""
+        """Returns (guard_get mock, guard_write mock). scores are what each read-back reports.
+        A --yes run with no expect_plan is approved from a dry run of the same key first."""
+        if not dry_run and expect_plan is None:
+            self.run_regrade(dry_run=True, key=key)
+            expect_plan = json.loads(self.out.splitlines()[0])["plan_digest"]
         # The fixture always returns 1003 and 1004 as correct after the write.
         # For the normal case (key=(1003,1004)), this matches what we wrote.
         # For the mismatch case (key=(1003,)), this simulates an unexpected response.
@@ -1197,16 +1333,35 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
         self.assertEqual(len(digest), 64)
         _, written = self.run_regrade(expect_plan=digest)          # same plan: proceeds
         self.assertEqual(len(written.call_args_list), 3)
-        self.assertEqual(operations.plan_digest([{"submission_id": 55, "attempt": 1, "new_points": 8.0},
-                                                 {"submission_id": 56, "attempt": 1, "new_points": 6.0}]),
-                         operations.plan_digest([{"submission_id": "56", "attempt": 1, "new_points": 6},
-                                                 {"submission_id": "55", "attempt": 1, "new_points": 8}]))
 
     def test_a_plan_that_moved_since_approval_is_refused_before_any_write(self):
         with self.assertRaises(operations.OperationError) as caught:
             self.run_regrade(expect_plan="0" * 64)
-        self.assertIn("not the ones that were approved", str(caught.exception))
+        self.assertIn("not the plan that was approved", str(caught.exception))
         self.assertNotIn("courses/12/quizzes/5/questions/789", self.out)   # nothing was written
+
+    def test_a_definition_edited_after_the_dry_run_is_refused_with_nothing_sent(self):
+        self.run_regrade(dry_run=True)
+        approved = json.loads(self.out.splitlines()[0])["plan_digest"]
+        # the same rows, a different answer key: nobody picked 1004, so only the key differs
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_regrade(key=(1003,), expect_plan=approved)
+        self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+        self.assertIn("not the plan that was approved", str(caught.exception))
+        self.assertEqual(self.out, "")
+
+    def test_the_digest_covers_the_answer_key_as_written_not_only_the_rows(self):
+        self.run_regrade(dry_run=True)
+        plain = json.loads(self.out.splitlines()[0])["plan_digest"]
+        with mock.patch.dict(QUESTION["answers"][1], {"text": "B, edited live"}):
+            self.run_regrade(dry_run=True)
+        self.assertNotEqual(json.loads(self.out.splitlines()[0])["plan_digest"], plain)
+
+    def test_the_yes_run_prints_the_digest_its_dry_run_printed(self):
+        self.run_regrade(dry_run=True)
+        dry = json.loads(self.out.splitlines()[0])["plan_digest"]
+        self.run_regrade(expect_plan=dry)
+        self.assertEqual(json.loads(self.out.splitlines()[0])["plan_digest"], dry)
 
     def test_the_answer_key_is_written_once_and_then_each_attempt_individually(self):
         _, written = self.run_regrade()
@@ -1262,7 +1417,7 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
 
         def write(verb, path, body, phase, extra=None):
             calls.append(path)
-            if len(calls) == 3:
+            if phase == "yes" and len(calls) == 3:
                 raise operations.OperationError("Canvas rejected the attempt")
             return {"verification": "passed"}
 
@@ -1276,9 +1431,13 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
                 mock.patch.object(operations, "verify_answer_key"), \
                 mock.patch.object(operations, "read_back_attempt"), \
                 mock.patch.object(operations, "guard_write", side_effect=write), \
-                mock.patch("sys.stdout", io.StringIO()):
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            operations.regrade_quiz_question(self.args())            # the dry run, to approve
+            args = self.args(dry_run=False)
+            args.expect_plan = json.loads(out.getvalue().splitlines()[0])["plan_digest"]
+            calls.clear()
             with self.assertRaises(operations.GuardUncertain) as caught:
-                operations.regrade_quiz_question(self.args(dry_run=False))
+                operations.regrade_quiz_question(args)
         self.assertIn("stopped after 1 of 2 attempts", str(caught.exception))
         self.assertIn("are not retried", str(caught.exception))
 
