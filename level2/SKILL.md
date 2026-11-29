@@ -34,7 +34,7 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
   grading waiting (oldest first, with its SpeedGrader link), what is due today and tomorrow, what
   to fix before it is due, then late work and student comments waiting. Every list has a `more`
   count: say so rather than imply the list is complete. `courses_skipped` names a course Canvas
-  refused; report it. Canvas may not count New Quizzes' items needing grading, so say that when
+  refused or whose reads were over the guard's size limit (never truncated); report it. Canvas may not count New Quizzes' items needing grading, so say that when
   grading is shown. Dates follow every section's own due date: a row with `sections: true` lists
   them in `due_dates`, and a `note` or `dates_not_listed` means Canvas did not list every
   section date, so say the dates may be incomplete. `comments_waiting` covers only work due in

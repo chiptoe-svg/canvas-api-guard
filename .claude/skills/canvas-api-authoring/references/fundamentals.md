@@ -390,7 +390,11 @@ instructure/canvas-lms source), cited per line; master is not Clemson's deployed
   student with nothing still listed), instead of 100 submissions a page; `submitted_since` (ISO
   8601, strictly after, rows with no `submitted_at` excluded) and `workflow_state` (exact match)
   narrow each student's `submissions` (source: submissions_api_controller.rb#for_students).
-  Without `assignment_ids[]` it covers every published assignment.
+  Without `assignment_ids[]` it covers every published assignment. A grouped page holds every
+  requested assignment for 100 students, so add `exclude_response_fields[]=body`, `attachments`,
+  `preview_url` and `discussion_entries` to keep it under the guard's 8 MiB limit: they are
+  subtracted from the fields returned (source: lib/api/v1/submission.rb, submission_json; the
+  controller skips preloading attachments when it is given). Not on the docs page.
   It returns only published assignments, and an unpublished id gets 403; `late`, `missing`,
   `excused`, `workflow_state`, `submitted_at`, `graded_at` are on each row, and
   `include[]=submission_comments` adds each comment's `author_id` and `created_at` (docs:

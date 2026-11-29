@@ -1052,6 +1052,7 @@ OUTLOOK_COURSES = 10
 THRESHOLDS = {"missing_assignments": 2, "missing_window_days": 28, "no_activity_days": 7, "current_score_below": 70}
 COMMENTS_DAYS = 14                         # comments_waiting looks only at work due this recently
 NOT_IN_CANVAS = {"on_paper", "none", "external_tool"}      # submission types Canvas holds no work for
+LEAN = "".join("&exclude_response_fields[]=" + f for f in ("body", "attachments", "preview_url", "discussion_entries"))
 NO_COUNTS = {"submissions": "not collected in Canvas"}
 
 
@@ -1115,8 +1116,8 @@ def read_submissions(course_id, ids, extra=""):
     assignments 50 at a time, or to every published one when ids is None."""
     rows = []
     for chunk in [[]] if ids is None else [ids[i:i + 50] for i in range(0, len(ids), 50)]:
-        for student in all_items("courses/%s/students/submissions?student_ids[]=all&grouped=1&per_page=100%s%s" % (
-                course_id, "".join("&assignment_ids[]=%s" % i for i in chunk), extra)):
+        for student in all_items("courses/%s/students/submissions?student_ids[]=all&grouped=1&per_page=100%s%s%s" % (
+                course_id, LEAN, "".join("&assignment_ids[]=%s" % i for i in chunk), extra)):
             rows += student.get("submissions") or []
     return rows
 
@@ -1158,10 +1159,11 @@ def problems(a, hits):
         found.append("no points set")
     for d in hits:
         due, unlock, lock = instant(d["due_at"]), instant(d.get("unlock_at")), instant(d.get("lock_at"))
+        name = " (%s)" % (d.get("title") or d.get("id")) if len(a.get("all_dates") or []) > 1 and (d.get("title") or d.get("id")) else ""
         if unlock and unlock > due:
-            found.append("opens after it is due")
+            found.append("opens after it is due" + name)
         if lock and lock < due:
-            found.append("closes before it is due")
+            found.append("closes before it is due" + name)
     return list(dict.fromkeys(found))
 
 

@@ -1793,6 +1793,7 @@ class OutlookCanvas(object):
     def grouped(self, course, path, assignments):
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
         assert "grouped" in query and query["student_ids[]"] == ["all"], path
+        assert set(query["exclude_response_fields[]"]) == {"body", "attachments", "preview_url", "discussion_entries"}, path
         published = {str(a["id"]) for a in assignments if a.get("published")}
         ids = set(query.get("assignment_ids[]", published))
         if ids - published:
@@ -1967,14 +1968,15 @@ class TestOutlookToday(unittest.TestCase):
         soon, later = "2026-12-03T03:00:00Z", "2026-12-04T03:00:00Z"
         canvas = self.canvas([
             assignment(1, None, published=False, all_dates=[{"due_at": soon}]),
-            assignment(2, None, all_dates=[{"due_at": soon, "lock_at": "2026-12-02T00:00:00Z"},
-                                           {"due_at": later, "lock_at": "2026-12-10T00:00:00Z"}]),
+            assignment(2, None, all_dates=[{"due_at": soon, "lock_at": "2026-12-02T00:00:00Z", "title": "Section B"},
+                                           {"due_at": later, "lock_at": "2026-12-10T00:00:00Z", "title": "Section C"}]),
             assignment(3, soon, lock_at="2026-12-01T00:00:00Z",           # the base lock is not the section's
                        all_dates=[{"due_at": soon, "lock_at": "2026-12-10T00:00:00Z"}]),
             assignment(4, None, all_dates=[{"due_at": soon, "unlock_at": "2026-12-05T00:00:00Z"}])])
         rows = {row["assignment_id"]: row["problems"]
                 for row in canvas.run("today")["courses"][0]["fix_before_due"]["items"]}
-        self.assertEqual(rows, {1: ["not published"], 2: ["closes before it is due"], 4: ["opens after it is due"]})
+        self.assertEqual(rows, {1: ["not published"], 2: ["closes before it is due (Section B)"],
+                                4: ["opens after it is due"]})
 
     def test_section_dates_canvas_did_not_list_are_flagged_not_dropped(self):
         canvas = self.canvas([
@@ -1994,6 +1996,23 @@ class TestOutlookToday(unittest.TestCase):
         self.assertEqual(len(read), 1)
         self.assertIn("submitted_since=2026-11-30T04:59:59Z", read[0])
         self.assertNotIn("assignment_ids[]", read[0])
+
+    def test_every_submissions_read_leaves_out_bodies_attachments_and_previews(self):
+        canvas = self.canvas([assignment(1, LOCAL_LATE_NIGHT, needs_grading_count=1)])
+        for period in ("today", "week"):
+            canvas.paths.clear()
+            canvas.run(period)
+            reads = canvas.reads()
+            self.assertTrue(reads)
+            for field in ("body", "attachments", "preview_url", "discussion_entries"):
+                self.assertTrue(all("&exclude_response_fields[]=%s" % field in path for path in reads), (period, field))
+
+    def test_late_work_from_someone_not_on_the_roster_is_not_counted(self):
+        canvas = self.canvas([assignment(2, "2026-11-20T12:00:00Z")], [
+            entry(ANA, 2, late=True, submitted_at="2026-12-01T10:00:00Z"),
+            entry(999, 2, late=True, submitted_at="2026-12-01T10:00:00Z")])      # a concluded student
+        late = canvas.run("today")["courses"][0]["late_since_yesterday"]["items"]
+        self.assertEqual([(row["assignment_id"], row["late"]) for row in late], [(2, 1)])
 
     def test_a_null_guard_object_does_not_stop_the_run(self):
         result = OutlookCanvas([teaching(12, time_zone="Asia/Tokyo")], zone=None, unread=None,
