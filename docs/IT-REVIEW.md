@@ -390,7 +390,9 @@ operation is `student-attention`, an activity signal, not verified attendance. T
 `class-outlook`: it only calls the guard's `get`, and reads the instructor's courses, assignments,
 the active student roster (names, current score, last activity), submission states and the
 author and time (never the text) of submission comments, plus the instructor's unread-message
-count; it writes nothing.
+count; it writes nothing. `course-check` also only calls `get`: it reads one course's
+assignments, quizzes, discussions, announcements, calendar events, modules and pages and
+reports their dates against the term; it reads no student data and writes nothing.
 
 It also provides named rubric, rubric-grading, and submission-review workflows. Each accepts
 only an allowlisted JSON definition, resolves the live Canvas target before acting, requires a
@@ -407,7 +409,12 @@ automatic-posting assignment to manual posting so nothing it writes is visible t
 whose submission is not already posted (the dry run reports each submission's `posted_at`),
 and releasing grades is the instructor's own Post grades click in Canvas, never a request from
 this program; batches are capped at 50 students and are individually audited
-and read back rather than sent through an opaque asynchronous bulk endpoint. Codex rules prompt
+and read back rather than sent through an opaque asynchronous bulk endpoint. `course-copy` is the
+one exception to that last rule, because a course copy has no other API: one guard `post` creates
+a Canvas content migration into an empty course (refused otherwise unless the definition says so),
+proved by its `migration_type`; the operation then reads back the source and date options Canvas
+stored, watches the migration for up to 15 minutes, and checks the copied dates, so anything it
+cannot prove after the post is exit 3. Codex rules prompt
 for each Specialized Functions write and for each of the two operations that download student
 work. An API Only exit status of 3 - a write that was sent and could not be verified -
 propagates out of these operations unchanged and is never retried.

@@ -1,7 +1,7 @@
 # Course content
 
-Announcements, pages, modules and the module items inside them, the course home page, and
-which navigation tabs a student actually sees. An announcement and a page each turn out to be
+Announcements, pages, modules and the module items inside them, the course home page,
+which navigation tabs a student actually sees, and copying a course into a new term. An announcement and a page each turn out to be
 two settings that must agree, not one; both traps are called out explicitly below.
 
 ### Posting an announcement
@@ -521,3 +521,111 @@ hidden or moved."
   https://canvas.instructure.com/doc/api/tabs.html).
 
 **Source.** https://canvas.instructure.com/doc/api/tabs.html, fetched 2026-09-10
+
+### Copying a course into a new term, with its dates shifted
+
+Used by `course-copy`. Evidence: the research notes of 2026-11-29 and instructure/canvas-lms
+master, cited per line; master is not Clemson's deployed version.
+
+**What Canvas does.** A course copy is a content migration created on the TARGET course with
+`migration_type=course_copy_importer` and `settings[source_course_id]`. With no `select`,
+`copy` or `selective_import`, everything is copied, and the job is queued at once (source:
+`app/controllers/content_migrations_controller.rb#update_migration`). The caller needs to add
+content in the target and to read the source as a teacher would (docs:
+https://canvas.instructure.com/doc/api/content_migrations.html). The response is the migration:
+`id`, `migration_type`, `workflow_state` (`pre_processing`, `pre_processed`, `running`,
+`waiting_for_select`, `completed`, `failed`), `progress_url` and `migration_issues_url` (docs:
+https://canvas.instructure.com/doc/api/content_migrations.html). Watch the job at
+`progress_url` (`queued`, `running`, `completed`, `failed`; docs:
+https://canvas.instructure.com/doc/api/progress.html). Then read its issues: each has an
+`issue_type` of `todo`, `warning` or `error`.
+
+Dates move only when `date_shift_options[shift_dates]` is true. Each date is moved by
+`shift_date` (source: `app/models/importers/course_content_importer.rb#shift_date`). It takes
+the date's local day in the shift time zone. It then scales the day's place in the old term
+onto the new one (`new_start + round(new_length * (day - old_start) / old_length)`, Ruby
+rounding, half away from zero). Next it moves to the substituted weekday, or else the date's
+own, going forward and then back a week unless that falls before `new_start`. The local clock
+time is kept, to the minute. Dates outside the old term land outside the new one. Only items
+this migration imported are shifted (source:
+`app/models/importers/course_content_importer.rb#adjust_dates`):
+- assignments: `due_at`, `lock_at`, `unlock_at`, `peer_reviews_due_at`;
+- classic quizzes: `due_at`, `lock_at`, `unlock_at`, `show_correct_answers_at`,
+  `hide_correct_answers_at`;
+- discussions and announcements: `delayed_post_at`, `lock_at`, `todo_date`;
+- calendar events: `start_at`, `end_at`, `all_day_date`;
+- modules: `unlock_at`;
+- pages: `todo_date`, `publish_at`, `lock_at`, `unlock_at`;
+- files and folders: `lock_at`, `unlock_at`;
+- the imported assignment overrides.
+
+The course's own start and end are set only if blank.
+
+**Endpoints.**
+
+| Verb | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/v1/courses/:course_id/content_migrations` | Start the copy into this course |
+| GET | `/api/v1/courses/:course_id/content_migrations/:id` | The migration's state; `include[]=audit_info` adds what it stored |
+| GET | `/api/v1/progress/:id` | The job's progress, from `progress_url` |
+| GET | `/api/v1/courses/:course_id/content_migrations/:content_migration_id/migration_issues` | What went wrong or needs review |
+
+**Parameters.**
+- `migration_type` - string, required: `course_copy_importer`.
+- `settings[source_course_id]` - the course to copy from.
+- `date_shift_options[shift_dates]` - boolean.
+- `date_shift_options[old_start_date]`, `[old_end_date]`, `[new_start_date]`,
+  `[new_end_date]` - dates, `YYYY-MM-DD`.
+- `date_shift_options[day_substitutions][X]` - integer: move what was on weekday X to this
+  weekday (0 Sunday to 6 Saturday).
+- `date_shift_options[time_zone]` - not on the docs page, but kept by
+  `set_date_shift_options` and used for the day and clock time (source:
+  `app/models/content_migration.rb#set_date_shift_options`). Without it Canvas uses the root
+  account's zone (source: `app/models/importers/course_content_importer.rb#shift_date_options`).
+- `include[]=audit_info` on the show endpoint - not on the docs page; adds `audit_info` with
+  the stored `migration_settings`, including `date_shift_options` (source:
+  `lib/api/v1/content_migration.rb#content_migration_json`).
+
+**Traps.**
+- A missing or unparsable date is not refused. A missing old date silently becomes the
+  TARGET course's start or end, and a missing new end date is inferred. If any of the four is
+  still missing, `shift_date` returns every date unchanged. An end before its start is
+  silently dropped first (source:
+  `app/models/importers/course_content_importer.rb#remove_bad_end_dates!`). Validate all four
+  before sending.
+- A date step that fails is caught. The migration still ends `completed`, with only the
+  warning "Couldn't adjust the due dates." (source:
+  `app/models/importers/course_content_importer.rb#adjust_dates`). Read the issues, and check
+  the dates yourself.
+- Section, student and group due dates are not copied at all. The exporter writes only Mastery
+  Paths (`Noop`) overrides (source: `lib/cc/assignment_resources.rb#create_canvas_assignment`).
+  A copied assignment has only its "Everyone" dates.
+- A copy merges into what the target holds and never clears it. Copying into a course with
+  content can duplicate it, and a second copy of the same source re-shifts what it touches.
+- The create response and the plain show read expose `migration_type`, `settings`
+  (`source_course_id`, `source_course_name`) and `progress_url`, but not the date options
+  (source: `lib/api/v1/content_migration.rb#content_migration_json`). A generic read-back can
+  prove the migration type and nothing about the dates.
+
+**Source.** https://canvas.instructure.com/doc/api/content_migrations.html, fetched 2026-11-29
+
+### Reading every date in a course
+
+Used by `course-check`. Evidence: the research notes of 2026-11-29, cited per line.
+
+- Assignments: `GET /api/v1/courses/:course_id/assignments?include[]=all_dates` adds
+  `all_dates`, with one entry for the base dates (`base: true`) and one per override with its
+  `title`. It also gives `has_overrides` and `published` (docs:
+  https://canvas.instructure.com/doc/api/assignments.html). Over 25 overrides, `all_dates` is
+  empty and `all_dates_count` gives the number (source: `lib/api/v1/assignment.rb#ALL_DATES_LIMIT`).
+  The peer review date is returned as `peer_reviews_assign_at`, and only for automatic peer
+  reviews (source: `lib/api/v1/assignment.rb#extract_peer_review_params`).
+- Calendar events: `GET /api/v1/calendar_events?type=event&context_codes[]=course_N&all_events=true`
+  lists every event regardless of dates, with `start_at` and `end_at` (docs:
+  https://canvas.instructure.com/doc/api/calendar_events.html).
+- Announcements: `GET /api/v1/courses/:course_id/discussion_topics?only_announcements=true`,
+  with `delayed_post_at` (docs: https://canvas.instructure.com/doc/api/discussion_topics.html).
+- Pages: the page JSON has `page_id`, `published`, `todo_date` and `publish_at`. It has no
+  `lock_at` or `unlock_at` (source: `lib/api/v1/wiki_page.rb#wiki_page_json`).
+- Not readable as dates at all: dates typed into page, assignment or syllabus text, and the
+  settings inside New Quizzes or an LTI tool.

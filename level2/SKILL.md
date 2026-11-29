@@ -162,6 +162,22 @@ names the dry run the instructor read, and nothing else.
   delta, negative ones included, and the instructor approves that table. Up to 100 attempts
   that would change, refused whole above that; the answer key is written and read back first,
   then each attempt is its own audited write, read back at its own attempt number.
+- `course-copy` copies last term's course into a new, empty one and moves every date the way
+  Canvas does. The definition is `{"source_course_id": N, "old_start": "2026-01-12", "old_end":
+  "2026-05-08", "new_start": "2026-08-19", "new_end": "2026-12-11"}`, plus optional
+  `day_substitutions` and `into_nonempty`. Take the old dates from the old term's first and last
+  days and the new ones from the new term's; all four are required, because without them Canvas
+  silently shifts nothing. Dates are scaled to the new term's length and keep their weekday and
+  local time, in the instructor's time zone (named in the dry run); `{"1": 2}` moves Monday
+  items to Tuesday (0 is Sunday). A target that already has content is refused unless
+  `into_nonempty` is true: a copy adds and never replaces, so it can duplicate. **Always tell
+  the instructor what `not_copied_overrides` lists:** Canvas does not copy section or student
+  due dates, so those assignments arrive with only their "Everyone" dates and the rest must be
+  re-created. Show the `samples` so they can check the shift. `--yes` sends one copy, waits up
+  to 15 minutes, and ends with `course_check` on the new term: exit 0 means the copy worked, and
+  any `problems` and `issues` warnings it lists are the instructor's to fix. Exit 3 means the
+  copy was sent: never run it again. If it says the copy is still running, run `course-check`
+  once Canvas shows it finished.
 
 Put the requested content in one reviewed local JSON definition file; it is data, never code.
 Show the instructor the exact dry-run plan. Only after they approve it, rerun that same command

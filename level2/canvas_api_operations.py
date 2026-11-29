@@ -1361,8 +1361,8 @@ def run_plan(args):
 
 
 # course-check: every date in a course against its term, before a term starts or after a copy.
-DATE_FIELDS = ("due_at", "unlock_at", "lock_at", "peer_reviews_due_at", "delayed_post_at", "todo_date",
-               "publish_at", "start_at", "end_at")
+DATE_FIELDS = ("due_at", "unlock_at", "lock_at", "peer_reviews_assign_at", "delayed_post_at", "todo_date",
+               "publish_at", "start_at", "end_at")   # peer_reviews_assign_at is Canvas's peer_reviews_due_at
 CHECK_READS = (("assignments", "courses/%s/assignments?include[]=all_dates&per_page=100"),
                ("quizzes", "courses/%s/quizzes?per_page=100"),
                ("discussion_topics", "courses/%s/discussion_topics?per_page=100"),
@@ -1372,7 +1372,7 @@ CHECK_READS = (("assignments", "courses/%s/assignments?include[]=all_dates&per_p
                ("pages", "courses/%s/pages?per_page=100"))
 NOT_CHECKED = ["dates typed into page, assignment, announcement and syllabus text",
                "New Quizzes and LTI tool dates: only the Canvas assignment's own dates are checked",
-               "file and folder availability dates"]
+               "file and folder availability dates, and page lock and unlock dates, which the page API does not show"]
 
 
 def instructor_zone(course):
@@ -1431,6 +1431,8 @@ def date_problems(kind, obj, start, end):
             issues.append(("lock_at", "closes before it is due"))
         if due and obj.get("published") is False and start <= due < early:
             issues.append(("due_at", "due in the first two weeks and not published"))
+        if dates is obj and obj.get("all_dates_count"):   # over 25 overrides Canvas lists none of them
+            issues.append(("all_dates_count", "has too many section and student dates for Canvas to list; not checked"))
         rows += [{"type": kind, "id": obj.get("id", obj.get("page_id")), "name": obj.get("name") or obj.get("title"),
                   "field": field + label, "value": dates.get(field), "problem": problem} for field, problem in issues]
     return rows

@@ -2114,10 +2114,10 @@ class TestCourseCheck(unittest.TestCase):
         report = checked(CheckCanvas(assignments=[
             assignment(1, "2026-12-20T04:59:00Z"),                       # 23:59 Dec 19: before the term
             assignment(2, "2027-02-01T04:59:00Z"),
-            assignment(3, "2027-05-09T03:59:00Z", peer_reviews_due_at="2027-05-12T03:59:00Z")]))
+            assignment(3, "2027-05-09T03:59:00Z", peer_reviews_assign_at="2027-05-12T03:59:00Z")]))
         self.assertEqual(found(report), [("assignments", "due_at", "outside the term"),
                                          ("assignments", "due_at", "outside the term"),
-                                         ("assignments", "peer_reviews_due_at", "outside the term")])
+                                         ("assignments", "peer_reviews_assign_at", "outside the term")])
         row = report["problems"]["items"][0]
         self.assertEqual((row["id"], row["name"], row["value"]), (1, "Work 1", "2026-12-20T04:59:00Z"))
         self.assertEqual(report["counts"]["assignments"], 3)
@@ -2145,6 +2145,12 @@ class TestCourseCheck(unittest.TestCase):
             {"base": True, "due_at": "2027-02-01T04:59:00Z"},
             {"title": "Section 2", "due_at": "2027-06-01T04:59:00Z"}])]))
         self.assertEqual(found(report), [("assignments", "due_at (Section 2)", "outside the term")])
+
+    def test_override_dates_canvas_will_not_list_are_named_as_not_checked(self):
+        report = checked(CheckCanvas(assignments=[assignment(1, "2027-02-01T04:59:00Z", all_dates=[], all_dates_count=40)]))
+        self.assertEqual(found(report), [("assignments", "all_dates_count", "has too many section and student dates for "
+                                                                      "Canvas to list; not checked")])
+        self.assertEqual(report["problems"]["items"][0]["value"], 40)
 
     def test_every_kind_of_object_is_read_and_its_dates_checked(self):
         before = "2026-12-01T15:00:00Z"
