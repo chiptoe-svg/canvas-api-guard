@@ -1268,6 +1268,98 @@ def class_outlook(args):
     return result
 
 
+# Each of these computes across several Canvas calls or validates structured input. An
+# operation that is one API call belongs in API Only, with the Canvas documentation.
+PLAN_STEP_LIMIT = 50
+PLAN_VERBS = ("post", "put", "patch", "delete")
+PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+
+
+def plan_steps(value):
+    """A plan is an ordered list of writes reviewed and approved as one. Each step is a verb,
+    a path and a body; a post may capture a field of what it creates (`"capture": {"quiz":
+    "id"}`), and later steps may refer to it as {quiz} in a path or body. Every step is still
+    its own audited, read-back write; the plan only changes how many times a person is asked."""
+    definition = exact_object(value, ("steps",), ())
+    steps = definition["steps"]
+    if not isinstance(steps, list) or not steps:
+        raise OperationError("plan steps must be a non-empty array")
+    if len(steps) > PLAN_STEP_LIMIT:
+        raise OperationError("a plan is limited to %d steps; this one has %d" % (PLAN_STEP_LIMIT, len(steps)))
+    known, result = set(), []
+    for index, item in enumerate(steps, 1):
+        step = exact_object(item, ("verb", "path"), ("body", "capture"))
+        verb = str(step["verb"]).lower()
+        if verb not in PLAN_VERBS:
+            raise OperationError("step %d: verb must be one of %s" % (index, ", ".join(PLAN_VERBS)))
+        path = text(step["path"], "step %d path" % index)
+        body = step.get("body")
+        if body is None and verb != "delete":
+            raise OperationError("step %d: %s needs an object body" % (index, verb))
+        if body is not None and not isinstance(body, dict):
+            raise OperationError("step %d: body must be a JSON object" % index)
+        capture = step.get("capture") or {}
+        if capture and verb != "post":
+            raise OperationError("step %d: only a post can capture what it creates" % index)
+        if not isinstance(capture, dict) or any(
+                not PLACEHOLDER.fullmatch("{%s}" % name) or not isinstance(field, str) or not field
+                for name, field in capture.items()):
+            raise OperationError("step %d: capture must map {name} placeholders to field names" % index)
+        for name in PLACEHOLDER.findall(path + json.dumps(body or {})):
+            if name not in known:
+                raise OperationError("step %d refers to {%s}, which no earlier step captures" % (index, name))
+        known.update(capture)
+        result.append({"index": index, "verb": verb, "path": path, "body": body, "capture": capture})
+    return result
+
+
+def resolve(value, captured):
+    if isinstance(value, str):
+        return PLACEHOLDER.sub(lambda match: str(captured[match.group(1)]), value)
+    if isinstance(value, dict):
+        return {key: resolve(item, captured) for key, item in value.items()}
+    if isinstance(value, list):
+        return [resolve(item, captured) for item in value]
+    return value
+
+
+def run_plan(args):
+    """Show every step as one dry run, then, on --yes, send them in order through API Only,
+    capturing created ids for later steps and stopping at the first uncertain result."""
+    steps = plan_steps(definition_file(args.definition))
+    phase = operation_phase(args)
+    document = {"operation": "run-plan", "phase": phase, "course_id": args.course_id, "steps": steps}
+    digest = plan_digest(document)
+    bind(args, digest)
+    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+    captured, done = {}, []
+    try:
+        for step in steps:
+            path, body = step["path"], step["body"] if step["body"] is not None else {}
+            if phase != "dry-run":
+                path, body = resolve(path, captured), resolve(body, captured)
+            evidence = guard_write(step["verb"], path, body, phase)
+            if phase == "dry-run":
+                continue
+            done.append(step["index"])
+            created = (evidence or {}).get("object") or {}
+            for name, field in step["capture"].items():
+                if created.get(field) is None:
+                    raise GuardUncertain("step %d created the object but it did not read back %r, "
+                                         "which later steps need" % (step["index"], field))
+                captured[name] = created[field]
+    except GuardUncertain as err:
+        raise GuardUncertain("plan stopped after %d of %d steps; the writes already made stand: %s"
+                             % (len(done), len(steps), err))
+    except OperationError as err:
+        if not done:
+            raise                 # nothing was written: an ordinary refusal
+        raise GuardUncertain("plan stopped after %d of %d steps; the writes already made stand "
+                             "and are not retried: %s" % (len(done), len(steps), err))
+    print(json.dumps({"operation": "run-plan", "phase": phase, "steps_written": len(done),
+                      "steps_total": len(steps), "captured": captured}, separators=(",", ":"), sort_keys=True))
+
+
 # course-check: every date in a course against its term, before a term starts or after a copy.
 DATE_FIELDS = ("due_at", "unlock_at", "lock_at", "peer_reviews_due_at", "delayed_post_at", "todo_date",
                "publish_at", "start_at", "end_at")
@@ -1362,103 +1454,106 @@ def course_check(args):
                 name=course.get("name"), time_zone={"name": str(zone), "source": source})
 
 
-# Each of these computes across several Canvas calls or validates structured input. An
-# operation that is one API call belongs in API Only, with the Canvas documentation.
-PLAN_STEP_LIMIT = 50
-PLAN_VERBS = ("post", "put", "patch", "delete")
-PLACEHOLDER = re.compile(r"\{([a-z][a-z0-9_]*)\}")
+# course-copy: last term's course into an empty one, every date moved the way Canvas moves it.
+COPY_EMPTY = ("assignments", "quizzes", "discussion_topics", "pages", "modules")
+WEEKDAYS = set("0123456")      # Canvas's day numbers, 0 is Sunday
+OVERRIDES_HEADING = ("Canvas does not copy section or student due dates: these assignments have them "
+                     "and get only their 'Everyone' dates; re-create the others in the new course")
 
 
-def plan_steps(value):
-    """A plan is an ordered list of writes reviewed and approved as one. Each step is a verb,
-    a path and a body; a post may capture a field of what it creates (`"capture": {"quiz":
-    "id"}`), and later steps may refer to it as {quiz} in a path or body. Every step is still
-    its own audited, read-back write; the plan only changes how many times a person is asked."""
-    definition = exact_object(value, ("steps",), ())
-    steps = definition["steps"]
-    if not isinstance(steps, list) or not steps:
-        raise OperationError("plan steps must be a non-empty array")
-    if len(steps) > PLAN_STEP_LIMIT:
-        raise OperationError("a plan is limited to %d steps; this one has %d" % (PLAN_STEP_LIMIT, len(steps)))
-    known, result = set(), []
-    for index, item in enumerate(steps, 1):
-        step = exact_object(item, ("verb", "path"), ("body", "capture"))
-        verb = str(step["verb"]).lower()
-        if verb not in PLAN_VERBS:
-            raise OperationError("step %d: verb must be one of %s" % (index, ", ".join(PLAN_VERBS)))
-        path = text(step["path"], "step %d path" % index)
-        body = step.get("body")
-        if body is None and verb != "delete":
-            raise OperationError("step %d: %s needs an object body" % (index, verb))
-        if body is not None and not isinstance(body, dict):
-            raise OperationError("step %d: body must be a JSON object" % index)
-        capture = step.get("capture") or {}
-        if capture and verb != "post":
-            raise OperationError("step %d: only a post can capture what it creates" % index)
-        if not isinstance(capture, dict) or any(
-                not PLACEHOLDER.fullmatch("{%s}" % name) or not isinstance(field, str) or not field
-                for name, field in capture.items()):
-            raise OperationError("step %d: capture must map {name} placeholders to field names" % index)
-        for name in PLACEHOLDER.findall(path + json.dumps(body or {})):
-            if name not in known:
-                raise OperationError("step %d refers to {%s}, which no earlier step captures" % (index, name))
-        known.update(capture)
-        result.append({"index": index, "verb": verb, "path": path, "body": body, "capture": capture})
-    return result
+def copy_definition(value, target_id):
+    """(source id, the four dates, the day substitutions, into_nonempty), each checked. All four
+    dates are required: Canvas silently shifts nothing when one is missing, and silently
+    replaces a missing one with the target course's dates."""
+    definition = exact_object(value, ("source_course_id", "old_start", "old_end", "new_start", "new_end"),
+                              ("day_substitutions", "into_nonempty"))
+    source = canvas_id(str(definition["source_course_id"]), "source_course_id")
+    if source == target_id:
+        raise OperationError("the source and target course must differ")
+    dates = {key: local_day(definition[key], key) for key in ("old_start", "old_end", "new_start", "new_end")}
+    for term in ("old", "new"):
+        if dates[term + "_end"] <= dates[term + "_start"]:
+            raise OperationError("%s_end must be after %s_start" % (term, term))
+    subs = definition.get("day_substitutions", {})
+    if not isinstance(subs, dict) or any(str(key) not in WEEKDAYS or str(day) not in WEEKDAYS for key, day in subs.items()):
+        raise OperationError("day_substitutions maps a weekday 0-6 (0 is Sunday) to the weekday 0-6 to move it to")
+    if not isinstance(definition.get("into_nonempty", False), bool):
+        raise OperationError("into_nonempty must be true or false")
+    return source, dates, {key: int(day) for key, day in subs.items()}, definition.get("into_nonempty", False)
 
 
-def resolve(value, captured):
-    if isinstance(value, str):
-        return PLACEHOLDER.sub(lambda match: str(captured[match.group(1)]), value)
-    if isinstance(value, dict):
-        return {key: resolve(item, captured) for key, item in value.items()}
-    if isinstance(value, list):
-        return [resolve(item, captured) for item in value]
-    return value
+def shifted(when, dates, subs, zone):
+    """Where a course copy moves one instant (source: app/models/importers/course_content_importer.rb#shift_date):
+    the local day is scaled from the old term onto the new one, rounded half away from zero as
+    Ruby rounds; moved to the substituted weekday, or else its own (forward, then back a week
+    unless that falls before the new start); at the same local clock time, to the minute."""
+    local = when.astimezone(zone)
+    old_span = (dates["old_end"] - dates["old_start"]).days
+    fraction = (local.date() - dates["old_start"]).days / old_span if old_span > 0 else 0
+    offset = (dates["new_end"] - dates["new_start"]).days * fraction
+    new = dates["new_start"] + datetime.timedelta(days=int(abs(offset) + 0.5) * (1 if offset >= 0 else -1))
+    weekday = lambda day: day.isoweekday() % 7
+    target = subs.get(str(weekday(local.date())), weekday(local.date()))
+    if weekday(new) != target:
+        new += datetime.timedelta(days=(target - weekday(new)) % 7)
+        if new - datetime.timedelta(days=7) >= dates["new_start"]:
+            new -= datetime.timedelta(days=7)
+    clock = datetime.datetime(new.year, new.month, new.day, local.hour, local.minute, tzinfo=datetime.timezone.utc)
+    return clock - clock.astimezone(zone).utcoffset()
 
 
-def run_plan(args):
-    """Show every step as one dry run, then, on --yes, send them in order through API Only,
-    capturing created ids for later steps and stopping at the first uncertain result."""
-    steps = plan_steps(definition_file(args.definition))
-    phase = operation_phase(args)
-    document = {"operation": "run-plan", "phase": phase, "course_id": args.course_id, "steps": steps}
+def copy_plan(args):
+    """Everything the copy depends on, read and checked before anything is sent, and the body."""
+    source_id, dates, subs, into = copy_definition(definition_file(args.definition), args.course_id)
+    target = guard_get("courses/%s?include[]=term" % args.course_id).get("object") or {}
+    source = guard_get("courses/%s?include[]=term" % source_id).get("object") or {}
+    zone, zone_source = instructor_zone(target)
+    if not isinstance(zone, zoneinfo.ZoneInfo):
+        raise OperationError("no usable time zone in your Canvas profile or the course; set your profile's "
+                             "time zone first, because Canvas decides each copied date's day in it")
+    counts = {kind: len(all_items("courses/%s/%s?per_page=100" % (args.course_id, kind))) for kind in COPY_EMPTY}
+    if any(counts.values()) and not into:
+        raise OperationError("course %s already has %s; a copy adds to what is there and can duplicate it, so it "
+                             "is refused unless the definition sets into_nonempty: true" % (args.course_id, ", ".join(
+                                 "%s %d" % item for item in counts.items() if item[1])))
+    assignments = all_items("courses/%s/assignments?per_page=100" % source_id)
+    dated = sorted((a for a in assignments if instant(a.get("due_at"))), key=lambda a: instant(a["due_at"]))
+    options = dict({"shift_dates": True, "time_zone": str(zone)},
+                   **{"%s_date" % key: day.isoformat() for key, day in dates.items()})
+    if subs:
+        options["day_substitutions"] = subs
+    body = {"migration_type": "course_copy_importer", "settings": {"source_course_id": int(source_id)},
+            "date_shift_options": options}
+    document = {"operation": "course-copy", "phase": operation_phase(args), "course_id": args.course_id,
+                "source": {"id": source.get("id"), "name": source.get("name"), "term": (source.get("term") or {}).get("name")},
+                "target": {"id": target.get("id"), "name": target.get("name"), "term": (target.get("term") or {}).get("name")},
+                "dates": {key: day.isoformat() for key, day in dates.items()}, "day_substitutions": subs,
+                "time_zone": {"name": str(zone), "source": zone_source}, "target_counts": counts, "into_nonempty": into,
+                "not_copied_overrides": {"heading": OVERRIDES_HEADING, "assignments": [
+                    {"id": a.get("id"), "name": a.get("name")} for a in assignments if a.get("has_overrides")]},
+                "samples": [{"id": a.get("id"), "name": a.get("name"), "due_at": instant(a["due_at"]).astimezone(zone).isoformat(),
+                             "copied_due_at": shifted(instant(a["due_at"]), dates, subs, zone).astimezone(zone).isoformat()}
+                            for a in dated[::max(1, len(dated) // 5)][:5]],
+                "body": body}
+    return document, body, dates, zone
+
+
+def course_copy(args):
+    """One write: a content migration that copies the source course into this one and shifts its
+    dates. --yes then watches it finish, reads its issues, and checks the copied dates."""
+    document, body, dates, zone = copy_plan(args)
     digest = plan_digest(document)
     bind(args, digest)
     print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
-    captured, done = {}, []
-    try:
-        for step in steps:
-            path, body = step["path"], step["body"] if step["body"] is not None else {}
-            if phase != "dry-run":
-                path, body = resolve(path, captured), resolve(body, captured)
-            evidence = guard_write(step["verb"], path, body, phase)
-            if phase == "dry-run":
-                continue
-            done.append(step["index"])
-            created = (evidence or {}).get("object") or {}
-            for name, field in step["capture"].items():
-                if created.get(field) is None:
-                    raise GuardUncertain("step %d created the object but it did not read back %r, "
-                                         "which later steps need" % (step["index"], field))
-                captured[name] = created[field]
-    except GuardUncertain as err:
-        raise GuardUncertain("plan stopped after %d of %d steps; the writes already made stand: %s"
-                             % (len(done), len(steps), err))
-    except OperationError as err:
-        if not done:
-            raise                 # nothing was written: an ordinary refusal
-        raise GuardUncertain("plan stopped after %d of %d steps; the writes already made stand "
-                             "and are not retried: %s" % (len(done), len(steps), err))
-    print(json.dumps({"operation": "run-plan", "phase": phase, "steps_written": len(done),
-                      "steps_total": len(steps), "captured": captured}, separators=(",", ":"), sort_keys=True))
+    guard_write("post", "courses/%s/content_migrations" % args.course_id, body, operation_phase(args))
 
 
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
               "student-attention": student_attention, "class-outlook": class_outlook,
-              "course-check": course_check, "regrade-quiz-question": regrade_quiz_question}
+              "course-check": course_check, "course-copy": course_copy,
+              "regrade-quiz-question": regrade_quiz_question}
 
 
 def parser():
@@ -1504,6 +1599,7 @@ def parser():
     check.add_argument("--course-id", type=lambda value: canvas_id(value, "course ID"), required=True)
     check.add_argument("--term-start", metavar="YYYY-MM-DD", help="default: the course's term dates")
     check.add_argument("--term-end", metavar="YYYY-MM-DD")
+    subs.add_parser("course-copy", parents=[write])
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     return result

@@ -314,7 +314,7 @@ class TestLevel2Operations(unittest.TestCase):
 
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
-            "class-outlook", "course-check", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
+            "class-outlook", "course-check", "course-copy", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
             "prepare-submission-review", "regrade-quiz-question", "run-plan", "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
@@ -2168,3 +2168,183 @@ class TestCourseCheck(unittest.TestCase):
                                                "--term-end", "2027-05-07"])
         self.assertEqual((args.term_start, args.term_end), ("2027-01-11", "2027-05-07"))
         self.assertIs(operations.OPERATIONS["course-check"], operations.course_check)
+
+    def test_course_check_only_reads(self):
+        with open(SOURCE) as handle:
+            source = handle.read()
+        body = source[source.index("# course-check:"):source.index("# course-copy:")]
+        for write in ("guard_write", "guard_command", "guard_post_policy", "guard_hide_grades", "subprocess"):
+            self.assertNotIn(write, body)
+
+
+NEW_YORK = zoneinfo.ZoneInfo("America/New_York")
+COPY = {"source_course_id": 7, "old_start": "2026-01-12", "old_end": "2026-05-08",     # Mon - Fri, 116 days
+        "new_start": "2026-08-19", "new_end": "2026-12-11"}                            # Wed - Fri, 114 days
+
+
+def utc(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def copy_dates(definition=COPY):
+    return {key: datetime.date.fromisoformat(definition[key]) for key in ("old_start", "old_end", "new_start", "new_end")}
+
+
+def copy_canvas(target=None, source_assignments=(), zone="America/New_York", **extra):
+    rows = {"courses/12/%s?per_page=100" % kind: {"items": [], "next": None} for kind in operations.COPY_EMPTY}
+    rows["courses/7/assignments?per_page=100"] = {"items": list(source_assignments), "next": None}
+    for kind, items in (target or {}).items():
+        rows["courses/12/%s?per_page=100" % kind] = {"items": items, "next": None}
+    rows.update(extra)
+    return CheckCanvas({"12": {"id": 12, "name": "Bio 102 Fall", "term": {"name": "Fall 2026"}},
+                        "7": {"id": 7, "name": "Bio 102 Spring", "term": {"name": "Spring 2026"}}}, zone=zone, **rows)
+
+
+def run_copy(canvas, definition=COPY, yes=False, expect=None, evidence=None):
+    args = mock.Mock(course_id="12", definition="copy.json", dry_run=not yes, yes=yes, expect_plan=expect)
+    with mock.patch.object(operations, "definition_file", return_value=copy.deepcopy(definition)), \
+            mock.patch.object(operations, "guard_get", side_effect=canvas), \
+            mock.patch.object(operations, "guard_write", return_value=evidence) as write, \
+            mock.patch("sys.stdout", io.StringIO()) as out:
+        result = operations.course_copy(args)
+    return json.loads(out.getvalue().splitlines()[0]), write, result
+
+
+class TestCourseCopyShift(unittest.TestCase):
+    """Canvas's formula, worked by hand from app/models/importers/course_content_importer.rb#shift_date."""
+
+    def test_a_monday_lands_on_a_monday_scaled_to_the_new_term_at_the_same_local_time(self):
+        # Mon Feb 2 23:59 EST: 21 of 116 days in, so 114 * 21/116 = 20.6 -> 21 days: Wed Sep 9.
+        # Not a Monday, so forward to Mon Sep 14, then back a week (Sep 7 is still in the term).
+        moved = operations.shifted(utc("2026-02-03T04:59:00Z"), copy_dates(), {}, NEW_YORK)
+        self.assertEqual(moved.astimezone(NEW_YORK).isoformat(), "2026-09-07T23:59:00-04:00")
+
+    def test_a_substitution_moves_the_day(self):
+        moved = operations.shifted(utc("2026-02-03T04:59:00Z"), copy_dates(), {"1": 2}, NEW_YORK)
+        self.assertEqual(moved.astimezone(NEW_YORK).isoformat(), "2026-09-08T23:59:00-04:00")   # a Tuesday
+
+    def test_the_day_is_taken_in_the_shift_zone_not_utc(self):
+        # 23:59 on Mon Feb 2 in New York is already Tuesday in UTC: the weekday kept is Monday's
+        moved = operations.shifted(utc("2026-02-03T04:59:00Z"), copy_dates(), {}, NEW_YORK)
+        self.assertEqual(moved.astimezone(NEW_YORK).weekday(), 0)
+
+    def test_rounding_is_rubys_half_away_from_zero_not_pythons_half_even(self):
+        # Tue Jan 6 is half way through Jan 5-7, so 13 * 0.5 = 6.5 days into Jan 20 - Feb 2.
+        # Ruby rounds that to 7: Tue Jan 27, already a Tuesday, so it stays. Half-even would give
+        # 6: Mon Jan 26, forward to Tue Jan 27, then back a week to Jan 20.
+        dates = {"old_start": datetime.date(2026, 1, 5), "old_end": datetime.date(2026, 1, 7),
+                 "new_start": datetime.date(2026, 1, 20), "new_end": datetime.date(2026, 2, 2)}
+        moved = operations.shifted(utc("2026-01-06T12:00:00Z"), dates, {}, datetime.timezone.utc)
+        self.assertEqual(moved.isoformat(), "2026-01-27T12:00:00+00:00")
+
+    def test_a_shorter_term_compresses_the_dates(self):
+        # Mon Apr 27: 105 of 116 days in; 53 * 105/116 = 47.97 -> 48 days into Jun 1 - Jul 24: Sun
+        # Jul 19, forward to Mon Jul 20, back a week to Mon Jul 13. A constant offset is September.
+        dates = dict(copy_dates(), new_start=datetime.date(2026, 6, 1), new_end=datetime.date(2026, 7, 24))
+        moved = operations.shifted(utc("2026-04-28T03:59:00Z"), dates, {}, NEW_YORK)
+        self.assertEqual(moved.astimezone(NEW_YORK).isoformat(), "2026-07-13T23:59:00-04:00")
+
+    def test_a_date_before_the_old_term_lands_before_the_new_one_rounding_away_from_zero(self):
+        # Mon Feb 23 is 7 days before Mar 2 - Mar 4: 3 * -7/2 = -10.5 -> Ruby -11: Mon Apr 20,
+        # already a Monday. Rounding toward zero gives -10: Tue Apr 21, forward to Mon Apr 27, and
+        # back a week would be before the May 1 start, so Apr 27.
+        dates = {"old_start": datetime.date(2026, 3, 2), "old_end": datetime.date(2026, 3, 4),
+                 "new_start": datetime.date(2026, 5, 1), "new_end": datetime.date(2026, 5, 4)}
+        moved = operations.shifted(utc("2026-02-23T12:00:00Z"), dates, {}, datetime.timezone.utc)
+        self.assertEqual(moved.isoformat(), "2026-04-20T12:00:00+00:00")
+
+
+OVERRIDDEN = dict(assignment(31, "2026-02-03T04:59:00Z", has_overrides=True), name="Lab 1")
+
+
+class TestCourseCopyPlan(unittest.TestCase):
+    def test_the_dry_run_shows_the_plan_and_the_exact_post_and_sends_nothing(self):
+        canvas = copy_canvas(source_assignments=[OVERRIDDEN, assignment(32, "2026-03-03T04:59:00Z"),
+                                                 assignment(33, None)])
+        plan, write, _ = run_copy(canvas, dict(COPY, day_substitutions={"1": "2"}))
+        self.assertEqual((plan["source"]["name"], plan["source"]["term"], plan["target"]["name"], plan["target"]["term"]),
+                         ("Bio 102 Spring", "Spring 2026", "Bio 102 Fall", "Fall 2026"))
+        self.assertEqual(plan["time_zone"], {"name": "America/New_York", "source": "your Canvas profile"})
+        self.assertEqual(plan["target_counts"], dict((kind, 0) for kind in operations.COPY_EMPTY))
+        self.assertEqual(plan["not_copied_overrides"]["assignments"], [{"id": 31, "name": "Lab 1"}])
+        self.assertIn("re-create", plan["not_copied_overrides"]["heading"])
+        self.assertEqual(plan["samples"][0], {"id": 31, "name": "Lab 1", "due_at": "2026-02-02T23:59:00-05:00",
+                                              "copied_due_at": "2026-09-08T23:59:00-04:00"})
+        self.assertEqual(len(plan["samples"]), 2)
+        self.assertEqual(len(plan["plan_digest"]), 64)
+        write.assert_called_once()
+        self.assertEqual(write.call_args[0][3], "dry-run")
+        self.assertEqual(write.call_args[0][:3], ("post", "courses/12/content_migrations", {
+            "migration_type": "course_copy_importer", "settings": {"source_course_id": 7},
+            "date_shift_options": {"shift_dates": True, "old_start_date": "2026-01-12", "old_end_date": "2026-05-08",
+                                   "new_start_date": "2026-08-19", "new_end_date": "2026-12-11",
+                                   "day_substitutions": {"1": 2}, "time_zone": "America/New_York"}}))
+        self.assertEqual(plan["body"], write.call_args[0][2])
+
+    def test_no_substitutions_sends_none(self):
+        _, write, _ = run_copy(copy_canvas())
+        self.assertNotIn("day_substitutions", write.call_args[0][2]["date_shift_options"])
+
+    def test_each_invalid_definition_is_refused_before_anything_is_sent(self):
+        no_end = dict(COPY)
+        del no_end["new_end"]
+        for bad, message in ((no_end, "new_end"),
+                             (dict(COPY, extra=1), "unsupported"),
+                             (dict(COPY, old_start="01/12/2026"), "old_start must be a date"),
+                             (dict(COPY, new_start=20260819), "new_start must be a date"),
+                             (dict(COPY, old_end="2026-01-12"), "old_end must be after old_start"),
+                             (dict(COPY, new_end="2026-08-01"), "new_end must be after new_start"),
+                             (dict(COPY, source_course_id=12), "differ"),
+                             (dict(COPY, source_course_id="x"), "source_course_id"),
+                             (dict(COPY, day_substitutions={"7": 1}), "0-6"),
+                             (dict(COPY, day_substitutions={"1": 9}), "0-6"),
+                             (dict(COPY, day_substitutions={"1": True}), "0-6"),
+                             (dict(COPY, day_substitutions={"1": "02"}), "0-6"),
+                             (dict(COPY, day_substitutions=[1, 2]), "0-6"),
+                             (dict(COPY, into_nonempty="yes"), "into_nonempty")):
+            with self.assertRaises(operations.OperationError) as caught:
+                run_copy(copy_canvas(), bad)
+            self.assertIn(message, str(caught.exception))
+
+    def test_an_unreadable_source_or_no_usable_zone_is_refused_before_anything_is_sent(self):
+        with mock.patch.object(operations, "guard_write") as write:
+            for definition, canvas, message in ((dict(COPY, source_course_id=8), copy_canvas(), "404"),
+                                                (COPY, copy_canvas(zone=None), "time zone")):
+                with self.assertRaises(operations.OperationError) as caught:
+                    args = mock.Mock(course_id="12", definition="c.json", dry_run=True, yes=False)
+                    with mock.patch.object(operations, "definition_file", return_value=definition), \
+                            mock.patch.object(operations, "guard_get", side_effect=canvas):
+                        operations.course_copy(args)
+                self.assertIn(message, str(caught.exception))
+        write.assert_not_called()
+
+    def test_a_target_with_content_is_refused_with_its_counts_unless_into_nonempty(self):
+        canvas = copy_canvas(target={"pages": [{"page_id": 1}, {"page_id": 2}]})
+        with mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError) as caught:
+                run_copy(canvas)
+        write.assert_not_called()
+        self.assertIn("pages 2", str(caught.exception))
+        self.assertIn("into_nonempty", str(caught.exception))
+        plan, write, _ = run_copy(canvas, dict(COPY, into_nonempty=True))
+        self.assertEqual(plan["target_counts"]["pages"], 2)
+        write.assert_called_once()
+
+    def test_the_digest_binds_the_definition_and_the_target_counts(self):
+        digest = lambda canvas, definition=COPY: run_copy(canvas, definition)[0]["plan_digest"]
+        first = digest(copy_canvas(), dict(COPY, into_nonempty=True))
+        self.assertEqual(first, digest(copy_canvas(), dict(COPY, into_nonempty=True)))
+        self.assertNotEqual(first, digest(copy_canvas(), dict(COPY, into_nonempty=True, new_end="2026-12-12")))
+        self.assertNotEqual(first, digest(copy_canvas(target={"modules": [{"id": 1}]}), dict(COPY, into_nonempty=True)))
+
+    def test_yes_with_a_digest_from_another_plan_sends_nothing(self):
+        with mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError) as caught:
+                run_copy(copy_canvas(), yes=True, expect="0" * 64)
+        write.assert_not_called()
+        self.assertIn("not the plan that was approved", str(caught.exception))
+
+    def test_course_copy_is_a_prompted_write_with_a_definition(self):
+        args = operations.parser().parse_args(["course-copy", "--course-id", "12", "--definition", "c.json", "--dry-run"])
+        self.assertTrue(args.dry_run)
+        self.assertIs(operations.OPERATIONS["course-copy"], operations.course_copy)
