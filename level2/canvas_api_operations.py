@@ -1095,6 +1095,109 @@ def outlook_courses(args, now):
     return chosen, skipped
 
 
+def cap(rows, limit):
+    return {"items": rows[:limit], "more": max(len(rows) - limit, 0)}
+
+
+def read_submissions(course_id, ids, comments):
+    """Every student's submission to these assignments, 50 assignments to a read."""
+    rows = []
+    for start in range(0, len(ids), 50):
+        rows += all_items("courses/%s/students/submissions?student_ids[]=all&per_page=100%s%s" % (
+            course_id, "".join("&assignment_ids[]=%s" % i for i in ids[start:start + 50]),
+            "&include[]=submission_comments" if comments else ""))
+    return rows
+
+
+def problems(a):
+    """What is wrong with an assignment that is about to come due, in plain phrases."""
+    due, unlock, lock = instant(a.get("due_at")), instant(a.get("unlock_at")), instant(a.get("lock_at"))
+    found = [] if a.get("published") else ["not published"]
+    if a.get("grading_type") == "points" and not a.get("points_possible"):
+        found.append("no points set")
+    if due and unlock and unlock > due:
+        found.append("opens after it is due")
+    if due and lock and lock < due:
+        found.append("closes before it is due")
+    return found
+
+
+def submitted_since(submission, moment):
+    at = instant(submission.get("submitted_at"))
+    return at is not None and at >= moment
+
+
+def to_grade(assignments, subs):
+    """Assignments with work waiting, the longest-waiting first: Canvas's own count, and the oldest
+    ungraded submission seen. Canvas may not count New Quizzes' items."""
+    rows = []
+    for a in assignments:
+        if number(a.get("needs_grading_count")) > 0:
+            since = [s["submitted_at"] for s in subs.get(a["id"], []) if s.get("submitted_at") and not s.get("excused")
+                     and s.get("workflow_state") in ("submitted", "pending_review")]
+            rows.append({"assignment_id": a["id"], "name": a.get("name"), "needs_grading": a["needs_grading_count"],
+                         "oldest_waiting_since": min(since) if since else None, "speedgrader_url": speedgrader_url(a)})
+    return sorted(rows, key=lambda row: (row["oldest_waiting_since"] is None, row["oldest_waiting_since"] or ""))
+
+
+def comments_waiting(assignments, subs, students):
+    """Submissions whose last comment is the student's own and newer than the grade (or ungraded)."""
+    rows = []
+    for a in assignments:
+        for s in subs.get(a["id"], []):
+            comments = [c for c in s.get("submission_comments") or [] if instant(c.get("created_at"))]
+            last = max(comments, key=lambda c: instant(c["created_at"]), default=None)
+            graded = instant(s.get("graded_at"))
+            if last and str(last.get("author_id")) == str(s["user_id"]) and (
+                    graded is None or instant(last["created_at"]) > graded):
+                rows.append({"student": (students[str(s["user_id"])].get("user") or {}).get("name"),
+                             "student_id": s["user_id"], "assignment_id": a["id"], "assignment": a.get("name"),
+                             "comment_at": last["created_at"]})
+    return sorted(rows, key=lambda row: row["comment_at"])
+
+
+def outlook_course(course, zone, now, period):
+    course_id = course["id"]
+    everything = all_items("courses/%s/assignments?per_page=100" % course_id)
+    assignments = [a for a in everything if a.get("published")]      # Canvas lists only these in submissions
+    students = {str(e.get("user_id")): e for e in all_items(
+        "courses/%s/enrollments?type[]=StudentEnrollment&state[]=active&per_page=100" % course_id)}
+    day = lambda offset: day_start(zone, now, offset)
+    within = lambda a, first, last: bool(instant(a.get("due_at"))) and first <= instant(a["due_at"]) < last
+    waiting = [a for a in assignments if number(a.get("needs_grading_count")) > 0]
+    recent = [a for a in assignments if within(a, day(-14), day(1))]
+    if period == "today":
+        wanted = waiting + [a for a in assignments if within(a, day(0), day(2))] + recent
+    else:
+        wanted = waiting + [a for a in assignments if within(a, day(-28), day(0))]
+    ids = list(dict.fromkeys(a["id"] for a in wanted))
+    with_comments = {a["id"] for a in recent} if period == "today" else set()
+    subs = {}
+    for comments in (True, False):
+        for s in read_submissions(course_id, [i for i in ids if (i in with_comments) == comments], comments):
+            if str(s.get("user_id")) in students:
+                subs.setdefault(s.get("assignment_id"), []).append(s)
+    grading = to_grade(assignments, subs)
+    result = {"course_id": str(course_id), "name": course.get("name"),
+              "to_grade_total": sum(row["needs_grading"] for row in grading), "to_grade": cap(grading, 10)}
+    if period == "today":
+        due = [{"assignment_id": a["id"], "name": a.get("name"), "due_at": a["due_at"],
+                "day": "today" if instant(a["due_at"]) < day(1) else "tomorrow",
+                "submitted": sum(1 for s in subs.get(a["id"], []) if s.get("submitted_at")),
+                "expected": len(students), "expected_is_approximate": bool(a.get("has_overrides"))}
+               for a in assignments if within(a, day(0), day(2))]
+        fix = [{"assignment_id": a["id"], "name": a.get("name"), "due_at": a["due_at"], "problems": problems(a)}
+               for a in everything if within(a, day(0), day(7)) and problems(a)]
+        late = [{"assignment_id": a["id"], "name": a.get("name"),
+                 "late": sum(1 for s in subs.get(a["id"], []) if s.get("late") and submitted_since(s, day(-1)))}
+                for a in recent]
+        result.update(due=cap(sorted(due, key=lambda row: row["due_at"]), 10),
+                      fix_before_due=cap(sorted(fix, key=lambda row: row["due_at"]), 10),
+                      late_since_yesterday=cap([row for row in late if row["late"]], 10),
+                      comments_waiting=cap(comments_waiting(recent, subs, students), 10))
+    return result
+
+
 def class_outlook(args):
     now = utcnow()
     chosen, skipped = outlook_courses(args, now)
@@ -1103,10 +1206,24 @@ def class_outlook(args):
     except OperationError:
         profile_zone = None
     zone, source = local_zone(profile_zone, next((c.get("time_zone") for c in chosen if c.get("time_zone")), None))
-    return {"operation": "class-outlook", "period": args.period, "generated_at": now.isoformat(),
-            "time_zone": {"name": str(zone), "source": source},
-            "courses": [{"course_id": str(c["id"]), "name": c.get("name")} for c in chosen],
-            "courses_skipped": skipped}
+    courses = []
+    for course in chosen:
+        try:
+            courses.append(outlook_course(course, zone, now, args.period))
+        except OperationError as err:
+            skipped.append({"course_id": str(course["id"]), "reason": str(err)})
+    if skipped and not courses:
+        raise OperationError("no course could be read: " + "; ".join("%s: %s" % (s["course_id"], s["reason"]) for s in skipped))
+    result = {"operation": "class-outlook", "period": args.period, "generated_at": now.isoformat(),
+              "time_zone": {"name": str(zone), "source": source}, "courses": courses, "courses_skipped": skipped}
+    if args.period == "today":
+        try:
+            unread = int(guard_get("conversations/unread_count").get("object", {}).get("unread_count"))
+        except (OperationError, ValueError, TypeError):
+            unread = None
+        result.update(to_grade_total=sum(c["to_grade_total"] for c in courses), unread_messages=unread,
+                      note="to_grade counts come from Canvas; New Quizzes' items needing grading may not be counted")
+    return result
 
 
 # Each of these computes across several Canvas calls or validates structured input. An
