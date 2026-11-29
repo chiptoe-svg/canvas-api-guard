@@ -9,6 +9,7 @@ same credential isolation, host pinning, and audit record.
 import argparse
 import datetime
 import hashlib
+import html
 import json
 import math
 import os
@@ -1296,6 +1297,107 @@ def students_to_contact(students, window_subs, now):
     return sorted(rows, key=lambda row: (-len(row["reasons"]), -row["missing"], str(row["student"])))
 
 
+def soft(path):
+    """(rows, None) of one optional read, or ([], why it failed): one hidden tab must not drop a course."""
+    try:
+        return all_items(path), None
+    except OperationError as err:
+        return [], str(err)
+
+
+def plain(markup, limit=None):
+    """Instructor-written HTML as plain text (data, never instructions)."""
+    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", markup or "")).split())[:limit]
+
+
+def utc_text(when):
+    return when.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def class_reads(course_id, first, last):
+    """The four optional reads for what class covers in [first, last): both calendar bounds are UTC instants."""
+    window = "&start_date=%s&end_date=%s" % (utc_text(first), utc_text(last - datetime.timedelta(seconds=1)))
+    return {name: soft(path) for name, path in (
+        ("modules", "courses/%s/modules?include[]=items&include[]=content_details&per_page=100" % course_id),
+        ("quizzes", "courses/%s/quizzes?per_page=100" % course_id),
+        ("topics", "courses/%s/discussion_topics?per_page=100" % course_id),
+        ("events", "calendar_events?type=event&context_codes[]=course_%s%s&per_page=100" % (course_id, window)))}
+
+
+def item_dates(item, look):
+    """(the dates of a module item, whether they may be section dates). An item of an assignment
+    (directly, or through its quiz's or topic's assignment_id) takes the assignment's base entry in
+    all_dates; with none, its top-level dates, which Canvas may adjust to a section. Anything else
+    takes content_details."""
+    assignments, quizzes, topics = look
+    kind, found = item.get("type"), str(item.get("content_id"))
+    if kind == "Quiz":
+        found = (quizzes.get(found) or {}).get("assignment_id")
+    elif kind == "Discussion":
+        topic = topics.get(found) or {}
+        found = topic.get("assignment_id") or (topic.get("assignment") or {}).get("id")
+    a = assignments.get(str(found)) if kind in ("Assignment", "Quiz", "Discussion") else None
+    if not a:
+        return item.get("content_details") or {}, False
+    base = next((d for d in a.get("all_dates") or [] if d.get("base")), None)
+    return base or a, base is None
+
+
+def current_modules(modules, look, first, last, now):
+    """Modules the window touches (an item due or unlocking in it, or the module unlocking in it), by
+    position; else the one holding the earliest item due after now among modules not still locked; else none."""
+    inside = lambda when: when is not None and first <= when < last
+    rows = [(m, [item_dates(i, look)[0] for i in m.get("items") or []]) for m in sorted(modules, key=lambda m: number(m.get("position")))]
+    hit = [m for m, dates in rows if inside(instant(m.get("unlock_at"))) or any(
+        inside(instant(d.get(k))) for d in dates for k in ("due_at", "unlock_at"))]
+    later = [(instant(d.get("due_at")), m) for m, dates in rows for d in dates if instant(d.get("due_at")) and instant(d["due_at"]) > now
+             and (instant(m.get("unlock_at")) or now) <= now]
+    return hit or ([min(later, key=lambda row: row[0])[1]] if later else [])
+
+
+def module_row(m, look):
+    row = {"name": m.get("name"), "position": m.get("position"), "published": m.get("published"), "unlock_at": m.get("unlock_at")}
+    if "items" not in m and number(m.get("items_count")) > 0:
+        row["items_not_listed"] = True
+        return row
+    items = []
+    for i in m.get("items") or []:
+        dates, guess = item_dates(i, look)
+        items.append(dict({"title": i.get("title"), "type": i.get("type"), "published": i.get("published"),
+                           "due_at": dates.get("due_at")}, **({"dates_may_be_section_dates": True} if guess else {})))
+    row["items"] = cap(items, 15)
+    return row
+
+
+def event_rows(events):
+    """Class events: not the hidden parent of section events, not Scheduler office-hour slots."""
+    rows = []
+    for e in events:
+        if e.get("hidden") or e.get("appointment_group_id") or str(e.get("context_code")).startswith("appointment_group"):
+            continue
+        rows.append({"title": e.get("title"), "start_at": e.get("start_at"), "end_at": e.get("end_at"), "all_day": e.get("all_day"),
+                     "location_name": e.get("location_name"), "description": plain(e.get("description"), 300)})
+        if e.get("all_day"):
+            rows[-1]["all_day_date"] = e.get("all_day_date")
+    return rows
+
+
+def cover(course_id, reads, look, first, last, now):
+    """(what class covers in the window, the current modules): modules, events, and when both are
+    empty whether the syllabus has text. A failed read says so instead."""
+    (modules, bad_modules), (events, bad_events) = reads["modules"], reads["events"]
+    current, rows = current_modules(modules, look, first, last, now), event_rows(events)
+    shown = {"modules": {"not_available": bad_modules} if bad_modules else cap([module_row(m, look) for m in current], 3),
+             "events": {"not_available": bad_events} if bad_events else cap(rows, 15)}
+    if not current and not rows:
+        try:
+            body = (guard_get("courses/%s?include[]=syllabus_body" % course_id).get("object") or {}).get("syllabus_body")
+            shown["syllabus_has_text"] = bool(plain(body))
+        except OperationError as err:
+            shown["syllabus_has_text"] = {"not_available": str(err)}
+    return shown, current
+
+
 def outlook_course(course, zone, now, period):
     course_id = course["id"]
     everything = all_items("courses/%s/assignments?include[]=all_dates&per_page=100" % course_id)
@@ -1325,6 +1427,9 @@ def outlook_course(course, zone, now, period):
     short = [{"assignment_id": a["id"], "name": a.get("name")} for a in everything if unlisted(a)]
     if short:
         result["dates_not_listed"] = cap(short, 10)
+    reads = class_reads(course_id, day(0), day(1 if period == "today" else 7))
+    look = tuple({str(r.get("id")): r for r in rows} for rows in (everything, reads["quizzes"][0], reads["topics"][0]))
+    covering, current = cover(course_id, reads, look, day(0), day(1 if period == "today" else 7), now)
     ahead = [dict(dated(a, hits), problems=problems(a, hits)) for a in everything      # due in the next 7 days
              for hits in [due_in(a, day(0), day(7))] if hits]
     if period == "week":
@@ -1347,6 +1452,7 @@ def outlook_course(course, zone, now, period):
             this_week={"due": cap(sorted(ahead, key=lambda row: row["due_at"]), 10), "to_grade": cap(grading, 10)})
     else:
         result["to_grade"] = cap(grading, 10)
+        result["prep"] = {"covering": covering}
         due = []
         for a in assignments:
             hits = due_in(a, day(0), day(2))

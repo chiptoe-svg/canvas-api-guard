@@ -2104,15 +2104,27 @@ class OutlookCanvas(object):
             return {"object": {"unread_count": self.unread} if self.unread else None}
         if path.startswith("courses?"):
             return {"items": self.courses, "next": None}
-        number, kind = re.match(r"courses/(\d+)/(assignments|enrollments|students/submissions)", path).groups()
+        if path.startswith("calendar_events"):
+            number, kind = re.search(r"context_codes\[\]=course_(\d+)", path).group(1), "calendar_events"
+        else:
+            number, kind = re.match(r"courses/(\d+)/?(assignments|enrollments|students/submissions|modules|quizzes|"
+                                    r"discussion_topics)?", path).groups()
+            kind = kind or "syllabus"
         course = self.by_course["c" + number]
-        if isinstance(course[kind], Exception):
+        if isinstance(course.get(kind), Exception):
             raise course[kind]
         if kind == "assignments":
             assert "include[]=all_dates" in path, path
         if kind == "students/submissions":
             return self.page(self.grouped(course, path, course["assignments"]), path)
-        return self.page(course[kind], path)
+        if kind == "syllabus":
+            return {"object": {"syllabus_body": course.get("syllabus")}}
+        if kind == "calendar_events":
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            first, last = (query[k][0] for k in ("start_date", "end_date"))
+            assert first.endswith("Z") and last.endswith("Z"), path       # instants, not dates
+            return self.page([e for e in course.get(kind, []) if e["start_at"] <= last and e["end_at"] >= first], path)
+        return self.page(course.get(kind, []), path)
 
     def run(self, period, course_ids=("12",), now=NOW):
         args = mock.Mock(period=period, all_current=False, course_id=list(course_ids))
@@ -2511,6 +2523,125 @@ class TestOutlookWeek(unittest.TestCase):
         self.assertEqual([(row["assignment_id"], row["day"]) for row in due], [(1, "today"), (2, "tomorrow")])
 
 
+def module(position, items=None, **fields):
+    row = {"id": position * 10, "position": position, "name": "Week %d" % position, "published": True,
+           "unlock_at": None, "items_count": len(items or []), "items": items or []}
+    row.update(fields)
+    return row
+
+
+def item(kind, content_id, title="Item", **fields):
+    row = {"id": content_id, "title": title, "type": kind, "content_id": content_id, "published": True}
+    row.update(fields)
+    return row
+
+
+def base_dates(**fields):
+    return {"base": True, "due_at": None, "unlock_at": None, "lock_at": None, **fields}
+
+
+TODAY_DUE = "2026-12-01T20:00:00Z"        # 15:00 local, inside the local day
+LATER = "2026-12-20T20:00:00Z"
+
+
+class TestOutlookCovering(unittest.TestCase):
+    def prep(self, assignments=(), **course):
+        data = {"assignments": list(assignments), "enrollments": ROSTER, "students/submissions": []}
+        data.update(course)
+        canvas = OutlookCanvas([teaching(12)], c12=data)
+        return canvas, canvas.run("today")["courses"][0]["prep"]["covering"]
+
+    def test_current_by_an_item_date_a_module_unlock_and_the_assignments_base_date_not_content_details(self):
+        a1 = assignment(1, LATER, all_dates=[base_dates(due_at=TODAY_DUE), {"due_at": LATER, "title": "Sec"}])
+        modules = [module(1, [item("Assignment", 1, due_at=None, content_details={"due_at": LATER})]),
+                   module(2, [item("Page", 5), item("File", 6, content_details={"unlock_at": "2026-12-01T12:00:00Z"})]),
+                   module(3, unlock_at="2026-12-01T06:00:00Z"),
+                   module(4, [item("File", 7, content_details={"due_at": "2026-12-03T12:00:00Z"})])]
+        _, covering = self.prep([a1], modules=modules)
+        self.assertEqual([m["position"] for m in covering["modules"]["items"]], [1, 2, 3])
+        self.assertEqual(covering["modules"]["items"][0]["items"]["items"][0],
+                         {"title": "Item", "type": "Assignment", "published": True, "due_at": TODAY_DUE})
+        self.assertNotIn("syllabus_has_text", covering)
+
+    def test_quiz_and_discussion_items_match_through_their_assignment_never_by_content_id(self):
+        # assignment 5 is due today but is neither quiz 5 nor topic 5; quiz 9 and topic 8 point at assignments 20 and 21
+        assignments = [assignment(5, TODAY_DUE), assignment(20, "2026-12-01T21:00:00Z", all_dates=[base_dates(due_at="2026-12-01T21:00:00Z")]),
+                       assignment(21, "2026-12-01T22:00:00Z", all_dates=[base_dates(due_at="2026-12-01T22:00:00Z")])]
+        quizzes = [{"id": 9, "assignment_id": 20}, {"id": 5, "assignment_id": None}]
+        topics = [{"id": 8, "assignment": {"id": 21}}, {"id": 5}]
+        modules = [module(1, [item("Quiz", 9)]), module(2, [item("Discussion", 8)]),
+                   module(3, [item("Quiz", 5)]), module(4, [item("Discussion", 5)])]
+        _, covering = self.prep(assignments, modules=modules, quizzes=quizzes, discussion_topics=topics)
+        self.assertEqual([m["position"] for m in covering["modules"]["items"]], [1, 2])
+        self.assertEqual(covering["modules"]["items"][0]["items"]["items"][0]["due_at"], "2026-12-01T21:00:00Z")
+
+    def test_without_a_base_entry_the_top_level_date_is_used_and_marked(self):
+        _, covering = self.prep([assignment(1, TODAY_DUE)], modules=[module(1, [item("Assignment", 1)])])
+        self.assertEqual(covering["modules"]["items"][0]["items"]["items"][0],
+                         {"title": "Item", "type": "Assignment", "published": True, "due_at": TODAY_DUE,
+                          "dates_may_be_section_dates": True})
+
+    def test_with_nothing_current_the_module_with_the_earliest_later_item_is_current(self):
+        modules = [module(1, [item("File", 1, content_details={"due_at": "2026-11-20T12:00:00Z"})]),        # past
+                   module(2, [item("File", 2, content_details={"due_at": "2026-12-09T12:00:00Z"})]),
+                   module(3, [item("File", 3, content_details={"due_at": "2026-12-08T12:00:00Z"})]),
+                   module(4, [item("File", 4, content_details={"due_at": "2026-12-08T12:00:00Z"})]),         # tie: lowest position
+                   module(5, [item("File", 5, content_details={"due_at": "2026-12-02T12:00:00Z"})], unlock_at="2026-12-05T00:00:00Z")]  # still locked
+        _, covering = self.prep(modules=modules)
+        self.assertEqual([m["position"] for m in covering["modules"]["items"]], [3])
+        _, none = self.prep(modules=[modules[0]])
+        self.assertEqual(none["modules"]["items"], [])
+
+    def test_more_than_three_current_modules_show_the_three_lowest_with_a_more_count(self):
+        modules = [module(n, unlock_at="2026-12-01T12:00:00Z") for n in (5, 4, 3, 2, 1)]
+        _, covering = self.prep(modules=modules)
+        self.assertEqual([m["position"] for m in covering["modules"]["items"]], [1, 2, 3])
+        self.assertEqual(covering["modules"]["more"], 2)
+
+    def test_a_module_over_100_items_is_listed_without_them(self):
+        big = module(1, unlock_at="2026-12-01T12:00:00Z", items_count=150)
+        del big["items"]
+        _, covering = self.prep(modules=[big])
+        self.assertEqual(covering["modules"]["items"][0]["items_not_listed"], True)
+        self.assertNotIn("items", covering["modules"]["items"][0])
+
+    def test_events_drop_hidden_parents_and_office_hours_send_instants_and_clean_the_text(self):
+        events = [{"title": "Lab", "start_at": "2026-12-01T14:00:00Z", "end_at": "2026-12-01T15:00:00Z", "all_day": False,
+                   "location_name": "Rm 4", "description": "<p>Bring &amp; read " + "x" * 400 + "</p>"},
+                  {"title": "Parent", "hidden": True, "start_at": "2026-12-01T14:00:00Z", "end_at": "2026-12-01T15:00:00Z"},
+                  {"title": "Slot", "appointment_group_id": 3, "start_at": "2026-12-01T14:00:00Z", "end_at": "2026-12-01T15:00:00Z"},
+                  {"title": "Slot2", "context_code": "appointment_group_4", "start_at": "2026-12-01T14:00:00Z", "end_at": "2026-12-01T15:00:00Z"},
+                  {"title": "Holiday", "all_day": True, "all_day_date": "2026-12-01", "start_at": "2026-12-01T05:00:00Z", "end_at": "2026-12-01T05:00:00Z"},
+                  {"title": "Tomorrow", "start_at": "2026-12-02T14:00:00Z", "end_at": "2026-12-02T15:00:00Z"}]
+        canvas, covering = self.prep(calendar_events=events)
+        rows = covering["events"]["items"]
+        self.assertEqual([r["title"] for r in rows], ["Lab", "Holiday"])
+        self.assertEqual(rows[0]["description"], ("Bring & read " + "x" * 400)[:300])
+        self.assertEqual(rows[1]["all_day_date"], "2026-12-01")
+        self.assertIn("start_date=2026-12-01T05:00:00Z&end_date=2026-12-02T04:59:59Z", canvas.reads("calendar_events")[0])
+
+    def test_the_syllabus_is_read_only_when_modules_and_events_are_both_empty(self):
+        canvas, covering = self.prep(syllabus="<p>Schedule</p>")
+        self.assertEqual(covering["syllabus_has_text"], True)
+        self.assertNotIn("Schedule", json.dumps(covering))
+        self.assertEqual(len(canvas.reads("syllabus_body")), 1)
+        canvas, _ = self.prep(modules=[module(1, unlock_at="2026-12-01T12:00:00Z")], syllabus="x")
+        self.assertEqual(canvas.reads("syllabus_body"), [])
+        _, covering = self.prep(syllabus=None)
+        self.assertEqual(covering["syllabus_has_text"], False)
+
+    def test_a_failed_read_keeps_the_rest_of_the_course(self):
+        failed = operations.OperationError("API Only guard failed: 404 quizzes tab hidden")
+        canvas, covering = self.prep(modules=failed, calendar_events=failed, quizzes=failed, discussion_topics=failed,
+                                     syllabus=failed)
+        self.assertEqual(covering["modules"], {"not_available": str(failed)})
+        self.assertEqual(covering["events"], {"not_available": str(failed)})
+        self.assertEqual(covering["syllabus_has_text"], {"not_available": "API Only guard failed: 404 quizzes tab hidden"})
+        course = canvas.run("today")["courses"][0]
+        self.assertIn("to_grade", course)
+        self.assertEqual(canvas.run("today")["courses_skipped"], [])
+
+
 class TestOutlookCost(unittest.TestCase):
     """The reviewer's course: 300 students, 40 assignments, one due every 3 days from 90 days ago,
     all with work waiting and a comment from every student."""
@@ -2524,12 +2655,12 @@ class TestOutlookCost(unittest.TestCase):
         return OutlookCanvas([teaching(12)], c12={"assignments": assignments, "enrollments": roster,
                                                   "students/submissions": subs})
 
-    def test_one_large_course_takes_20_guard_calls_or_fewer_for_either_period(self):
+    def test_one_large_course_takes_25_guard_calls_or_fewer_for_either_period(self):
         for period in ("today", "week"):
             canvas = self.canvas()
             result = canvas.run(period)
             self.assertEqual(result["courses_skipped"], [])
-            self.assertLessEqual(len(canvas.paths), 20, (period, len(canvas.paths)))
+            self.assertLessEqual(len(canvas.paths), 25, (period, len(canvas.paths)))
             self.assertTrue(all("grouped=1" in path for path in canvas.reads()))
             self.assertEqual(result["courses"][0]["to_grade_total"], 200)
             self.assertEqual(len(canvas.reads("enrollments")), 3)         # the roster is 300 students
@@ -2570,6 +2701,10 @@ class TestOutlookThroughTheRealGuard(GuardTestCase):
                 return FakeResponse(payload=[assignment(7, "2026-11-20T12:00:00Z", needs_grading_count=101)])
             if path.endswith("/enrollments"):
                 return FakeResponse(payload=roster)
+            if path.endswith(("/modules", "/quizzes", "/discussion_topics")) or path == "calendar_events":
+                return FakeResponse(payload=[])
+            if path == "courses/12":
+                return FakeResponse(payload={"id": 12, "syllabus_body": "<p>Week 1</p>"})
             self.assertIn("grouped=1", url)
             nxt = {} if second else {"Link": '<%s%s?%s&page=2>; rel="next"' % (
                 base, path, urllib.parse.urlsplit(url).query)}
@@ -2590,6 +2725,7 @@ class TestOutlookThroughTheRealGuard(GuardTestCase):
         self.assertEqual(result["courses"][0]["to_grade"]["items"][0]["needs_grading"], 101)
         self.assertEqual(result["courses"][0]["to_grade"]["items"][0]["oldest_waiting_since"], "2026-11-30T12:00:00Z")
         self.assertTrue(any("page=2" in url for url in seen))
+        self.assertEqual(result["courses"][0]["prep"]["covering"]["syllabus_has_text"], True)
         self.assertNotIn(secret, json.dumps(result))
 
 SPRING = term("2027-01-11T05:00:00Z", "2027-05-08T04:00:00Z")     # Jan 11 - May 8, New York

@@ -28,9 +28,16 @@ tool reads the first two and reports both when present, and points at the third.
    (ties: lowest position), among modules whose `unlock_at` is null or at or before now; otherwise
    none. When more than 3 are current, the 3 lowest by position, with `more`. Each reports `name`,
    `position`, `published`, `unlock_at`, and its items (title, type, published, due_at) capped at
-   15 with `more`. An item's due/unlock dates come from the assignments already read (base dates,
-   `all_dates`), matched by `content_id`, not from `content_details` (which shows a teacher the
-   latest section date); content_details is used only for items that are not assignments.
+   15 with `more`. An item's due/unlock dates come from the assignments already read, not from `content_details` (which
+   shows a teacher the latest section date). Items match assignments as follows: an Assignment item by
+   `content_id` = assignment id; a Quiz item through the quiz's `assignment_id` (quiz list); a Discussion
+   item through the topic's `assignment` / `assignment_id` (topic list). A Quiz or Discussion item's
+   `content_id` is never matched against assignment ids. The dates used are the assignment's `all_dates`
+   entry with `base: true`, not its top-level `due_at`/`unlock_at` (that read has no
+   `override_assignment_dates=false`, so for a teacher they are section-adjusted). With no base entry (or
+   no `all_dates`, because of `all_dates_count`) the top-level dates are used and the item is marked
+   `dates_may_be_section_dates: true`. An item with no assignment (a page, file, practice quiz, ungraded
+   topic) uses `content_details`.
 2. **Calendar events.** `calendar_events?type=event&context_codes[]=course_N&start_date=S&end_date=E&per_page=100`
    with BOTH bounds sent as UTC `Z` instants of the window computed with `day_start` (so the window
    is the instructor's, whatever the profile zone; overlap match). Drop rows with `hidden: true`
