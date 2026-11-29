@@ -1250,7 +1250,7 @@ params:
 - lock_at
 
 ### https://canvas.instructure.com/doc/api/modules.html
-fetched: 2026-11-29
+fetched: 2026-09-10
 endpoints:
 - GET /api/v1/courses/:course_id/modules
 - GET /api/v1/courses/:course_id/modules/:id

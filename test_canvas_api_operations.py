@@ -4989,6 +4989,7 @@ class TestAppointmentGroupSlotCap(unittest.TestCase):
         self.assertLess(calls.call_count, 3000)          # not the ~1.6 million edges the definition spells out
         self.assertLess(time.time() - started, 2)
 
+
 class TestAppointmentGroupFixRound2(unittest.TestCase):
     def test_the_exit_3_message_claims_only_what_this_run_sent_and_last_read(self):
         # someone else publishes between our write and our read: the message must not say unpublished
