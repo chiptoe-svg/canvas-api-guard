@@ -2051,7 +2051,7 @@ def ag_order(existing, removing, adds, zone):
     first = [item for item in removing
              if by_id[item]["reserved"] == 0 and any(clash(span(by_id[item]), new) for new in adds)]
     left = [row for row in existing if row["id"] not in first]
-    if not left:
+    if existing and not left:
         raise OperationError("this would remove every slot before the new ones are added, and Canvas deletes a "
                              "group when its last slot goes; add the new slots in one run, then remove the old ones in a second")
     for new in adds:
@@ -2063,7 +2063,7 @@ def ag_order(existing, removing, adds, zone):
                     "new one in a second" if row["id"] in removing else ", which stays"))
     if len(left) + len(adds) > AG_MAX_SLOTS:
         raise OperationError("a group is limited to %d slots; this edit would hold %d" % (AG_MAX_SLOTS, len(left) + len(adds)))
-    if not adds and len(removing) == len(existing):
+    if removing and not adds and len(removing) == len(existing):
         raise OperationError("this would remove every slot, and Canvas deletes a group when its last slot goes; to "
                              "delete the group, use the guard's delete with a cancel_reason")
     return first, [item for item in removing if item not in first]

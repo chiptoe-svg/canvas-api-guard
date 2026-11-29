@@ -3596,6 +3596,12 @@ class TestAppointmentGroupDryRun(unittest.TestCase):
                      "remove every slot before the new ones are added")
         self.refused(AGCanvas([ag_group()]), AG_EDIT(remove_slots=[9001, 9002]), "remove every slot")
 
+    def test_a_group_with_no_slots_can_be_edited_and_given_slots(self):
+        empty = AGCanvas([ag_group(slots=[])])
+        self.assertEqual(run_ag(empty, AG_EDIT(set={"title": "x"}))[0]["steps"][0]["verb"], "put")
+        plan, _ = run_ag(empty, AG_EDIT(add_slots=[{"date": "2027-01-12", "from": "10:00", "to": "10:15"}]))
+        self.assertEqual([row["change"] for row in plan["slots"]], ["add"])
+
     def test_the_digest_binds_the_definition_and_the_bookings_read_and_not_the_phase(self):
         canvas = AGCanvas([ag_group()])
         first, _ = run_ag(canvas, AG_EDIT(remove_slots=[9002]))
