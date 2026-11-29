@@ -1588,7 +1588,11 @@ def course_check(args):
 # course-copy: last term's course into an empty one, every date moved the way Canvas moves it.
 COPY_EMPTY = ("assignments", "quizzes", "discussion_topics", "pages", "modules")
 WEEKDAYS = set("0123456")      # Canvas's day numbers, 0 is Sunday
-SOURCE_ASSIGNMENTS = "courses/%s/assignments?include[]=all_dates&override_assignment_dates=false&per_page=100"
+SOURCE_ASSIGNMENTS = dict(CHECK_READS)["assignments"]    # the read course-check makes
+COPY_POLL, COPY_WAIT = 10, 15 * 60      # seconds
+LOOK = "Look under Settings > Import Course Content in course %s, and do not run this again"
+NOT_SHOWN = "not shown by this Canvas; the course-check below is the only check of the dates"
+NOT_SHIFTED = ("Couldn't adjust the due dates.", "Couldn't adjust dates on assignment ")   # source: #adjust_dates
 UNFINISHED = ("an import or copy into course %s has not finished (%s), and a copy now could land beside it; Canvas has "
               "no API to cancel an import, so if it has been stuck for a long time check it under Settings > Import "
               "Course Content, or ask Canvas support to clear it")
@@ -1721,14 +1725,6 @@ def course_copy(args):
     except Exception as err:   # GuardUncertain, a failed read, or anything unexpected: never a traceback
         raise GuardUncertain("copy %s into course %s was sent: %s. %s"
                              % (migration_id or "(no id)", args.course_id, err, LOOK % args.course_id))
-
-
-LOOK = "Look under Settings > Import Course Content in course %s, and do not run this again"
-NOT_SHOWN = "not shown by this Canvas; the course-check below is the only check of the dates"
-NOT_SHIFTED = ("Couldn't adjust the due dates.", "Couldn't adjust dates on assignment ")   # source: #adjust_dates
-
-
-COPY_POLL, COPY_WAIT = 10, 15 * 60      # seconds
 
 
 def watch_progress(path):
