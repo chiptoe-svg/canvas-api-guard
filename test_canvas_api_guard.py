@@ -2734,7 +2734,7 @@ def rule_lists(rules_path):
 # means a new subcommand or operation defaults to prompt with no list here to update, and a
 # rules-file edit that promotes anything else is caught both offline (TestRulesCoverage) and by
 # the real Codex matrix (TestCodexRules).
-ALLOWED_WITHOUT_PROMPT = ["get", "draft", "student-attention", "class-outlook"]
+ALLOWED_WITHOUT_PROMPT = ["get", "draft", "student-attention", "class-outlook", "course-check"]
 
 
 class TestCodexRules(unittest.TestCase):

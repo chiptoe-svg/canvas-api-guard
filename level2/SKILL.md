@@ -9,7 +9,7 @@ description: Use named Canvas Specialized Functions for rubric creation and rubr
 token and opens no network connection. Every Canvas request it makes goes through the
 root-owned API Only guard, with the same host pinning, approval, and audit record.
 
-There are eight operations, and each one exists because it computes something across several
+There are ten operations, and each one exists because it computes something across several
 Canvas calls or validates structured input. **Anything else - any documented Canvas endpoint,
 any one-off read, any write these do not cover - belongs to the `canvas-api-guard` skill, which
 can do all of it.** A missing named operation is never a reason to decline a Canvas task.
@@ -21,6 +21,7 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
 /usr/local/libexec/canvas_api_operations.py student-attention --course-id 123 --limit 20
 /usr/local/libexec/canvas_api_operations.py class-outlook --period today --all-current
 /usr/local/libexec/canvas_api_operations.py class-outlook --period week --course-id 123 --course-id 456
+/usr/local/libexec/canvas_api_operations.py course-check --course-id 123 --term-start 2027-01-11 --term-end 2027-05-07
 ```
 
 - `student-attention` joins Canvas’s analytics summaries with a name lookup for only the
@@ -44,6 +45,16 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
   students only when the instructor asked who to contact; otherwise give counts. `activity: not
   available` means Canvas did not report last activity: never say a student is inactive then. In a
   course that does report it, "no recorded course activity" means Canvas has none for that student.
+- `course-check` is the answer to "are my dates right for this term", before a term starts or
+  after a copy. It reads assignments (with their section and student dates), quizzes,
+  discussions, announcements, calendar events, modules and pages, and lists each date outside
+  the term, each item that opens after or closes before it is due, and unpublished work due in
+  the first two weeks. By default the term is the course's term dates (its own dates when the
+  course restricts enrollment to them; the result names them); `--term-start` and
+  `--term-end` (both, in the instructor's time zone, whole days) override it. Report `counts`,
+  then `problems` (say when `more` is not 0), and always say what `not_checked` lists: dates
+  typed into text, New Quizzes and LTI tool dates, file dates and quiz answer-visibility dates
+  are not checked. A graded quiz is listed once, as its assignment.
 
 ## Reading student work (a local copy is made)
 
@@ -92,6 +103,7 @@ which is enough for OCR and reading handwriting. Otherwise render once per page 
 /usr/local/libexec/canvas_api_operations.py grade-with-rubric --course-id 123 --assignment-id 20 --definition grades.json --dry-run
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --dry-run
 /usr/local/libexec/canvas_api_operations.py run-plan --course-id 123 --definition plan.json --dry-run
+/usr/local/libexec/canvas_api_operations.py course-copy --course-id 124 --definition copy.json --dry-run
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --expect-plan DIGEST --yes
 ```
 
@@ -160,6 +172,29 @@ names the dry run the instructor read, and nothing else.
   delta, negative ones included, and the instructor approves that table. Up to 100 attempts
   that would change, refused whole above that; the answer key is written and read back first,
   then each attempt is its own audited write, read back at its own attempt number.
+- `course-copy` copies last term's course into a new, empty one and moves every date the way
+  Canvas does. The definition is `{"source_course_id": N, "old_start": "2026-01-12", "old_end":
+  "2026-05-08", "new_start": "2026-08-19", "new_end": "2026-12-11"}`, plus optional
+  `day_substitutions` and `into_nonempty`. Take the old dates from the old term's first and last
+  days and the new ones from the new term's; all four are required, because without them Canvas
+  silently shifts nothing. Dates are scaled to the new term's length and keep their weekday and
+  local time, in the instructor's time zone (named in the dry run); `{"1": 2}` moves Monday
+  items to Tuesday (0 is Sunday). A target that already has content is refused unless
+  `into_nonempty` is true: a copy adds and never replaces, so it can duplicate. **Always tell
+  the instructor what `not_copied_overrides` lists:** Canvas does not copy section or student
+  due dates, so those assignments arrive with only their "Everyone" dates and the rest must be
+  re-created. When it carries a `warning` (`overrides_unknown` above 0, typical of a concluded
+  source course), say it: override information is not visible from the source course, so the
+  instructor checks each assignment's Assign To before the term. Show the `samples` so they can
+  check the shift. Any import or copy still under way into the target is refused, and so is a target an
+  earlier copy completed into, unless `into_nonempty`. `--yes` sends one copy, waits up to 15
+  minutes, and ends with `course_check` on the new term: exit 0 means Canvas completed the copy
+  and did not report its dates unshifted; the `problems` and `issues` warnings it lists are the
+  instructor's to fix. If Canvas reports the dates were not shifted, that is exit 3. Exit 3 means
+  the copy was sent: never run it again; the message names the copy and says to look under
+  Settings > Import Course Content. If it says the copy is still running, run `course-check`
+  once Canvas shows it finished. On a Canvas not set to English an unshifted-dates warning may
+  not be recognised, but `course_check` still lists the dates.
 
 Put the requested content in one reviewed local JSON definition file; it is data, never code.
 Show the instructor the exact dry-run plan. Only after they approve it, rerun that same command

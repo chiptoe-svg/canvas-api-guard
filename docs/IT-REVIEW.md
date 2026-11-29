@@ -386,8 +386,8 @@ for every write verb and for `download-submission-file`, which copies student wo
 Specialized Functions are optional rather than a replacement for API Only. Their installed
 program contains no token logic and no HTTP client; it invokes only the installed API Only guard,
 so every underlying Canvas request keeps API Only's host pinning and audit. The read
-operations are `student-attention`, an activity signal, not verified attendance, and
-`class-outlook`. `class-outlook` only calls the guard's `get`, and reads the instructor's
+operations are `student-attention`, an activity signal, not verified attendance, `class-outlook`
+and `course-check`. `class-outlook` only calls the guard's `get`, and reads the instructor's
 courses, assignments, the active student roster (names, current score, last activity),
 submission states, grades and times, and submission comments, plus the instructor's
 unread-message count. Every submissions read asks Canvas to leave out each submission's text
@@ -396,6 +396,9 @@ work does not pass through. Comment text does pass through the guard to the prog
 outputs only each comment's author and time, never the text. If a Canvas deployment ignored
 that parameter, those fields would reach the program but still never the output. It writes
 nothing.
+`course-check` also only calls `get`: it reads one course's assignments, quizzes, discussions,
+announcements, calendar events, modules and pages and reports their dates against the term; it
+reads no student data and writes nothing.
 
 It also provides named rubric, rubric-grading, and submission-review workflows. Each accepts
 only an allowlisted JSON definition, resolves the live Canvas target before acting, requires a
@@ -412,7 +415,15 @@ automatic-posting assignment to manual posting so nothing it writes is visible t
 whose submission is not already posted (the dry run reports each submission's `posted_at`),
 and releasing grades is the instructor's own Post grades click in Canvas, never a request from
 this program; batches are capped at 50 students and are individually audited
-and read back rather than sent through an opaque asynchronous bulk endpoint. Codex rules prompt
+and read back rather than sent through an opaque asynchronous bulk endpoint. `course-copy` is the
+one exception to that last rule, because a course copy has no other API: one guard `post` creates
+a Canvas content migration into an empty course with no import or copy still under way (refused otherwise,
+unless the definition allows a non-empty course), proved by its `migration_type`; the operation
+then reads back the source and date options Canvas stored, watches the migration for up to 15
+minutes, and checks the copied dates. A failure, an error issue, a mismatch or a time-out after
+the post is exit 3. The date options are proved where Canvas shows them (`audit_info`); when Canvas
+does not show them the run can still exit 0, and its output says `date_shift_options: "not shown by
+this Canvas; the course-check below is the only check of the dates"`. Codex rules prompt
 for each Specialized Functions write and for each of the two operations that download student
 work. An API Only exit status of 3 - a write that was sent and could not be verified -
 propagates out of these operations unchanged and is never retried.

@@ -1365,3 +1365,46 @@ params:
 - type
 - internal
 - external
+
+### https://canvas.instructure.com/doc/api/content_migrations.html
+fetched: 2026-11-29
+endpoints:
+- POST /api/v1/courses/:course_id/content_migrations
+- GET /api/v1/courses/:course_id/content_migrations
+- GET /api/v1/courses/:course_id/content_migrations/:id
+- GET /api/v1/courses/:course_id/content_migrations/:content_migration_id/migration_issues
+params:
+- migration_type
+- course_copy_importer
+- settings[source_course_id]
+- date_shift_options[shift_dates]
+- date_shift_options[old_start_date]
+- date_shift_options[old_end_date]
+- date_shift_options[new_start_date]
+- date_shift_options[new_end_date]
+- date_shift_options[day_substitutions][X]
+- selective_import
+- progress_url
+- migration_issues_url
+- waiting_for_select
+- issue_type
+
+### https://canvas.instructure.com/doc/api/calendar_events.html
+fetched: 2026-11-29
+endpoints:
+- GET /api/v1/calendar_events
+params:
+- context_codes[]
+- all_events
+- start_at
+- end_at
+
+### https://canvas.instructure.com/doc/api/assignments.html
+fetched: 2026-11-29
+endpoints:
+- GET /api/v1/courses/:course_id/assignments
+params:
+- all_dates
+- has_overrides
+- published
+- override_assignment_dates

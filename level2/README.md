@@ -19,14 +19,16 @@ those, with the Canvas documentation, and does them as well.
 | --- | --- |
 | `student-attention` | joins analytics summaries with a name lookup for only the flagged students; transparent signals, not a risk score or a roster dump |
 | `class-outlook` | one read-only report across the instructor's chosen courses: today's to-do (grading waiting, what is due, what to fix before it is due, late work, student comments) or last week's wrap-up and this week ahead, in the instructor's own time zone |
+| `course-check` | reads seven kinds of course object and checks every date against the term: outside it, out of order (opens after due, closes before due), or due unpublished in the first two weeks; lists what it cannot check |
 | `prepare-submission-review` | resolves one submission, deduplicates files across attempts, downloads each through API Only, reports provenance and SHA-256 |
 | `download-assignment-submissions` | the same across one assignment, up to 500 files and 5 GiB (500 MiB per file), with file/student/attempt provenance and no submission text |
 | `run-plan` | an ordered list of writes shown as one dry run and approved once; each step is its own audited, read-back write; a post may capture a field of what it created for later steps' `{name}` placeholders; stops at the first uncertain result and reports which steps ran; up to 50 steps |
 | `create-rubric` | converts a flat criteria list into Canvas's indexed shape and reads every criterion back; with `--assignment-id`, the same write attaches it to that assignment with "use this rubric for grading" off, proven by reading the assignment back |
 | `grade-with-rubric` | reads the live rubric, rejects criterion IDs absent from it, switches an automatic-posting assignment to manual posting through the guard's `post-policy` verb, hides any grade a student in the run can already see (`hide-grades`), then writes each student's criteria and comments - and the stated grade, when the entry carries one - as an individually audited write the guard proves criterion by criterion; up to 50 students; then switches the assignment back to automatic, which posts nothing held; releasing the grades is the instructor's Post grades click, never the tool's |
+| `course-copy` | checks all four term dates and an empty target before the one write Canvas would otherwise run with silent defaults, lists the source's section and student due dates a copy drops, previews shifted dates with Canvas's own formula, then watches the copy finish, reads its issues and runs `course-check` on the new term |
 | `regrade-quiz-question` | rewrites a classic quiz question's answer key and rescores every completed attempt of that question: one write for the key, then one audited, individually read-back write per attempt, with the attempt's score read at ?attempt=N because the assignment submission's history lags it; the digest also covers the answer key as written |
 
-The read operation is open; the two download operations and every write require the same Codex
+The read operations are open; the two download operations and every write require the same Codex
 prompt, dry-run, explicit approval, and API Only read-back evidence. Every write that takes a
 `--definition` prints a `plan_digest` in its dry run, and `--yes` needs it as `--expect-plan
 DIGEST`: the approval names the dry run, and a changed definition or Canvas is refused with
