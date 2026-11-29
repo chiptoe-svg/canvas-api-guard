@@ -1135,6 +1135,15 @@ def local_zone(profile_name, course_name):
     return datetime.timezone.utc, "UTC (no usable time zone was found)"
 
 
+def instructor_zone(course_zone):
+    """local_zone, from the instructor's Canvas profile (a profile read failure is no zone)."""
+    try:
+        profile = (guard_get("users/self/profile").get("object") or {}).get("time_zone")
+    except OperationError:
+        profile = None
+    return local_zone(profile, course_zone)
+
+
 def day_start(zone, now, offset):
     """Local midnight `offset` days from today, as an aware datetime."""
     day = now.astimezone(zone).date() + datetime.timedelta(days=offset)
@@ -1362,11 +1371,7 @@ def outlook_course(course, zone, now, period):
 def class_outlook(args):
     now = utcnow()
     chosen, skipped = outlook_courses(args, now)
-    try:
-        profile_zone = (guard_get("users/self/profile").get("object") or {}).get("time_zone")
-    except OperationError:
-        profile_zone = None
-    zone, source = local_zone(profile_zone, next((c.get("time_zone") for c in chosen if c.get("time_zone")), None))
+    zone, source = instructor_zone(next((c.get("time_zone") for c in chosen if c.get("time_zone")), None))
     courses = []
     for course in chosen:
         try:
@@ -1501,14 +1506,6 @@ NOT_CHECKED = ["dates typed into page, assignment, announcement and syllabus tex
                "quiz show_correct_answers_at and hide_correct_answers_at, which a copy also shifts"]
 
 
-def instructor_zone(course):
-    try:
-        profile = (guard_get("users/self/profile").get("object") or {}).get("time_zone")
-    except OperationError:
-        profile = None
-    return local_zone(profile, course.get("time_zone"))
-
-
 def local_day(value, label):
     try:
         return datetime.date.fromisoformat(value)
@@ -1582,7 +1579,7 @@ def check_course(course_id, bounds):
 
 def course_check(args):
     course = guard_get("courses/%s?include[]=term" % args.course_id).get("object") or {}
-    zone, source = instructor_zone(course)
+    zone, source = instructor_zone(course.get("time_zone"))
     bounds = term_bounds(course, zone, args.term_start, args.term_end)
     return dict(check_course(args.course_id, bounds), operation="course-check", course_id=args.course_id,
                 name=course.get("name"), time_zone={"name": str(zone), "source": source})
@@ -1663,7 +1660,7 @@ def copy_plan(args):
     source_id, dates, subs, into = copy_definition(definition_file(args.definition), args.course_id)
     target = guard_get("courses/%s?include[]=term" % args.course_id).get("object") or {}
     source = guard_get("courses/%s?include[]=term" % source_id).get("object") or {}
-    zone, zone_source = instructor_zone(target)
+    zone, zone_source = instructor_zone(target.get("time_zone"))
     if not isinstance(zone, zoneinfo.ZoneInfo):
         raise OperationError("no usable time zone in your Canvas profile or the course; set your profile's "
                              "time zone first, because Canvas decides each copied date's day in it")
