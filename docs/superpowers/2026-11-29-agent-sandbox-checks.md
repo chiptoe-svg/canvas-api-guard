@@ -53,7 +53,8 @@ check numbers it covers.
 
 1. Ask Chip for the Spring 2027 holidays (from Clemson's academic calendar) and the class meeting
    days and times, old and new. Optionally read `courses/307846/blackout_dates` to suggest some.
-2. Dry run `course-reschedule --course-id 307846`. The course is unpublished, so `notifications`
+2. Dry run `course-reschedule --course-id 307846 --term-start 2027-01-06 --term-end 2027-04-30` (Canvas holds
+   no dates for this course; use Chip's spring term days). The course is unpublished, so `notifications`
    must say nobody is notified. Show Chip `moves` and every `flagged` reason. On approval, `--yes`.
 3. Check:
    - moved assignments read back their new base dates;

@@ -3719,8 +3719,9 @@ def reschedule_canvas(assignments=(), quizzes=(), topics=(), modules=(), workflo
     return CheckCanvas({"12": {"id": 12, "name": "Bio 102", "term": SPRING, "workflow_state": workflow_state}}, **rows)
 
 
-def run_reschedule(canvas, definition=RESCHEDULE, yes=False, expect=None, now=BEFORE_TERM, write=None):
-    args = mock.Mock(course_id="12", definition="r.json", dry_run=not yes, yes=yes, expect_plan=expect)
+def run_reschedule(canvas, definition=RESCHEDULE, yes=False, expect=None, now=BEFORE_TERM, write=None, term=(None, None)):
+    args = mock.Mock(course_id="12", definition="r.json", dry_run=not yes, yes=yes, expect_plan=expect,
+                     term_start=term[0], term_end=term[1])
     with mock.patch.object(operations, "definition_file", return_value=copy.deepcopy(definition)), \
             mock.patch.object(operations, "guard_get", side_effect=canvas), \
             mock.patch.object(operations, "guard_write", side_effect=write or (lambda *a, **k: {"verification": "passed"})) as sent, \
@@ -3797,15 +3798,43 @@ class TestCourseRescheduleDefinition(unittest.TestCase):
             run_reschedule(canvas)
         self.assertIn("has no term or course dates", str(caught.exception))
 
-    def test_the_no_dates_refusal_does_not_advise_flags_course_reschedule_does_not_take(self):
+    def test_the_no_dates_refusal_names_both_ways_out(self):
         canvas = reschedule_canvas()
         canvas.courses["12"] = {"id": 12, "name": "Bio 102", "workflow_state": "available"}
         with self.assertRaises(operations.OperationError) as caught:
             run_reschedule(canvas)
         text_ = str(caught.exception)
-        self.assertNotIn("--term-start", text_)
+        self.assertIn("--term-start", text_)
         self.assertIn("Course Settings", text_)
-        self.assertIn("dry run again", text_)
+
+    def test_term_flags_plan_a_course_canvas_gives_no_dates(self):
+        """Clemson's terms carry no start_at and its course dates are not teacher-editable, so the
+        instructor names the term; the bounds are shown and bound into the digest."""
+        canvas = reschedule_canvas()
+        dated = plan_for(canvas)
+        canvas.courses["12"] = {"id": 12, "name": "Bio 102", "workflow_state": "available"}
+        plan = run_reschedule(canvas, term=("2027-01-11", "2027-05-14"))[0]
+        self.assertEqual(plan["term"]["start"][:10], "2027-01-11")
+        self.assertEqual(plan["term"]["end"][:10], "2027-05-14")
+        self.assertIn("term", dated)
+
+    def test_the_term_flags_are_bound_into_the_digest(self):
+        canvas = reschedule_canvas()
+        canvas.courses["12"] = {"id": 12, "name": "Bio 102", "workflow_state": "available"}
+        one = run_reschedule(canvas, term=("2027-01-11", "2027-05-14"))[0]["plan_digest"]
+        two = run_reschedule(canvas, term=("2027-01-11", "2027-05-21"))[0]["plan_digest"]
+        self.assertNotEqual(one, two)
+
+    def test_one_term_flag_alone_is_refused(self):
+        canvas = reschedule_canvas()
+        with self.assertRaises(operations.OperationError) as caught:
+            run_reschedule(canvas, term=("2027-01-11", None))
+        self.assertIn("both --term-start and --term-end", str(caught.exception))
+
+    def test_course_reschedule_takes_the_term_flags(self):
+        args = operations.parser().parse_args(["course-reschedule", "--course-id", "12", "--definition", "r.json",
+                                               "--term-start", "2027-01-11", "--term-end", "2027-05-14", "--dry-run"])
+        self.assertEqual((args.term_start, args.term_end), ("2027-01-11", "2027-05-14"))
 
     def test_a_course_with_no_usable_zone_is_refused(self):
         canvas = reschedule_canvas()
@@ -4089,7 +4118,7 @@ class TestCourseRescheduleWrites(unittest.TestCase):
         sent.assert_not_called()
         self.assertIsNone(result)
         self.assertEqual(sorted(plan), sorted([
-            "operation", "phase", "course_id", "time_zone", "meetings", "from_time", "holidays", "moves", "flagged",
+            "operation", "phase", "course_id", "time_zone", "term", "meetings", "from_time", "holidays", "moves", "flagged",
             "notes", "notifications", "counts", "steps", "plan_digest"]))
         self.assertEqual(plan["counts"], {"objects": 1, "dates": 1, "flagged": 0})
         self.assertEqual(plan["time_zone"]["name"], "America/New_York")

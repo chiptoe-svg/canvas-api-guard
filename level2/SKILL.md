@@ -207,8 +207,9 @@ nothing: fix the request and propose a new dry run.
   student dates, checkpoints, blueprint, closed grading periods, a topic closed for comments, a date
   on a holiday alone); a
   published course in term emails students a due-date-changed notice for each moved published
-  assignment. Announcements and calendar events are not changed or checked (`notes`). A course with
-  course pacing is refused. At most 200 objects a run; split by holidays. After `--yes` read
+  assignment. Announcements and calendar events are not changed or checked (`notes`). When Canvas holds
+  no term or course dates (common: a term with no start date), pass the term's first and last days as
+  `--term-start` and `--term-end`. A course with course pacing is refused. At most 200 objects a run; split by holidays. After `--yes` read
   `course_check` ("check not run" is not a failed reschedule). Exit 3 means some PUTs were sent:
   read the objects back and ask; never run it again.
 - `appointment-group` creates, duplicates or edits a Scheduler group (office hours, presentation

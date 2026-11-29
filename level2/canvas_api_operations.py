@@ -2634,8 +2634,8 @@ def reschedule_plan(args):
     zone, source = instructor_zone(course.get("time_zone"))
     if not isinstance(zone, zoneinfo.ZoneInfo):
         raise OperationError("no usable time zone in your Canvas profile or the course; set your profile's time zone first")
-    bounds = term_bounds(course, zone, None, None, "set the course's start and end dates in Course Settings "
-                         "(or its term's), then run the dry run again")
+    bounds = term_bounds(course, zone, args.term_start, args.term_end,
+                         "pass --term-start YYYY-MM-DD --term-end YYYY-MM-DD, or set the course's dates in Course Settings")
     now = utcnow()
     reads = dict(CHECK_READS)
     assignments, quizzes = all_items(RESCHEDULE_ASSIGNMENTS % args.course_id), all_items(reads["quizzes"] % args.course_id)
@@ -2694,7 +2694,8 @@ def reschedule_plan(args):
     else:
         notifications = "course published but not in term: Canvas sends no due-date notices"
     document = {"operation": "course-reschedule", "phase": operation_phase(args), "course_id": args.course_id,
-                "time_zone": {"name": str(zone), "source": source}, "meetings": definition["meetings"],
+                "time_zone": {"name": str(zone), "source": source},
+                "term": {"start": bounds[0].isoformat(), "end": bounds[1].isoformat()}, "meetings": definition["meetings"],
                 "from_time": definition.get("from_time"), "holidays": definition.get("holidays", []),
                 "moves": moves, "flagged": flagged, "notes": notes, "notifications": notifications,
                 "counts": {"objects": len(steps), "dates": len(moves), "flagged": len(flagged)}, "steps": steps}
@@ -2770,7 +2771,9 @@ def parser():
     check.add_argument("--term-start", metavar="YYYY-MM-DD", help="default: the course's term dates")
     check.add_argument("--term-end", metavar="YYYY-MM-DD")
     subs.add_parser("course-copy", parents=[write])
-    subs.add_parser("course-reschedule", parents=[write])
+    reschedule = subs.add_parser("course-reschedule", parents=[write])
+    reschedule.add_argument("--term-start", metavar="YYYY-MM-DD", help="default: the course's term dates")
+    reschedule.add_argument("--term-end", metavar="YYYY-MM-DD")
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     subs.add_parser("appointment-group", parents=[write])
