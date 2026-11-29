@@ -1472,6 +1472,43 @@ def discuss(assignments, subs, topics, current, first, now, day0, day2):
     return {"assignments": cap(sorted(closed, key=lambda row: row["due_at"]), 10), "topics": cap(live, 10)}
 
 
+def introduced(assignments, quizzes, topics, modules, current, first, last, soon):
+    """What students first get this week, never by created_at (a copy resets it): its own unlock_at (a
+    topic's delayed_post_at) in the week, else a module unlocking in the week holds it, else (no unlock_at at
+    all) it is first due before `soon` and sits in a current module. A graded topic or quiz is its assignment."""
+    keys = lambda mods: {(i.get("type"), str(i.get("content_id"))) for m in mods for i in m.get("items") or []}
+    unlocking = keys(m for m in modules if first <= (instant(m.get("unlock_at")) or soon) < last)
+    held = keys(current)
+    inside = lambda when: instant(when) is not None and first <= instant(when) < last
+    items = [("new_quiz" if a.get("is_quiz_lti_assignment") else "assignment", a.get("name"), "Assignment", a, a.get("all_dates") or [a])
+             for a in assignments] + \
+            [("quiz", q.get("title"), "Quiz", q, q.get("all_dates") or [q]) for q in quizzes
+             if q.get("published") and not q.get("assignment_id")] + \
+            [("discussion", t.get("title"), "Discussion", t, [{"unlock_at": t.get("delayed_post_at")}])
+             for t in topics if t.get("published") and not (t.get("assignment_id") or t.get("assignment"))]
+    rows = []
+    for kind, name, module_kind, obj, entries in items:
+        key, hits = (module_kind, str(obj.get("id"))), [d for d in entries if instant(d.get("due_at")) and first <= instant(d["due_at"]) < soon]
+        how = ("unlock_at" if any(inside(d.get("unlock_at")) for d in entries) else "module" if key in unlocking else
+               "due_date_guess" if hits and key in held and not any(d.get("unlock_at") for d in entries) else None)
+        if how:
+            rows.append({"name": name, "kind": kind, "due_at": (hits or entries)[0].get("due_at"),
+                         "points_possible": obj.get("points_possible"), "how_known": how})
+    return rows
+
+
+def class_trends(assignments, subs, first, last):
+    """The last 6 counted assignments due in [first, last), in due order: how many of the students it is
+    assigned to (the rows Canvas returned, excused excluded) submitted, and the mean score."""
+    closed = [(hits, a) for a in assignments if counted(a) for hits in [due_in(a, first, last)] if hits]
+    rows = []
+    for hits, a in sorted(closed, key=lambda pair: instant(pair[0][0]["due_at"]))[-6:]:
+        mine = [s for s in subs.get(a["id"], []) if not s.get("excused")]
+        rows.append({"name": a.get("name"), "due_at": hits[0]["due_at"], "mean_score_percent": mean_percent(a, mine),
+                     "submitted_percent": round(100 * sum(1 for s in mine if s.get("submitted_at")) / len(mine), 1) if mine else None})
+    return rows
+
+
 def outlook_course(course, zone, now, period):
     course_id = course["id"]
     everything = all_items("courses/%s/assignments?include[]=all_dates&per_page=100" % course_id)
@@ -1523,7 +1560,14 @@ def outlook_course(course, zone, now, period):
             closed_last_week=cap(sorted(closed, key=lambda row: row["due_at"]), 15),
             students_to_contact=cap(students_to_contact(students, [s for a in window for s in of(a)], now), 15),
             activity="available" if any(e.get("last_activity_at") for e in students.values()) else "not available",
-            this_week={"due": cap(sorted(ahead, key=lambda row: row["due_at"]), 10), "to_grade": cap(grading, 10)})
+            this_week={"due": cap(sorted(ahead, key=lambda row: row["due_at"]), 10), "to_grade": cap(grading, 10)},
+            covering_this_week=covering,
+            tests_coming={"not_available": reads["quizzes"][1]} if reads["quizzes"][1] else cap(
+                [row for row, _ in tests_coming(everything, reads["quizzes"][0], day(0), day(21))], 10),
+            introduced_this_week=not_checked(cap(introduced(
+                assignments, reads["quizzes"][0], reads["topics"][0], reads["modules"][0], current, day(0), day(7), day(21)), 15),
+                reads, ("modules", "quizzes", "topics")),
+            class_trends=class_trends(window, subs, day(-WINDOW), day(0)))
     else:
         result["to_grade"] = cap(grading, 10)
         quizzes, bad_quizzes = reads["quizzes"]

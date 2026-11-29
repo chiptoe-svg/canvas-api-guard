@@ -2724,6 +2724,81 @@ class TestOutlookPrep(unittest.TestCase):
         self.assertIn("assignments", prep["discuss"])
 
 
+class TestOutlookWeekPrep(unittest.TestCase):
+    def week(self, assignments=(), submissions=(), roster=ROSTER, **course):
+        data = {"assignments": list(assignments), "enrollments": roster, "students/submissions": list(submissions)}
+        data.update(course)
+        return OutlookCanvas([teaching(12)], c12=data).run("week")["courses"][0]
+
+    def test_the_week_carries_the_new_sections(self):
+        course = self.week()
+        for key in ("covering_this_week", "tests_coming", "introduced_this_week", "class_trends"):
+            self.assertIn(key, course)
+
+    def test_covering_this_week_spans_seven_days(self):
+        events = [{"title": "Fri lab", "start_at": "2026-12-04T15:00:00Z", "end_at": "2026-12-04T16:00:00Z"},
+                  {"title": "Next week", "start_at": "2026-12-09T15:00:00Z", "end_at": "2026-12-09T16:00:00Z"}]
+        modules = [module(1, [item("File", 1, content_details={"due_at": "2026-12-07T12:00:00Z"})])]
+        covering = self.week(calendar_events=events, modules=modules)["covering_this_week"]
+        self.assertEqual([e["title"] for e in covering["events"]["items"]], ["Fri lab"])
+        self.assertEqual([m["position"] for m in covering["modules"]["items"]], [1])
+
+    def test_tests_coming_looks_21_days_ahead(self):
+        rows = self.week([assignment(1, "2026-12-20T20:00:00Z", name="Exam A"),
+                          assignment(2, "2026-12-23T20:00:00Z", name="Exam B")])["tests_coming"]["items"]
+        self.assertEqual([r["name"] for r in rows], ["Exam A"])
+
+    def test_introduced_this_week_says_how_it_is_known_and_never_uses_created_at(self):
+        assignments = [
+            assignment(1, "2026-12-12T20:00:00Z", name="Own unlock", unlock_at="2026-12-03T12:00:00Z",
+                       all_dates=[base_dates(due_at="2026-12-12T20:00:00Z", unlock_at="2026-12-03T12:00:00Z")]),
+            assignment(2, "2026-12-30T20:00:00Z", name="In unlocking module"),
+            assignment(3, "2026-12-05T20:00:00Z", name="Guess", all_dates=[base_dates(due_at="2026-12-05T20:00:00Z")]),
+            assignment(4, "2026-12-10T20:00:00Z", name="Due but in no module"),
+            assignment(5, "2026-12-30T20:00:00Z", name="Only created", created_at="2026-12-02T12:00:00Z"),
+            assignment(6, "2026-12-30T20:00:00Z", name="Unlocks later", unlock_at="2026-12-20T12:00:00Z",
+                       all_dates=[base_dates(due_at="2026-12-30T20:00:00Z", unlock_at="2026-12-20T12:00:00Z")]),
+            assignment(7, "2026-12-05T20:00:00Z", name="Unpublished", published=False, unlock_at="2026-12-03T12:00:00Z",
+                       all_dates=[base_dates(unlock_at="2026-12-03T12:00:00Z")]),
+            assignment(8, "2026-12-30T20:00:00Z", name="New Quiz", is_quiz_lti_assignment=True, unlock_at="2026-12-04T12:00:00Z",
+                       all_dates=[base_dates(unlock_at="2026-12-04T12:00:00Z")])]
+        quizzes = [quiz(30, "2026-12-09T20:00:00Z", quiz_type="practice_quiz", unlock_at="2026-12-02T12:00:00Z"),
+                   quiz(31, "2026-12-09T20:00:00Z", assignment_id=8, unlock_at="2026-12-02T12:00:00Z")]
+        topics = [{"id": 40, "title": "Opens Wed", "published": True, "delayed_post_at": "2026-12-02T12:00:00Z"},
+                  {"id": 41, "title": "Graded", "published": True, "delayed_post_at": "2026-12-02T12:00:00Z", "assignment_id": 3}]
+        modules = [module(1, [item("Assignment", 2)], unlock_at="2026-12-04T05:00:00Z"),
+                   module(2, [item("Assignment", 3)])]
+        rows = self.week(assignments, quizzes=quizzes, discussion_topics=topics, modules=modules)["introduced_this_week"]["items"]
+        self.assertEqual({(r["name"], r["kind"], r["how_known"]) for r in rows}, {
+            ("Own unlock", "assignment", "unlock_at"), ("In unlocking module", "assignment", "module"),
+            ("Guess", "assignment", "due_date_guess"), ("New Quiz", "new_quiz", "unlock_at"),
+            ("Quiz 30", "quiz", "unlock_at"), ("Opens Wed", "discussion", "unlock_at")})
+        self.assertEqual(next(r for r in rows if r["name"] == "Own unlock")["points_possible"], 10)
+
+    def test_class_trends_gives_the_last_six_counted_assignments_with_percentages(self):
+        assignments = [assignment(n, "2026-11-%02dT20:00:00Z" % (n + 3), name="Work %d" % n) for n in range(1, 9)]
+        assignments[4]["submission_types"] = ["on_paper"]
+        assignments.append(assignment(9, "2026-10-01T20:00:00Z", name="Too old"))
+        subs = [entry(ANA, 8, workflow_state="graded", submitted_at="2026-11-11T10:00:00Z", score=5),
+                entry(BEN, 8, workflow_state="submitted", submitted_at="2026-11-11T11:00:00Z", score=None),
+                entry(103, 8, excused=True, workflow_state="graded", score=0),
+                entry(104, 8),
+                entry(ANA, 7), entry(ANA, 5, submitted_at="2026-11-09T10:00:00Z")]
+        roster = ROSTER + [student(103, "C"), student(104, "D")]
+        rows = self.week(assignments, subs, roster)["class_trends"]
+        self.assertEqual([r["name"] for r in rows], ["Work %d" % n for n in (2, 3, 4, 6, 7, 8)])
+        self.assertEqual({k: rows[-1][k] for k in ("submitted_percent", "mean_score_percent")}, {"submitted_percent": 66.7, "mean_score_percent": 50.0})
+        self.assertEqual({k: rows[-2][k] for k in ("submitted_percent", "mean_score_percent")}, {"submitted_percent": 0.0, "mean_score_percent": None})
+        self.assertIsNone(rows[0]["submitted_percent"])
+
+    def test_a_failed_week_read_is_named_and_keeps_the_course(self):
+        failed = operations.OperationError("403 hidden")
+        course = self.week(modules=failed, quizzes=failed, discussion_topics=failed)
+        self.assertEqual(course["tests_coming"], {"not_available": "403 hidden"})
+        self.assertEqual(course["introduced_this_week"]["not_checked"], ["modules", "quizzes", "topics"])
+        self.assertIn("students_to_contact", course)
+
+
 class TestOutlookCost(unittest.TestCase):
     """The reviewer's course: 300 students, 40 assignments, one due every 3 days from 90 days ago,
     all with work waiting and a comment from every student."""
@@ -2746,6 +2821,15 @@ class TestOutlookCost(unittest.TestCase):
             self.assertTrue(all("grouped=1" in path for path in canvas.reads()))
             self.assertEqual(result["courses"][0]["to_grade_total"], 200)
             self.assertEqual(len(canvas.reads("enrollments")), 3)         # the roster is 300 students
+
+    def test_the_class_prep_reads_cost_four_calls_a_course_and_a_fifth_only_for_the_syllabus(self):
+        new = lambda canvas: [p for p in canvas.paths if re.search(r"/(modules|quizzes|discussion_topics)\?|^calendar_events|syllabus_body", p)]
+        for period in ("today", "week"):
+            for modules, expected in (([], 5), ([module(1, unlock_at="2026-12-01T12:00:00Z")], 4)):
+                canvas = OutlookCanvas([teaching(12)], c12={"assignments": [], "enrollments": ROSTER,
+                                                            "students/submissions": [], "modules": modules})
+                canvas.run(period)
+                self.assertEqual(len(new(canvas)), expected, (period, modules))
 
     def test_every_page_of_students_is_followed(self):
         canvas = self.canvas()
