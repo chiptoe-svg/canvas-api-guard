@@ -23,8 +23,12 @@ those, with the Canvas documentation, and does them as well.
 | `run-plan` | an ordered list of writes shown as one dry run and approved once; each step is its own audited, read-back write; a post may capture a field of what it created for later steps' `{name}` placeholders; stops at the first uncertain result and reports which steps ran; up to 50 steps |
 | `create-rubric` | converts a flat criteria list into Canvas's indexed shape and reads every criterion back; with `--assignment-id`, the same write attaches it to that assignment with "use this rubric for grading" off, proven by reading the assignment back |
 | `grade-with-rubric` | reads the live rubric, rejects criterion IDs absent from it, switches an automatic-posting assignment to manual posting through the guard's `post-policy` verb, hides any grade a student in the run can already see (`hide-grades`), then writes each student's criteria and comments - and the stated grade, when the entry carries one - as an individually audited write the guard proves criterion by criterion; up to 50 students; then switches the assignment back to automatic, which posts nothing held; releasing the grades is the instructor's Post grades click, never the tool's |
-| `regrade-quiz-question` | rewrites a classic quiz question's answer key and rescores every completed attempt of that question: one write for the key, then one audited, individually read-back write per attempt, with the attempt's score read at ?attempt=N because the assignment submission's history lags it; the dry run prints a `plan_digest` and `--expect-plan DIGEST` on the `--yes` run refuses if the attempts that would change are no longer exactly those |
+| `regrade-quiz-question` | rewrites a classic quiz question's answer key and rescores every completed attempt of that question: one write for the key, then one audited, individually read-back write per attempt, with the attempt's score read at ?attempt=N because the assignment submission's history lags it; the digest also covers the answer key as written |
 
 The read operation is open; the two download operations and every write require the same Codex
-prompt, dry-run, explicit approval, and API Only read-back evidence. See `SKILL.md` for the
+prompt, dry-run, explicit approval, and API Only read-back evidence. Every write that takes a
+`--definition` prints a `plan_digest` in its dry run, and `--yes` needs it as `--expect-plan
+DIGEST`: the approval names the dry run, and a changed definition or Canvas is refused with
+nothing sent. `grade-with-rubric` never replaces an excusal, an assessment, or a score a person
+entered unless `--replace-existing` is passed, and never an excusal at all. See `SKILL.md` for the
 operator workflow.

@@ -390,10 +390,15 @@ operation is `student-attention`, an activity signal, not verified attendance.
 
 It also provides named rubric, rubric-grading, and submission-review workflows. Each accepts
 only an allowlisted JSON definition, resolves the live Canvas target before acting, requires a
-reviewed `--dry-run` before `--yes`, and delegates the write and its read-back to API Only.
+reviewed `--dry-run` before `--yes`, binds the `--yes` run to that dry run, and delegates the write
+and its read-back to API Only. The dry run prints a `plan_digest`; `--yes` is refused without it as
+`--expect-plan`, and the plan is read again live before the first write, so a changed definition
+file or a changed Canvas is refused with nothing sent.
 Rubric creates name the created rubric's ID in the create response (`--created-id rubric.id`)
 so the read-back is the rubric itself; rubric grading writes each student's criteria and comments and, only where the instructor
-stated one, a grade, rejecting stale or invented criterion IDs; a run first switches an
+stated one, a grade, rejecting stale or invented criterion IDs, and refusing to replace an excusal,
+an assessment or a score a person entered unless the instructor passes `--replace-existing` (an
+excusal never); a run first switches an
 automatic-posting assignment to manual posting so nothing it writes is visible to a student
 whose submission is not already posted (the dry run reports each submission's `posted_at`),
 and releasing grades is the instructor's own Post grades click in Canvas, never a request from

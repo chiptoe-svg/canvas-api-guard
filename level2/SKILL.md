@@ -40,8 +40,8 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
   not reviewed or regraded unless the instructor asks for that student by name; say what the
   current grade is and stop. A score with `grade_matches_current_submission: false` (often an
   automatic missing-work zero), or a zero recorded before a late submission arrived, predates
-  the work: it is still to be graded. Tell the instructor which prior score is being replaced
-  and whether a person entered it.
+  the work: it is still to be graded. A grade a person entered is already graded even when the
+  student resubmitted afterwards: say so and ask the instructor first.
 - `prepare-submission-review` and every grade result also carry `speedgrader_url`, the
   instructor's own SpeedGrader page for that student.
 
@@ -75,6 +75,10 @@ which is enough for OCR and reading handwriting. Otherwise render once per page 
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --expect-plan DIGEST --yes
 ```
 
+Every dry run prints a `plan_digest` first. The `--yes` run needs it as `--expect-plan DIGEST`
+and is refused, with nothing sent, if the definition or Canvas has changed since: the approval
+names the dry run the instructor read, and nothing else.
+
 - `run-plan` is how anything that takes more than one write gets ONE approval. Put the writes
   in order in `plan.json` as `{"steps": [{"verb": "post", "path": "courses/123/quizzes", "body":
   {...}, "capture": {"quiz": "id"}}, {"verb": "post", "path": "courses/123/quizzes/{quiz}/questions",
@@ -104,9 +108,15 @@ which is enough for OCR and reading handwriting. Otherwise render once per page 
   carries its grade as the total. "Enter the ones above 85" (or any rule they give) means
   those entries carry a grade and the rest carry none: criteria stored, grade box empty, theirs
   to finish in SpeedGrader. A late penalty or extra credit is a stated `grade` that is not the
-  sum. It refuses a grade for a student Canvas already scored, naming what it holds; changing a
-  grade is a guard `put`. A score Canvas says predates the submission is replaced, listed as
-  `replaces_score` in the dry run. `--keep-post-policy` leaves an automatic assignment automatic, and
+  sum. It never replaces what a person may have entered unasked: a student who is excused, who
+  holds a rubric assessment, or who holds a score (a person's grade stays theirs even when the
+  student resubmitted). The run is refused, listing each student and what they hold. With
+  `--replace-existing` the dry run shows what each row replaces (`replaces`: score, grade,
+  whether a person entered it, the old criteria) and the instructor approves that; an excused
+  student is never replaced, so they un-excuse in Canvas first. Changing one grade is a guard
+  `put`. An entry with criteria and no grade on a scored student with no assessment is fine: it
+  leaves the score alone. A score Canvas itself entered that predates the submission (missing
+  work) is replaced without the flag, listed as `replaces_score`. `--keep-post-policy` leaves an automatic assignment automatic, and
   then everything is visible to each student the moment it is written; the dry run says which
   case applies. Never pass it unless the instructor asked for that.
 - **Releasing is the instructor's click, never this tool's.** The run ends with
@@ -121,8 +131,7 @@ which is enough for OCR and reading handwriting. Otherwise render once per page 
   graded classic quiz (a New Quizzes quiz is not in this API at all) and any other question
   type. The definition is `{"quiz_id": N, "question_id": N, "correct_answer_ids": [N, ...]}`;
   IDs only, because answer text is instructor HTML this write has to round-trip untouched.
-  The dry run prints a `plan_digest`; pass it as `--expect-plan` on the `--yes` run, and the
-  write is refused if the attempts that would change are no longer exactly those.
+  The digest covers the attempts that would change and the answer key as it will be written.
   **Every answer not listed becomes worth 0**, so a student who picked the previously correct
   answer loses those points - the dry run shows each attempt's old points, new points and
   delta, negative ones included, and the instructor approves that table. Up to 100 attempts
@@ -131,7 +140,7 @@ which is enough for OCR and reading handwriting. Otherwise render once per page 
 
 Put the requested content in one reviewed local JSON definition file; it is data, never code.
 Show the instructor the exact dry-run plan. Only after they approve it, rerun that same command
-with `--yes`; Codex prompts for the write. A failed command, `WRITE STATUS UNCERTAIN`, or exit
+with `--expect-plan DIGEST --yes`; Codex prompts for the write. A failed command, `WRITE STATUS UNCERTAIN`, or exit
 3 is not a completed write: read the object back, report what Canvas holds, and ask; never resend the
 same write. A refusal or a Canvas 4xx wrote nothing: fix the request and propose a new dry run.
 
