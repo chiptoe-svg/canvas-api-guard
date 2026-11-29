@@ -95,7 +95,7 @@ class TestLevel2Operations(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("must be a positive Canvas numeric ID", err.getvalue())
                 checked += 1
-        self.assertEqual(checked, 15)
+        self.assertEqual(checked, 16)
 
     def test_rubric_definition_is_converted_to_the_canvas_indexed_shape(self):
         body = operations.rubric_body({"title": "Lab rubric", "criteria": [{
@@ -337,7 +337,8 @@ class TestLevel2Operations(unittest.TestCase):
 
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
-            "class-outlook", "course-check", "course-copy", "create-rubric", "download-assignment-submissions", "grade-with-rubric",
+            "class-outlook", "course-check", "course-copy", "course-reschedule", "create-rubric",
+            "download-assignment-submissions", "grade-with-rubric",
             "prepare-submission-review", "regrade-quiz-question", "run-plan", "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
@@ -3251,3 +3252,457 @@ class TestCourseCopyYes(unittest.TestCase):
             self.assertEqual(operations.main(argv), 3)
             self.assertIn("timeout", err.getvalue())
             self.assertEqual(operations.main(argv[:-1] + ["0" * 64]), 2)
+
+
+# course-reschedule. Term Jan 11 - May 7 2027 in New York (SPRING). 2027-03-15 is a Monday; the clocks
+# change on Sunday March 14. Class days Tuesday and Thursday, old class time 10:10-11:00, new 09:30-10:45.
+RESCHEDULE = {"meetings": {"days": [2, 4], "start": "09:30", "end": "10:45"},
+              "from_time": {"start": "10:10", "end": "11:00"},
+              "holidays": [{"start": "2027-03-15", "end": "2027-03-19", "name": "Spring break"}]}
+BEFORE_TERM = datetime.datetime(2027, 1, 4, 17, 0, tzinfo=datetime.timezone.utc)
+
+
+def ny(text):
+    """A New York wall-clock time 'YYYY-MM-DD HH:MM' as the UTC string Canvas holds."""
+    return datetime.datetime.fromisoformat(text).replace(tzinfo=NEW_YORK).astimezone(
+        datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def at_ny(text):
+    return datetime.datetime.fromisoformat(text).replace(tzinfo=NEW_YORK).astimezone(datetime.timezone.utc)
+
+
+def dated(number, kind="assignment", **fields):
+    """A Canvas list entry for the reschedule reads: a plain published item with only its base dates."""
+    names = {"assignment": "name", "quiz": "title", "discussion_topic": "title", "module": "name"}
+    row = {"id": number, names[kind]: "%s %d" % (kind, number), "published": True}
+    if kind == "assignment":
+        row.update(due_at=None, unlock_at=None, lock_at=None, all_dates=[{"base": True}], has_submitted_submissions=False)
+    elif kind == "quiz":
+        row.update(due_at=None, unlock_at=None, lock_at=None, quiz_type="practice_quiz", assignment_id=None,
+                   all_dates=[{"base": True}])
+    elif kind == "discussion_topic":
+        row.update(delayed_post_at=None, lock_at=None, assignment_id=None, ungraded_discussion_overrides=[])
+    else:
+        row.update(unlock_at=None)
+    row.update(fields)
+    return row
+
+
+def reschedule_canvas(assignments=(), quizzes=(), topics=(), modules=(), workflow_state="available", **extra):
+    reads = dict(operations.CHECK_READS)
+    lists = {operations.RESCHEDULE_ASSIGNMENTS % 12: assignments, reads["quizzes"] % 12: quizzes,
+             reads["discussion_topics"] % 12: topics, reads["modules"] % 12: modules}
+    rows = {path: {"items": list(items), "next": None} for path, items in lists.items()}
+    rows.update(extra)
+    return CheckCanvas({"12": {"id": 12, "name": "Bio 102", "term": SPRING, "workflow_state": workflow_state}}, **rows)
+
+
+def run_reschedule(canvas, definition=RESCHEDULE, yes=False, expect=None, now=BEFORE_TERM, write=None):
+    args = mock.Mock(course_id="12", definition="r.json", dry_run=not yes, yes=yes, expect_plan=expect)
+    with mock.patch.object(operations, "definition_file", return_value=copy.deepcopy(definition)), \
+            mock.patch.object(operations, "guard_get", side_effect=canvas), \
+            mock.patch.object(operations, "guard_write", side_effect=write or (lambda *a, **k: {"verification": "passed"})) as sent, \
+            mock.patch.object(operations, "utcnow", return_value=now), \
+            mock.patch("sys.stdout", io.StringIO()) as out:
+        result = operations.course_reschedule(args)
+    return json.loads(out.getvalue().splitlines()[0]), sent, result
+
+
+def plan_for(canvas, definition=RESCHEDULE, now=BEFORE_TERM):
+    return run_reschedule(canvas, definition, now=now)[0]
+
+
+def local_moves(plan):
+    """{(type, id, field): the new local time as 'YYYY-MM-DD HH:MM'}"""
+    return {(m["type"], m["id"], m["field"]): m["to"]["local"][:16].replace("T", " ") for m in plan["moves"]}
+
+
+def reasons(plan):
+    return [(row["type"], row["id"], row["reason"]) for row in plan["flagged"]]
+
+
+def bodies(plan):
+    return {step["path"]: step["body"] for step in plan["steps"]}
+
+
+class TestCourseRescheduleDefinition(unittest.TestCase):
+    def test_each_invalid_definition_is_refused_before_anything_is_read(self):
+        meetings = RESCHEDULE["meetings"]
+        bad = [
+            ({"meetings": meetings}, "give from_time, holidays, or both"),
+            ({"meetings": meetings, "holidays": []}, "give from_time, holidays, or both"),
+            (dict(RESCHEDULE, extra=1), "unsupported field"),
+            ({"from_time": RESCHEDULE["from_time"]}, "missing required field"),
+            (dict(RESCHEDULE, meetings=dict(meetings, days=[])), "non-empty list"),
+            (dict(RESCHEDULE, meetings=dict(meetings, days=[7])), "weekday numbers"),
+            (dict(RESCHEDULE, meetings=dict(meetings, days=[True])), "weekday numbers"),
+            (dict(RESCHEDULE, meetings=dict(meetings, start="00:00")), "neither may be 00:00"),
+            (dict(RESCHEDULE, meetings=dict(meetings, end="00:00")), "neither may be 00:00"),
+            (dict(RESCHEDULE, meetings=dict(meetings, start="10:45", end="09:30")), "start before they end"),
+            (dict(RESCHEDULE, meetings=dict(meetings, start="9:30")), "HH:MM"),
+            (dict(RESCHEDULE, meetings=dict(meetings, end="24:00")), "HH:MM"),
+            (dict(RESCHEDULE, from_time={"start": "11:00", "end": "10:10"}), "from_time must start before"),
+            (dict(RESCHEDULE, from_time={"start": "10:10"}), "missing required field"),
+            (dict(RESCHEDULE, holidays=[{"start": "2027-03-19", "end": "2027-03-15", "name": "x"}]), "ends before it starts"),
+            (dict(RESCHEDULE, holidays=[{"start": "2027-03-15", "end": "2027-03-19"}]), "missing required field"),
+            (dict(RESCHEDULE, holidays=[{"start": "2027-03-15", "end": "2027-3-19", "name": "x"}]), "YYYY-MM-DD"),
+            (dict(RESCHEDULE, holidays=[{"start": "2027-03-15", "end": "2027-03-15", "name": "x"}] * 41), "at most 40"),
+        ]
+        for definition, message in bad:
+            with self.subTest(message=message, definition=json.dumps(definition)[:60]):
+                canvas = reschedule_canvas()
+                with self.assertRaises(operations.OperationError) as caught:
+                    run_reschedule(canvas, definition)
+                self.assertIn(message, str(caught.exception))
+                self.assertEqual(canvas.paths, [])
+
+    def test_a_holiday_only_and_a_time_only_definition_are_each_enough(self):
+        canvas = reschedule_canvas()
+        for definition in ({"meetings": RESCHEDULE["meetings"], "holidays": RESCHEDULE["holidays"]},
+                           {"meetings": RESCHEDULE["meetings"], "from_time": RESCHEDULE["from_time"]}):
+            self.assertEqual(plan_for(canvas, definition)["steps"], [])
+
+    def test_the_operation_is_registered_prompted_and_takes_only_the_reviewed_write_flags(self):
+        args = operations.parser().parse_args(["course-reschedule", "--course-id", "12", "--definition", "r.json",
+                                               "--expect-plan", "abc", "--yes"])
+        self.assertTrue(args.yes)
+        self.assertIs(operations.OPERATIONS["course-reschedule"], operations.course_reschedule)
+
+    def test_a_course_with_no_term_dates_is_refused_with_course_checks_message(self):
+        canvas = reschedule_canvas()
+        canvas.courses["12"] = {"id": 12, "name": "Bio 102", "workflow_state": "available"}
+        with self.assertRaises(operations.OperationError) as caught:
+            run_reschedule(canvas)
+        self.assertIn("has no term or course dates", str(caught.exception))
+
+    def test_a_course_with_no_usable_zone_is_refused(self):
+        canvas = reschedule_canvas()
+        canvas.zone = None                               # no profile zone, and the course names none
+        with self.assertRaises(operations.OperationError) as caught:
+            run_reschedule(canvas)
+        self.assertIn("time zone", str(caught.exception))
+
+
+class TestCourseRescheduleRules(unittest.TestCase):
+    def test_the_old_class_time_becomes_the_new_one_on_a_class_day_seconds_ignored(self):
+        plan = plan_for(reschedule_canvas([
+            dated(1, due_at=ny("2027-02-09 10:10"), unlock_at=ny("2027-02-02 11:00"), lock_at=ny("2027-02-11 23:00")),
+            dated(2, due_at="2027-02-11T15:10:30Z")]))                 # Thursday 10:10:30 local
+        self.assertEqual(local_moves(plan), {("assignment", 1, "due_at"): "2027-02-09 09:30",
+                                             ("assignment", 1, "unlock_at"): "2027-02-02 10:45",
+                                             ("assignment", 2, "due_at"): "2027-02-11 09:30"})
+        self.assertEqual(bodies(plan)["courses/12/assignments/1"],
+                         {"assignment": {"due_at": ny("2027-02-09 09:30"), "unlock_at": ny("2027-02-02 10:45")}})
+        self.assertEqual({m["rule"] for m in plan["moves"]}, {"time"})
+        self.assertEqual(plan["moves"][0]["from"], {"local": "2027-02-09T10:10:00-05:00", "utc": ny("2027-02-09 10:10")})
+
+    def test_the_old_class_time_on_a_day_that_is_not_a_class_day_is_flagged_and_stops_the_whole_item(self):
+        plan = plan_for(reschedule_canvas([
+            dated(1, due_at=ny("2027-02-09 10:10"), unlock_at=ny("2027-02-10 10:10"))]))       # Tue due, Wed unlock
+        self.assertEqual(plan["steps"], [])
+        self.assertEqual(plan["moves"], [])
+        self.assertEqual(reasons(plan), [("assignment", 1, "unlock_at is at the old class time on a day that is not a new class day")])
+
+    def test_dates_at_other_times_and_dates_already_right_write_nothing(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-02-09 14:00")), dated(2, due_at=ny("2027-02-09 09:30"))]))
+        self.assertEqual((plan["steps"], plan["flagged"], plan["moves"]), ([], [], []))
+
+    def test_a_holiday_moves_the_due_date_to_the_next_class_day_and_the_window_by_the_same_days(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-17 14:00"), unlock_at=ny("2027-03-15 08:00"),
+                                                 lock_at=ny("2027-03-19 23:00"))]))
+        self.assertEqual(local_moves(plan), {("assignment", 1, "due_at"): "2027-03-23 14:00",
+                                             ("assignment", 1, "unlock_at"): "2027-03-21 08:00",
+                                             ("assignment", 1, "lock_at"): "2027-03-25 23:00"})
+        self.assertEqual({m["rule"] for m in plan["moves"]}, {"holiday"})
+
+    def test_a_single_holiday_and_two_holidays_in_a_row(self):
+        friday = dict(RESCHEDULE, holidays=[{"start": "2027-04-02", "end": "2027-04-02", "name": "Good Friday"}])
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-04-02 14:00"))]), friday)
+        self.assertEqual(local_moves(plan), {("assignment", 1, "due_at"): "2027-04-06 14:00"})     # Sat, Sun, Mon, then Tuesday
+        chained = dict(RESCHEDULE, holidays=RESCHEDULE["holidays"] + [{"start": "2027-03-23", "end": "2027-03-23", "name": "x"}])
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-17 14:00"))]), chained)
+        self.assertEqual(local_moves(plan), {("assignment", 1, "due_at"): "2027-03-25 14:00"})
+
+    def test_a_holiday_move_across_the_clock_change_keeps_the_local_time(self):
+        friday = dict(RESCHEDULE, holidays=[{"start": "2027-03-12", "end": "2027-03-12", "name": "x"}])
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-12 14:00"))]), friday)
+        self.assertEqual(ny("2027-03-12 14:00"), "2027-03-12T19:00:00Z")
+        self.assertEqual(bodies(plan)["courses/12/assignments/1"], {"assignment": {"due_at": "2027-03-16T18:00:00Z"}})
+        self.assertEqual(local_moves(plan), {("assignment", 1, "due_at"): "2027-03-16 14:00"})
+
+    def test_the_old_class_time_on_a_holiday_takes_the_new_class_time_and_is_not_flagged(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-15 10:10"), lock_at=ny("2027-03-17 11:00"))]))   # Monday
+        self.assertEqual(local_moves(plan), {("assignment", 1, "due_at"): "2027-03-23 09:30",
+                                             ("assignment", 1, "lock_at"): "2027-03-25 10:45"})
+        self.assertEqual(plan["flagged"], [])
+
+    def test_a_date_moved_by_a_holiday_onto_a_day_that_is_not_a_class_day_keeps_its_time_unflagged(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-17 14:00"), unlock_at=ny("2027-03-16 10:10"))]))
+        self.assertEqual(local_moves(plan)[("assignment", 1, "unlock_at")], "2027-03-22 10:10")      # Monday: not a class day
+        self.assertEqual(plan["flagged"], [])
+
+    def test_an_unlock_or_lock_alone_on_a_holiday_is_flagged_and_nothing_of_the_item_is_written(self):
+        plan = plan_for(reschedule_canvas([
+            dated(1, due_at=ny("2027-03-23 14:00"), lock_at=ny("2027-03-17 23:00")),
+            dated(2, due_at=ny("2027-03-02 09:30"), unlock_at=ny("2027-03-16 08:00")),
+            dated(3, unlock_at=ny("2027-03-16 08:00"))]))
+        self.assertEqual(plan["steps"], [])
+        self.assertEqual(sorted(row[1] for row in reasons(plan)), [1, 2, 3])
+        self.assertTrue(all("is on a holiday and its due date is not" in row[2] for row in reasons(plan)))
+
+    def test_a_flagged_date_stops_the_whole_item_and_every_reason_is_listed(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-02-09 10:10"), unlock_at=ny("2027-03-16 10:10"),
+                                                 lock_at=ny("2027-02-10 11:00"))]))
+        self.assertEqual(plan["steps"], [])
+        self.assertEqual([r[2].split(" is ")[0] for r in reasons(plan)], ["unlock_at", "lock_at"])
+
+    def test_a_local_time_the_clocks_skip_is_flagged(self):
+        sunday = {"meetings": {"days": [0], "start": "02:30", "end": "03:30"}, "from_time": RESCHEDULE["from_time"]}
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-14 10:10"))]), sunday)
+        self.assertEqual(plan["steps"], [])
+        self.assertIn("does not exist on 2027-03-14", plan["flagged"][0]["reason"])
+
+    def test_course_pacing_refuses_the_whole_run(self):
+        for kind, key in (("assignment", "assignments"), ("quiz", "quizzes")):
+            canvas = reschedule_canvas(**{key: [dated(1, kind, in_paced_course=True)]})
+            with self.subTest(kind=kind), self.assertRaises(operations.OperationError) as caught:
+                run_reschedule(canvas)
+            self.assertIn("this course uses course pacing", str(caught.exception))
+
+
+class TestCourseRescheduleNow(unittest.TestCase):
+    MIDTERM = at_ny("2027-03-01 12:00")
+
+    def test_an_open_item_with_a_past_unlock_still_gets_its_holiday_move_and_the_past_date_stays(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-17 14:00"), unlock_at=ny("2027-02-01 08:00"),
+                                                 lock_at=ny("2027-03-19 23:00"))]), now=self.MIDTERM)
+        self.assertEqual(local_moves(plan), {("assignment", 1, "due_at"): "2027-03-23 14:00",
+                                             ("assignment", 1, "lock_at"): "2027-03-25 23:00"})
+        self.assertEqual(plan["flagged"], [])
+        self.assertNotIn("unlock_at", bodies(plan)["courses/12/assignments/1"]["assignment"])
+
+    def test_a_date_already_past_is_never_moved_even_at_the_old_class_time(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-02-09 10:10")),
+                                           dated(2, due_at=ny("2027-03-23 10:10"))]), now=self.MIDTERM)
+        self.assertEqual(local_moves(plan), {("assignment", 2, "due_at"): "2027-03-23 09:30"})
+        self.assertEqual(plan["flagged"], [])
+
+    def test_a_move_into_the_past_is_flagged_and_the_item_is_not_written(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-02 10:10"))]), now=at_ny("2027-03-02 09:45"))
+        self.assertEqual(plan["steps"], [])
+        self.assertEqual(reasons(plan), [("assignment", 1, "due_at would move into the past")])
+
+    def test_work_with_submissions_may_move_later_but_not_earlier(self):
+        plan = plan_for(reschedule_canvas([
+            dated(1, due_at=ny("2027-03-17 14:00"), has_submitted_submissions=True),                    # later: holiday
+            dated(2, due_at=ny("2027-03-23 10:10"), has_submitted_submissions=True),                    # earlier: 09:30
+            dated(3, due_at=ny("2027-03-23 11:00"), has_submitted_submissions=True)]),
+            now=self.MIDTERM)
+        self.assertEqual(local_moves(plan), {("assignment", 1, "due_at"): "2027-03-23 14:00"})
+        self.assertEqual(reasons(plan), [("assignment", 2, "due_at has submissions, not moved earlier"),
+                                         ("assignment", 3, "due_at has submissions, not moved earlier")])
+
+    def test_the_digest_binds_what_now_is(self):
+        canvas = reschedule_canvas([dated(1, due_at=ny("2027-03-23 10:10"))])
+        first, second = (plan_for(canvas, now=at_ny(day)) for day in ("2027-03-01 12:00", "2027-03-23 10:00"))
+        self.assertNotEqual(first["plan_digest"], second["plan_digest"])
+
+
+class TestCourseRescheduleSkips(unittest.TestCase):
+    HOLIDAY_DUE = ny("2027-03-17 14:00")
+
+    def test_section_and_student_dates_are_flagged_on_an_assignment_a_quiz_and_a_topic(self):
+        own = "has section or student dates: change them in Assign To"
+        plan = plan_for(reschedule_canvas(
+            [dated(1, due_at=self.HOLIDAY_DUE, all_dates=[{"base": True}, {"id": 5, "title": "Section 2"}]),
+             dated(2, due_at=self.HOLIDAY_DUE, all_dates=[{"base": True}], all_dates_count=30),
+             dated(3, due_at=self.HOLIDAY_DUE, only_visible_to_overrides=True)],
+            [dated(4, "quiz", due_at=self.HOLIDAY_DUE, all_dates=[{"base": True}, {"id": 6, "title": "Section 2"}])],
+            [dated(5, "discussion_topic", lock_at=ny("2027-03-17 23:00"), ungraded_discussion_overrides=[{"id": 1}])]))
+        self.assertEqual(plan["steps"], [])
+        self.assertEqual(sorted(reasons(plan)), sorted([("assignment", 1, own), ("assignment", 2, own), ("assignment", 3, own),
+                                                        ("quiz", 4, own), ("discussion_topic", 5, own)]))
+
+    def test_each_other_skip_has_its_one_fixed_reason(self):
+        graded_topic = {"id": 900, "title": "Debate", "assignment_id": 4, "delayed_post_at": None, "lock_at": ny("2027-03-25 11:00")}
+        plan = plan_for(reschedule_canvas(
+            [dated(1, due_at=self.HOLIDAY_DUE, in_closed_grading_period=True),
+             dated(2, due_at=self.HOLIDAY_DUE, has_sub_assignments=True),
+             dated(3, due_at=self.HOLIDAY_DUE, restricted_by_master_course=True),
+             dated(4, due_at=self.HOLIDAY_DUE)], topics=[graded_topic]))
+        self.assertEqual(plan["steps"], [])
+        self.assertEqual(reasons(plan), [("assignment", 1, "in a closed grading period"),
+                                         ("assignment", 2, "checkpoint dates not moved"),
+                                         ("assignment", 3, "locked by a blueprint"),
+                                         ("assignment", 4, "topic has its own dates")])
+
+    def test_a_skipped_item_that_would_not_change_is_not_flagged(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-02-09 14:00"), in_closed_grading_period=True)]))
+        self.assertEqual((plan["flagged"], plan["steps"]), ([], []))
+
+    def test_a_topic_whose_published_state_is_not_shown_is_not_moved(self):
+        plan = plan_for(reschedule_canvas(topics=[dated(1, "discussion_topic", lock_at=ny("2027-02-09 10:10"), published=None)]))
+        self.assertEqual((plan["steps"], reasons(plan)), ([], [("discussion_topic", 1, "published state not shown by Canvas")]))
+
+    def test_a_new_quiz_that_moves_is_moved_and_listed_once_in_notes(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=self.HOLIDAY_DUE, is_quiz_lti_assignment=True),
+                                           dated(2, due_at=self.HOLIDAY_DUE, is_quiz_lti_assignment=True),
+                                           dated(3, due_at=ny("2027-02-09 14:00"))]))
+        self.assertEqual(len(plan["steps"]), 2)
+        self.assertEqual(plan["notes"].count(operations.NEW_QUIZ_NOTE), 1)
+        self.assertNotIn(operations.NEW_QUIZ_NOTE, plan_for(reschedule_canvas([dated(3, due_at=ny("2027-02-09 14:00"))]))["notes"])
+
+    def test_announcements_are_said_not_to_be_checked(self):
+        self.assertIn("announcements", plan_for(reschedule_canvas())["notes"][0])
+
+
+class TestCourseRescheduleWholeItem(unittest.TestCase):
+    def test_a_date_that_would_leave_the_term_stops_the_item(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-05-05 14:00"), lock_at=ny("2027-05-06 23:00"))]),
+                        dict(RESCHEDULE, holidays=[{"start": "2027-05-05", "end": "2027-05-07", "name": "x"}]))
+        self.assertEqual(plan["steps"], [])
+        self.assertIn(("assignment", 1, "due_at is outside the term"), reasons(plan))
+        self.assertIn(("assignment", 1, "lock_at is outside the term"), reasons(plan))
+
+    def test_an_untouched_date_outside_the_term_does_not_stop_a_move(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-02-09 10:10"), lock_at=ny("2027-06-01 23:00"))]))
+        self.assertEqual(len(plan["steps"]), 1)
+
+    def test_unlock_due_lock_must_stay_in_order(self):
+        now = at_ny("2027-03-18 12:00")
+        plan = plan_for(reschedule_canvas([dated(1, due_at=ny("2027-03-19 17:00"), lock_at=ny("2027-03-18 09:00"))]), now=now)
+        self.assertEqual(plan["steps"], [])
+        self.assertEqual(reasons(plan), [("assignment", 1, "lock_at closes before it is due")])
+        plan = plan_for(reschedule_canvas(topics=[dated(2, "discussion_topic", delayed_post_at=ny("2027-03-20 08:00"),
+                                                        lock_at=ny("2027-03-16 08:00"))]))
+        self.assertEqual(reasons(plan)[0][1], 2)                       # lock_at on a holiday, alone: flagged
+        plan = plan_for(reschedule_canvas(modules=[dated(3, "module", unlock_at=ny("2027-03-16 08:00"))]))
+        self.assertEqual(local_moves(plan), {("module", 3, "unlock_at"): "2027-03-23 08:00"})
+
+    def test_a_topic_that_would_open_after_it_closes_is_not_moved(self):
+        plan = plan_for(reschedule_canvas(topics=[dated(1, "discussion_topic", delayed_post_at=ny("2027-02-09 10:10"),
+                                                        lock_at=ny("2027-02-09 08:00"))]))
+        self.assertEqual((plan["steps"], reasons(plan)), ([], [("discussion_topic", 1, "unlock_at opens after it closes")]))
+
+    def test_a_show_correct_answers_or_peer_review_date_before_the_new_due_date_stops_the_item(self):
+        due = ny("2027-03-17 14:00")
+        plan = plan_for(reschedule_canvas(
+            [dated(1, due_at=due, peer_reviews_assign_at=ny("2027-03-18 08:00")),
+             dated(2, due_at=due, quiz_id=22), dated(3, due_at=due, peer_reviews_assign_at=ny("2027-03-30 08:00"))],
+            [dated(22, "quiz", assignment_id=2, show_correct_answers_at=ny("2027-03-19 08:00")),
+             dated(4, "quiz", due_at=due, show_correct_answers_at=ny("2027-03-19 08:00"))]))
+        self.assertEqual(sorted(local_moves(plan)), [("assignment", 3, "due_at")])
+        self.assertEqual(sorted(reasons(plan)), [("assignment", 1, "peer_reviews_assign_at is before the new due_at"),
+                                                 ("assignment", 2, "show_correct_answers_at is before the new due_at"),
+                                                 ("quiz", 4, "show_correct_answers_at is before the new due_at")])
+
+
+class TestCourseRescheduleWrites(unittest.TestCase):
+    DUE = ny("2027-03-17 14:00")
+
+    def test_a_graded_quiz_is_written_once_through_its_assignment_and_an_ungraded_one_through_the_quiz(self):
+        plan = plan_for(reschedule_canvas([dated(1, due_at=self.DUE, quiz_id=22)],
+                                          [dated(22, "quiz", assignment_id=1, due_at=self.DUE, quiz_type="assignment"),
+                                           dated(23, "quiz", due_at=self.DUE, lock_at=ny("2027-03-19 23:00"))]))
+        self.assertEqual([(s["verb"], s["path"]) for s in plan["steps"]],
+                         [("put", "courses/12/assignments/1"), ("put", "courses/12/quizzes/23")])
+        self.assertEqual(plan["steps"][1]["body"], {"quiz": {"due_at": "2027-03-23T18:00:00Z", "lock_at": "2027-03-26T03:00:00Z"}})
+        self.assertEqual([s["index"] for s in plan["steps"]], [1, 2])
+
+    def test_an_ungraded_discussion_body_carries_its_current_published_state(self):
+        topics = [dated(1, "discussion_topic", delayed_post_at=ny("2027-02-09 10:10"), published=False),
+                  dated(2, "discussion_topic", lock_at=ny("2027-02-11 11:00"), published=True)]
+        plan = plan_for(reschedule_canvas(topics=topics))
+        self.assertEqual(bodies(plan), {
+            "courses/12/discussion_topics/1": {"delayed_post_at": ny("2027-02-09 09:30"), "published": False},
+            "courses/12/discussion_topics/2": {"lock_at": ny("2027-02-11 10:45"), "published": True}})
+
+    def test_a_module_body_is_its_unlock_date_alone(self):
+        plan = plan_for(reschedule_canvas(modules=[dated(1, "module", unlock_at=ny("2027-03-16 08:00"), published=False)]))
+        self.assertEqual(bodies(plan), {"courses/12/modules/1": {"module": {"unlock_at": "2027-03-23T12:00:00Z"}}})
+
+    def test_notifications_say_who_will_be_told_before_approval(self):
+        assignments = [dated(1, due_at=self.DUE), dated(2, due_at=self.DUE, published=False),
+                       dated(3, unlock_at=ny("2027-03-30 08:00")), dated(4, due_at=ny("2027-02-09 10:10"))]
+        said = lambda **kw: plan_for(reschedule_canvas(assignments, **kw), now=at_ny("2027-02-01 12:00"))["notifications"]
+        self.assertEqual(said(), "course published and in term: students get a due-date-changed notice for each of "
+                                 "these 2 published assignments")
+        self.assertEqual(said(workflow_state="unpublished"), "course not published: nobody is notified")
+        past_term = plan_for(reschedule_canvas(assignments), now=at_ny("2027-06-01 12:00"))
+        self.assertEqual(past_term["notifications"], "course published but not in term: Canvas sends no due-date notices")
+
+    def test_the_digest_changes_with_a_flagged_item_the_published_state_and_the_definition(self):
+        assignments = [dated(1, due_at=self.DUE)]
+        base = plan_for(reschedule_canvas(assignments))["plan_digest"]
+        self.assertEqual(plan_for(reschedule_canvas(assignments))["plan_digest"], base)
+        flagged = [dated(1, due_at=self.DUE), dated(2, unlock_at=ny("2027-03-16 08:00"))]
+        self.assertNotEqual(plan_for(reschedule_canvas(flagged))["plan_digest"], base)
+        self.assertNotEqual(plan_for(reschedule_canvas(assignments, workflow_state="unpublished"))["plan_digest"], base)
+        renamed = dict(RESCHEDULE, holidays=[dict(RESCHEDULE["holidays"][0], name="Break")])
+        self.assertNotEqual(plan_for(reschedule_canvas(assignments), renamed)["plan_digest"], base)
+        wider = dict(RESCHEDULE, meetings=dict(RESCHEDULE["meetings"], days=[2, 3, 4]))      # the same moves, another plan
+        self.assertNotEqual(plan_for(reschedule_canvas(assignments), wider)["plan_digest"], base)
+
+    def test_more_than_200_objects_is_refused_with_the_count_and_exactly_200_is_not(self):
+        many = lambda n: reschedule_canvas([dated(i, due_at=self.DUE) for i in range(1, n + 1)])
+        self.assertEqual(len(plan_for(many(200))["steps"]), 200)
+        with self.assertRaises(operations.OperationError) as caught:
+            run_reschedule(many(201))
+        self.assertIn("201 objects and the limit is 200", str(caught.exception))
+
+    def test_a_dry_run_sends_nothing_and_prints_the_whole_plan(self):
+        plan, sent, result = run_reschedule(reschedule_canvas([dated(1, due_at=self.DUE)]))
+        sent.assert_not_called()
+        self.assertIsNone(result)
+        self.assertEqual(sorted(plan), sorted([
+            "operation", "phase", "course_id", "time_zone", "meetings", "from_time", "holidays", "moves", "flagged",
+            "notes", "notifications", "counts", "steps", "plan_digest"]))
+        self.assertEqual(plan["counts"], {"objects": 1, "dates": 1, "flagged": 0})
+        self.assertEqual(plan["time_zone"]["name"], "America/New_York")
+
+
+class TestCourseRescheduleThroughTheRealGuard(GuardTestCase):
+    """Every PUT the operation plans must be one the real guard can prove from the read-back it makes:
+    a write that always exited 3 would stop a run on its first correct step."""
+    DUE = ny("2027-03-17 14:00")
+
+    def planned(self):
+        canvas = reschedule_canvas(
+            [dated(1, due_at=self.DUE, unlock_at=ny("2027-03-16 08:00"))],
+            [dated(2, "quiz", due_at=self.DUE)],
+            [dated(3, "discussion_topic", lock_at=ny("2027-02-11 11:00"), published=False)],
+            [dated(4, "module", unlock_at=ny("2027-03-16 08:00"))])
+        return plan_for(canvas)["steps"]
+
+    def put(self, step, before, after, expected):
+        with mock.patch("urllib.request.urlopen", side_effect=[FakeResponse(payload=before), FakeResponse(payload=after),
+                                                               FakeResponse(payload=after)]):
+            code, captured = self.run_main(["put", step["path"], "--yes", "-o", "json", "-d", json.dumps(step["body"])])
+        self.assertEqual(code, expected, self.last_stderr)
+        return captured
+
+    def test_the_four_planned_puts_are_proved_by_reading_the_object_back(self):
+        steps = self.planned()
+        self.assertEqual(len(steps), 4)
+        read_backs = [
+            {"id": 1, "due_at": "2027-03-23T18:00:00Z", "unlock_at": "2027-03-22T12:00:00Z", "lock_at": None},
+            {"id": 2, "due_at": "2027-03-23T18:00:00Z", "lock_at": None, "unlock_at": None},
+            {"id": 3, "lock_at": ny("2027-02-11 10:45"), "delayed_post_at": None, "published": False},
+            {"id": 4, "unlock_at": "2027-03-23T12:00:00Z", "published": False}]
+        for step, after in zip(steps, read_backs):
+            with self.subTest(path=step["path"]):
+                captured = self.put(step, dict(after, due_at=self.DUE) if "due_at" in after else dict(after), after, 0)
+                completed = mock.Mock(returncode=0, stdout=captured, stderr="")
+                with mock.patch.object(operations.subprocess, "run", return_value=completed), mock.patch("sys.stdout", io.StringIO()):
+                    evidence = operations.guard_write("put", step["path"], step["body"], "yes")
+                self.assertEqual(evidence["verification"], "passed")
+                self.assertTrue(all(row["match"] is True for row in evidence["changes"]), evidence["changes"])
+
+    def test_the_guard_proves_the_published_state_and_a_topic_Canvas_published_is_exit_3(self):
+        step = self.planned()[2]
+        self.assertEqual(step["body"]["published"], False)
+        published = {"id": 3, "lock_at": ny("2027-02-11 10:45"), "delayed_post_at": None, "published": True}
+        self.put(step, published, published, 3)
+
+
