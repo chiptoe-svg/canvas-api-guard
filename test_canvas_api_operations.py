@@ -683,10 +683,11 @@ class GradeFixtures(object):
          "criteria": {"_1": {"points": 8, "comments": "Clear thesis."}, "_2": {"points": 6}, "_3": {"points": 5}}},
         {"student_id": 5, "criteria": {"_1": {"points": 10}}}]}
 
-    def args(self, dry_run=False, keep=False, definition=None):
+    def args(self, dry_run=False, keep=False, definition=None, replace=False):
         args = Args()
         args.assignment_id, args.definition = "22", "unused"
         args.dry_run, args.yes, args.keep_post_policy = dry_run, not dry_run, keep
+        args.replace_existing = replace
         self.definition = definition or self.DEFINITION
         return args
 
@@ -726,6 +727,16 @@ class GradeFixtures(object):
             operations.grade_with_rubric(dry)
         args.expect_plan = json.loads(out.getvalue().splitlines()[0])["plan_digest"]
         return args
+
+    def refusal(self, args, submissions=None):
+        """The refusal text of a --yes run, with nothing sent. The digest given is wrong on
+        purpose: a protected row is refused before any digest is compared."""
+        args.expect_plan = "0" * 64
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_grade(args, submissions=submissions)
+        self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
+        self.assertEqual(self.calls, [])
+        return str(caught.exception)
 
     def run_grade(self, args, assignment=None, submissions=None, switch=None, fail_write=None,
                   restore=None, hide_fail=None):
@@ -813,7 +824,7 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertEqual(body, {"rubric_assessment": {"_1": {"points": 10}}})
 
     def test_the_dry_run_reports_totals_grades_visibility_and_current_state_and_writes_nothing_live(self):
-        plan, result, calls = self.run_grade(self.args(dry_run=True),
+        plan, result, calls = self.run_grade(self.args(dry_run=True, replace=True),
                                        submissions={4: self.submission(4, {"_1": {"points": 3.0}})})
         self.assertIsNone(result)
         self.assertEqual(plan["phase"], "dry-run")
@@ -892,13 +903,77 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
                 self.assertIn(message, str(caught.exception))
                 self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
 
-    def test_a_criteria_only_entry_may_replace_criteria_on_a_student_already_scored(self):
+    def test_a_criteria_only_entry_on_a_student_already_scored_replaces_nothing_and_is_allowed(self):
         definition = {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 9}}}]}
         plan, result, calls = self.run_grade(self.args(definition=definition),
-                                       submissions={4: self.submission(4, {"_1": {"points": 8.0}}, score=12.0)})
+                                       submissions={4: self.submission(4, score=12.0)})
         self.assertEqual(result["assessments_only"], 1)
         self.assertEqual([c for c in calls if c[0] == "put"][-1][2], {"rubric_assessment": {"_1": {"points": 9}}})
         self.assertEqual(plan["grades"][0]["current_grade"]["score"], 12.0)
+        self.assertNotIn("replaces", plan["grades"][0])
+
+    ASSESSED = {"_1": {"points": 8.0, "comments": "Entered by hand.", "rating_id": "r1"},
+                "_2": {"points": 6.0}}
+
+    def test_a_criteria_only_entry_over_an_existing_assessment_is_refused_unless_asked(self):
+        definition = {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 9}}}]}
+        held = {4: self.submission(4, self.ASSESSED, score=12.0)}
+        message = self.refusal(self.args(definition=definition), held)
+        self.assertIn("student 4", message)
+        self.assertIn("rubric assessment (2 criteria)", message)
+        self.assertIn("--replace-existing", message)
+        plan, result, calls = self.run_grade(self.args(definition=definition, replace=True), submissions=held)
+        self.assertEqual(result["assessments_only"], 1)
+        self.assertEqual(plan["grades"][0]["replaces"]["assessment"],
+                         {"_1": {"points": 8.0, "comments": "Entered by hand."}, "_2": {"points": 6.0, "comments": None}})
+        self.assertEqual([c for c in calls if c[0] == "put"][-1][2], {"rubric_assessment": {"_1": {"points": 9}}})
+
+    def test_every_protected_student_is_listed_in_one_refusal(self):
+        definition = {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 9}}},
+                                 {"student_id": 5, "grade": 10, "criteria": {"_1": {"points": 10}}}]}
+        held = {4: self.submission(4, self.ASSESSED), 5: dict(self.submission(5, score=3.0, matches=True), grader_id=77)}
+        message = self.refusal(self.args(definition=definition), held)
+        self.assertIn("student 4 already has a rubric assessment", message)
+        self.assertIn("student 5 already has score 3.0", message)
+        self.assertIn("entered by a person", message)
+        self.assertIn("put courses/12/assignments/22/submissions/4", message)    # the one-grade alternative
+
+    def test_an_excused_submission_is_refused_with_and_without_the_flag(self):
+        for definition in ({"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]},
+                           {"grades": [{"student_id": 4, "criteria": {"_1": {"points": 8}}}]}):
+            for replace in (False, True):
+                with self.subTest(grade=definition["grades"][0].get("grade"), replace=replace):
+                    excused = {4: dict(self.submission(4), excused=True)}      # score null
+                    message = self.refusal(self.args(definition=definition, replace=replace), excused)
+                    self.assertIn("student 4 is excused", message)
+                    self.assertIn("un-excuse", message)
+
+    def test_a_grade_a_person_entered_before_a_resubmission_is_refused_and_replaced_only_when_asked(self):
+        stale = {4: dict(self.submission(4, score=18.0, matches=False), grader_id=77)}
+        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
+        self.assertIn("entered by a person", self.refusal(self.args(definition=definition), stale))
+        plan, result, calls = self.run_grade(self.args(definition=definition, replace=True), submissions=stale)
+        row = plan["grades"][0]
+        self.assertEqual((row["replaces"]["score"], row["replaces"]["entered_by_person"]), (18.0, True))
+        self.assertEqual(sorted(row["replaces"]), ["assessment", "entered_by_person", "grade", "graded_at", "score"])
+        self.assertNotIn("replaces_score", row)         # Canvas did not enter it
+        self.assertEqual([c for c in calls if c[0] == "put"][-1][2]["submission"], {"posted_grade": 14})
+        self.assertEqual(result["grades_written"], 1)
+
+    def test_only_a_positive_integer_grader_is_a_person(self):
+        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
+        for grader in (True, "42", -17, None, 0):
+            with self.subTest(grader_id=grader):
+                canvas = {4: dict(self.submission(4, score=0.0, matches=False), grader_id=grader)}
+                plan, result, _ = self.run_grade(self.args(definition=definition), submissions=canvas)
+                self.assertEqual(result["grades_written"], 1)
+                self.assertIn("Canvas entered it", plan["grades"][0]["replaces_score"]["why"])
+                self.assertNotIn("replaces", plan["grades"][0])
+        for person in (1, 77):
+            with self.subTest(grader_id=person):
+                with self.assertRaises(operations.OperationError):
+                    self.run_grade(self.args(definition=definition),
+                                   submissions={4: dict(self.submission(4, score=0.0, matches=False), grader_id=person)})
 
     def test_a_score_canvas_says_predates_the_submission_is_graded_and_labelled(self):
         # Observed 2026-11-28: a missing-work zero (grader_id null) left on a late submission.
@@ -913,14 +988,6 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
         self.assertEqual(plan["grades"][0]["replaces_score"]["why"],
                          "Canvas entered it automatically (e.g. missing work) before the current submission")
 
-    def test_a_person_entered_score_before_a_resubmission_is_labelled_as_such(self):
-        stale = dict(self.submission(4, score=18.0, matches=False), grader_id=77)
-        definition = {"grades": [{"student_id": 4, "grade": 14, "criteria": {"_1": {"points": 8}}}]}
-        plan, _, _ = self.run_grade(self.args(definition=definition, dry_run=True), submissions={4: stale})
-        replaced = plan["grades"][0]["replaces_score"]
-        self.assertEqual(replaced["grader_id"], 77)
-        self.assertEqual(replaced["why"], "a person entered it before the current submission")
-
     def late_zero(self, graded_at, score=0.0):
         return dict(self.submission(4, score=score, matches=True), late=True, graded_at=graded_at,
                     submitted_at="2026-11-10T19:05:03Z")
@@ -931,10 +998,11 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
                                          submissions={4: self.late_zero("2026-11-07T05:10:53Z")})
         self.assertEqual(result["grades_written"], 1)
         self.assertEqual(plan["grades"][0]["replaces_score"]["score"], 0.0)
-        person = dict(self.late_zero("2026-11-07T05:10:53Z"), grader_id=77)
-        plan, _, _ = self.run_grade(self.args(definition=definition, dry_run=True), submissions={4: person})
         self.assertEqual(plan["grades"][0]["replaces_score"]["why"],
-                         "a person entered it as a zero before this late submission arrived")
+                         "Canvas entered it automatically (e.g. missing work) as a zero before this late submission arrived")
+        person = dict(self.late_zero("2026-11-07T05:10:53Z"), grader_id=77)      # a person's zero is theirs
+        with self.assertRaises(operations.OperationError):
+            self.run_grade(self.args(definition=definition), submissions={4: person})
         date_only = dict(self.late_zero("2026-11-07"))      # no zone: names no instant, refused
         with self.assertRaises(operations.OperationError):
             self.run_grade(self.args(definition=definition), submissions={4: date_only})
@@ -960,6 +1028,17 @@ class TestGradeWithRubric(GradeFixtures, unittest.TestCase):
             self.run_grade(self.args(definition=definition),
                            submissions={4: self.submission(4, score=12.0, matches=True)})
         self.assertIn("already has score 12.0", str(caught.exception))
+
+    def test_a_persons_grade_before_a_resubmission_still_reads_as_already_graded_for_review(self):
+        args = mock.Mock(course_id="12", student_id="34")
+        args.assignment_id = "22"
+        submission = {"id": 99, "user_id": 34, "workflow_state": "graded", "score": 8.0, "grade": "8",
+                      "graded_at": "2026-11-07T05:10:53Z", "grade_matches_current_submission": False,
+                      "grader_id": 77, "attachments": [{"id": 7, "display_name": "essay.pdf"}]}
+        with mock.patch.object(operations, "guard_get", side_effect=[{"object": {}}, {"object": submission}]), \
+                mock.patch.object(operations, "guard_download_attachment", return_value={"path": "/private/file"}):
+            result = operations.prepare_submission_review(args)
+        self.assertIn("Already graded 8 at 2026-11-07T05:10:53Z: ask the instructor", result["next_step"])
 
     def test_a_stale_score_does_not_read_as_already_graded_for_review(self):
         args = mock.Mock(course_id="12", student_id="34")

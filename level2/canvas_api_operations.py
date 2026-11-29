@@ -459,13 +459,18 @@ def instant(value):
     return parsed if parsed.tzinfo is not None else None
 
 
+def is_person(grader_id):
+    """Only a positive integer id names a person; Canvas's own entries carry null or a negative id."""
+    return isinstance(grader_id, int) and not isinstance(grader_id, bool) and grader_id > 0
+
+
 def stale_score(submission):
-    """A score that predates the work now submitted, so the work is still to be graded: one
-    Canvas itself says does not match the current submission (an automatic missing-work zero,
-    or a grade from before a resubmission; source: app/models/submission.rb
-    #needs_grading_conditions), or a zero on a late submission recorded before it arrived.
-    A zero entered after the work arrived is a real grade."""
-    if submission.get("score") is None or submission.get("excused"):
+    """A score Canvas entered that predates the work now submitted, so the work is still to be
+    graded: one Canvas itself says does not match the current submission (an automatic
+    missing-work zero; source: app/models/submission.rb #needs_grading_conditions), or a zero on
+    a late submission recorded before it arrived. A zero entered after the work arrived is a real
+    grade, and so is anything a person entered, whatever came after it."""
+    if submission.get("score") is None or submission.get("excused") or is_person(submission.get("grader_id")):
         return False
     if submission.get("grade_matches_current_submission") is False:
         return True
@@ -560,6 +565,24 @@ def refuse_auto_grading(args, assignment):
         % (args.assignment_id, args.course_id, rubric_id, args.course_id))
 
 
+def refuse_replacing(args, protected):
+    """A grade, an assessment or an excusal a person may have entered is replaced only when the
+    instructor asked (--replace-existing), and an excusal never: it is undone in Canvas first."""
+    if not protected:
+        return
+    listing = "; ".join("student %s %s" % (student_id, " and ".join(held))
+                        for student_id, _, held in protected)
+    if any(excused for _, excused, _ in protected):
+        raise OperationError("%s; un-excuse the student in Canvas first, because --replace-existing "
+                             "does not replace an excusal" % listing)
+    if not getattr(args, "replace_existing", False):
+        raise OperationError(
+            "%s; pass --replace-existing to replace what is listed (the dry run then shows each "
+            "replaced score and assessment), or change one grade with a guard call: put "
+            "courses/%s/assignments/%s/submissions/%s -d '{\"submission\": {\"posted_grade\": N}}' "
+            "--dry-run" % (listing, args.course_id, args.assignment_id, protected[0][0]))
+
+
 def grade_with_rubric(args):
     """Write every criterion and comment for 1-50 students, and the stated grade for the
     entries that carry one. On an assignment that posts automatically the run first switches
@@ -573,19 +596,11 @@ def grade_with_rubric(args):
     before_policy = "manual" if assignment.get("post_manually") else "automatic"
     switch = before_policy == "automatic" and not getattr(args, "keep_post_policy", False)
     after_policy = "manual" if switch else before_policy
-    rows, writes = [], []
+    rows, writes, protected = [], [], []
     for entry in grades:                                      # every entry, before any write
         student_id, criteria, total, excluded, grade = grade_entry(entry, limits)
         path = submission_path(args, student_id, ("rubric_assessment", "user"))
         submission = guard_get(path).get("object") or {}
-        if grade is not None and submission.get("score") is not None and not stale_score(submission):
-            raise OperationError(
-                "student %s already has score %s (grade %s, graded_at %s); changing a grade is a "
-                "guard call: put courses/%s/assignments/%s/submissions/%s -d "
-                "'{\"submission\": {\"posted_grade\": N}}' --dry-run; an entry without a grade "
-                "would replace the criteria only"
-                % (student_id, submission.get("score"), submission.get("grade"),
-                   submission.get("graded_at"), args.course_id, args.assignment_id, student_id))
         stored = submission.get("rubric_assessment")
         row = {"student_id": student_id,
                "student_name": (submission.get("user") or {}).get("name"),
@@ -595,14 +610,28 @@ def grade_with_rubric(args):
                "existing_assessment": isinstance(stored, dict) and bool(stored),
                "speedgrader_url": speedgrader_url(assignment, student_id)}
         if grade is not None and stale_score(submission):
-            who = ("a person entered it" if submission.get("grader_id") is not None
-                   else "Canvas entered it automatically (e.g. missing work)")
             when = ("before the current submission"
                     if submission.get("grade_matches_current_submission") is False
                     else "as a zero before this late submission arrived")
             row["replaces_score"] = {"score": submission.get("score"), "graded_at": submission.get("graded_at"),
                                      "grader_id": submission.get("grader_id"),
-                                     "why": "%s %s" % (who, when)}
+                                     "why": "Canvas entered it automatically (e.g. missing work) %s" % when}
+        held = []                       # what a person may have entered, which this row would replace
+        if submission.get("excused"):
+            held.append("is excused")
+        if row["existing_assessment"]:
+            held.append("already has a rubric assessment (%d criteria)" % len(stored))
+        if grade is not None and submission.get("score") is not None and not stale_score(submission):
+            held.append("already has score %s (grade %s, graded_at %s, entered by %s)"
+                        % (submission.get("score"), submission.get("grade"), submission.get("graded_at"),
+                           "a person" if is_person(submission.get("grader_id")) else "Canvas"))
+        if held:
+            protected.append((student_id, submission.get("excused"), held))
+            row["replaces"] = {"score": submission.get("score"), "grade": submission.get("grade"),
+                               "graded_at": submission.get("graded_at"),
+                               "entered_by_person": is_person(submission.get("grader_id")),
+                               "assessment": {str(key): {"points": value.get("points"), "comments": value.get("comments")}
+                                              for key, value in (stored or {}).items() if isinstance(value, dict)}}
         if grade is not None and abs(grade - total) > SCORE_TOLERANCE:
             row["difference"] = grade - total
         rows.append(row)
@@ -610,6 +639,7 @@ def grade_with_rubric(args):
         if grade is not None:
             body["submission"] = {"posted_grade": grade}
         writes.append((path, body))
+    refuse_replacing(args, protected)
     phase = operation_phase(args)
     # Under manual posting a grade written to an already-posted submission is still visible, so
     # those students are hidden first; under automatic, grading posts it again regardless
@@ -1138,6 +1168,9 @@ def parser():
     grade.add_argument("--keep-post-policy", action="store_true",
                        help="leave an automatic-posting assignment automatic: every grade, criterion "
                             "and comment is visible to its student the moment it is written")
+    grade.add_argument("--replace-existing", action="store_true",
+                       help="also replace a score a person entered, or an existing rubric "
+                            "assessment, which the dry run shows; an excused student is never replaced")
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     return result
