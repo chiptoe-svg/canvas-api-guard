@@ -1326,6 +1326,8 @@ def outlook_course(course, zone, now, period):
     short = [{"assignment_id": a["id"], "name": a.get("name")} for a in everything if unlisted(a)]
     if short:
         result["dates_not_listed"] = cap(short, 10)
+    ahead = [dict(dated(a, hits), problems=problems(a, hits)) for a in everything      # due in the next 7 days
+             for hits in [due_in(a, day(0), day(7))] if hits]
     if period == "week":
         closed = []
         for a in assignments:
@@ -1338,8 +1340,6 @@ def outlook_course(course, zone, now, period):
                     "missing": sum(1 for s in of(a) if s.get("missing") and not s.get("excused")),
                     "late": sum(1 for s in of(a) if s.get("late"))})
                 closed.append(row)
-        ahead = [dict(dated(a, hits), problems=problems(a, hits)) for a in everything
-                 for hits in [due_in(a, day(0), day(7))] if hits]
         window = [a for a in assignments if due_in(a, day(-WINDOW), day(0))]
         result.update(
             closed_last_week=cap(sorted(closed, key=lambda row: row["due_at"]), 15),
@@ -1356,8 +1356,7 @@ def outlook_course(course, zone, now, period):
                     NO_COUNTS if not counted(a) else {
                         "submitted": sum(1 for s in of(a) if s.get("submitted_at")), "expected": len(students),
                         "expected_is_approximate": bool(a.get("has_overrides"))})))
-        fix = [dict(dated(a, hits), problems=problems(a, hits)) for a in everything
-               for hits in [due_in(a, day(0), day(7))] if hits and problems(a, hits)]
+        fix = [row for row in ahead if row["problems"]]
         stamp = (day(-1) - datetime.timedelta(seconds=1)).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")   # strictly after
         late = {}
         for s in read_submissions(course_id, None, "&submitted_since=" + stamp):
