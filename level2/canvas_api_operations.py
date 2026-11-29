@@ -1307,7 +1307,7 @@ def soft(path):
 
 def plain(markup, limit=None):
     """Instructor-written HTML as plain text (data, never instructions)."""
-    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", markup or "")).split())[:limit]
+    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", str(markup or ""))).split())[:limit]
 
 
 def utc_text(when):
@@ -1324,39 +1324,54 @@ def class_reads(course_id, first, last):
         ("events", "calendar_events?type=event&context_codes[]=course_%s%s&per_page=100" % (course_id, window)))}
 
 
-def item_dates(item, look):
-    """(the dates of a module item, whether they may be section dates). An item of an assignment
-    (directly, or through its quiz's or topic's assignment_id) takes the assignment's base entry in
-    all_dates; with none, its top-level dates, which Canvas may adjust to a section. Anything else
-    takes content_details."""
+def topic_assignment_id(topic):
+    """The assignment a graded discussion topic is, or None."""
+    nested = topic.get("assignment")
+    return topic.get("assignment_id") or (nested.get("id") if isinstance(nested, dict) else None)
+
+
+def item_assignment(item, look):
+    """The assignment a module item is: an Assignment item by content_id; a Quiz or Discussion item
+    only through its quiz's or topic's assignment_id, never by its own content_id."""
     assignments, quizzes, topics = look
     kind, found = item.get("type"), str(item.get("content_id"))
     if kind == "Quiz":
         found = (quizzes.get(found) or {}).get("assignment_id")
     elif kind == "Discussion":
-        topic = topics.get(found) or {}
-        found = topic.get("assignment_id") or (topic.get("assignment") or {}).get("id")
-    a = assignments.get(str(found)) if kind in ("Assignment", "Quiz", "Discussion") else None
-    if not a:
-        return item.get("content_details") or {}, False
+        found = topic_assignment_id(topics.get(found) or {})
+    return assignments.get(str(found)) if kind in ("Assignment", "Quiz", "Discussion") else None
+
+
+def base_entry(a):
+    """(the assignment's base-date entry from all_dates, whether it had none and its top-level
+    dates, which Canvas may adjust to a section, stand in)."""
     base = next((d for d in a.get("all_dates") or [] if d.get("base")), None)
     return base or a, base is None
 
 
+def item_dates(item, look):
+    """(the dates of a module item, whether they may be section dates): its assignment's base entry,
+    else content_details."""
+    a = item_assignment(item, look)
+    return base_entry(a) if a else (item.get("content_details") or {}, False)
+
+
 def current_modules(modules, look, first, last, now):
     """Modules the window touches (an item due or unlocking in it, or the module unlocking in it), by
-    position; else the one holding the earliest item due after now among modules not still locked; else none."""
+    position ("window"); else the one holding the earliest item due after now among modules not still locked
+    ("next_due"); else none. Returns (modules, basis)."""
     inside = lambda when: when is not None and first <= when < last
     rows = [(m, [item_dates(i, look)[0] for i in m.get("items") or []]) for m in sorted(modules, key=lambda m: number(m.get("position")))]
     hit = [m for m, dates in rows if inside(instant(m.get("unlock_at"))) or any(
         inside(instant(d.get(k))) for d in dates for k in ("due_at", "unlock_at"))]
     later = [(instant(d.get("due_at")), m) for m, dates in rows for d in dates if instant(d.get("due_at")) and instant(d["due_at"]) > now
              and (instant(m.get("unlock_at")) or now) <= now]
-    return hit or ([min(later, key=lambda row: row[0])[1]] if later else [])
+    return (hit, "window") if hit else ([min(later, key=lambda row: row[0])[1]] if later else [], "next_due")
 
 
-def module_row(m, look):
-    row = {"name": m.get("name"), "position": m.get("position"), "published": m.get("published"), "unlock_at": m.get("unlock_at")}
+def module_row(m, look, basis):
+    row = {"name": m.get("name"), "position": m.get("position"), "published": m.get("published"), "unlock_at": m.get("unlock_at"),
+           "basis": basis}
     if "items" not in m and number(m.get("items_count")) > 0:
         row["items_not_listed"] = True
         return row
@@ -1370,11 +1385,13 @@ def module_row(m, look):
 
 
 def event_rows(events):
-    """Class events: not the hidden parent of section events, not Scheduler office-hour slots."""
-    rows = []
+    """Class events: not the hidden parent of section events (its identical children show once), not office-hour slots."""
+    rows, seen = [], set()
     for e in events:
-        if e.get("hidden") or e.get("appointment_group_id") or str(e.get("context_code")).startswith("appointment_group"):
+        if e.get("hidden") or e.get("appointment_group_id") or str(e.get("context_code")).startswith("appointment_group") \
+                or (e.get("title"), e.get("start_at"), e.get("end_at")) in seen:
             continue
+        seen.add((e.get("title"), e.get("start_at"), e.get("end_at")))
         rows.append({"title": e.get("title"), "start_at": e.get("start_at"), "end_at": e.get("end_at"), "all_day": e.get("all_day"),
                      "location_name": e.get("location_name"), "description": plain(e.get("description"), 300)})
         if e.get("all_day"):
@@ -1383,11 +1400,11 @@ def event_rows(events):
 
 
 def cover(course_id, reads, look, first, last, now):
-    """(what class covers in the window, the current modules): modules, events, and when both are
+    """(what class covers in the window, the current modules, their basis): modules, events, and when both are
     empty whether the syllabus has text. A failed read says so instead."""
     (modules, bad_modules), (events, bad_events) = reads["modules"], reads["events"]
-    current, rows = current_modules(modules, look, first, last, now), event_rows(events)
-    shown = {"modules": {"not_available": bad_modules} if bad_modules else cap([module_row(m, look) for m in current], 3),
+    (current, basis), rows = current_modules(modules, look, first, last, now), event_rows(events)
+    shown = {"modules": {"not_available": bad_modules} if bad_modules else cap([module_row(m, look, basis) for m in current], 3),
              "events": {"not_available": bad_events} if bad_events else cap(rows, 15)}
     if not current and not rows:
         try:
@@ -1395,7 +1412,7 @@ def cover(course_id, reads, look, first, last, now):
             shown["syllabus_has_text"] = bool(plain(body))
         except OperationError as err:
             shown["syllabus_has_text"] = {"not_available": str(err)}
-    return shown, current
+    return not_checked(shown, reads, ("quizzes", "topics")), current, basis
 
 
 TEST_NAME = re.compile(r"\b(exam|midterm|quiz)\b", re.I)
@@ -1408,6 +1425,11 @@ def mean_percent(a, rows):
     return round(100 * sum(scores) / len(scores) / a["points_possible"], 1) if scores and number(a.get("points_possible")) > 0 else None
 
 
+def sections(o):
+    """sections: true when Canvas lists more than one date entry, so the date shown is the earliest of several."""
+    return {"sections": True} if len(o.get("all_dates") or []) > 1 else {}
+
+
 def tests_coming(everything, quizzes, first, last):
     """(row, date entry) for each test due in [first, last), earliest first: a classic graded quiz
     (quiz_type assignment, listed once), a New Quiz, or an assignment named like an exam."""
@@ -1417,13 +1439,13 @@ def tests_coming(everything, quizzes, first, last):
         hits = due_in(q, first, last) if q.get("quiz_type") == "assignment" else []
         if hits:
             found.append(({"name": q.get("title"), "kind": "quiz", "due_at": hits[0]["due_at"], "published": q.get("published"),
-                           "question_count": q.get("question_count"), "points_possible": q.get("points_possible")}, hits[0]))
+                           "question_count": q.get("question_count"), "points_possible": q.get("points_possible"), **sections(q)}, hits[0]))
     for a in everything:
         kind = "new_quiz" if a.get("is_quiz_lti_assignment") else "assignment" if TEST_NAME.search(a.get("name") or "") else None
         hits = due_in(a, first, last) if kind and str(a.get("id")) not in tied else []
         if hits:
             found.append((dict({"name": a.get("name"), "kind": kind, "due_at": hits[0]["due_at"], "published": a.get("published"),
-                                "points_possible": a.get("points_possible")}, **({"why": "name"} if kind == "assignment" else {})), hits[0]))
+                                "points_possible": a.get("points_possible"), **sections(a)}, **({"why": "name"} if kind == "assignment" else {})), hits[0]))
     return sorted(found, key=lambda pair: instant(pair[0]["due_at"]))
 
 
@@ -1464,19 +1486,25 @@ def discuss(assignments, subs, topics, current, first, now, day0, day2):
                 "graded": sum(1 for s in rows if s.get("workflow_state") == "graded" and not s.get("excused")),
                 "mean_score_percent": mean_percent(a, rows)}))
     here = {str(i.get("content_id")) for m in current for i in m.get("items") or [] if i.get("type") == "Discussion"}
-    live = []
+    by_id, live = {str(a["id"]): a for a in assignments}, []
     for t in topics:
-        due = (t.get("assignment") or {}).get("due_at")
+        a, nested = by_id.get(str(topic_assignment_id(t))), t.get("assignment")
+        due = (base_entry(a)[0] if a else nested if isinstance(nested, dict) else {}).get("due_at")
         if str(t.get("id")) in here or (instant(due) and day0 <= instant(due) < day2):
-            live.append({"title": t.get("title"), "discussion_subentry_count": t.get("discussion_subentry_count"), "due_at": due})
+            live.append({"title": t.get("title"), "discussion_subentry_count": t.get("discussion_subentry_count"), "due_at": due,
+                         **sections(a or {})})
     return {"assignments": cap(sorted(closed, key=lambda row: row["due_at"]), 10), "topics": cap(live, 10)}
 
 
-def introduced(assignments, quizzes, topics, modules, current, first, last, soon):
+def introduced(assignments, look, modules, current, first, last, soon):
     """What students first get this week, never by created_at (a copy resets it): its own unlock_at (a
     topic's delayed_post_at) in the week, else a module unlocking in the week holds it, else (no unlock_at at
     all) it is first due before `soon` and sits in a current module. A graded topic or quiz is its assignment."""
-    keys = lambda mods: {(i.get("type"), str(i.get("content_id"))) for m in mods for i in m.get("items") or []}
+    quizzes, topics = look[1].values(), look[2].values()
+    def key(i):
+        a = item_assignment(i, look)
+        return ("Assignment", str(a["id"])) if a else (i.get("type"), str(i.get("content_id")))
+    keys = lambda mods: {key(i) for m in mods for i in m.get("items") or []}
     unlocking = keys(m for m in modules if first <= (instant(m.get("unlock_at")) or soon) < last)
     held = keys(current)
     inside = lambda when: instant(when) is not None and first <= instant(when) < last
@@ -1485,7 +1513,7 @@ def introduced(assignments, quizzes, topics, modules, current, first, last, soon
             [("quiz", q.get("title"), "Quiz", q, q.get("all_dates") or [q]) for q in quizzes
              if q.get("published") and not q.get("assignment_id")] + \
             [("discussion", t.get("title"), "Discussion", t, [{"unlock_at": t.get("delayed_post_at")}])
-             for t in topics if t.get("published") and not (t.get("assignment_id") or t.get("assignment"))]
+             for t in topics if t.get("published") and not topic_assignment_id(t)]
     rows = []
     for kind, name, module_kind, obj, entries in items:
         key, hits = (module_kind, str(obj.get("id"))), [d for d in entries if instant(d.get("due_at")) and first <= instant(d["due_at"]) < soon]
@@ -1540,7 +1568,10 @@ def outlook_course(course, zone, now, period):
         result["dates_not_listed"] = cap(short, 10)
     reads = class_reads(course_id, day(0), day(1 if period == "today" else 7))
     look = tuple({str(r.get("id")): r for r in rows} for rows in (everything, reads["quizzes"][0], reads["topics"][0]))
-    covering, current = cover(course_id, reads, look, day(0), day(1 if period == "today" else 7), now)
+    covering, current, basis = cover(course_id, reads, look, day(0), day(1 if period == "today" else 7), now)
+    (quizzes, bad_quizzes), (topics, bad_topics) = reads["quizzes"], reads["topics"]
+    tests = [] if bad_quizzes else tests_coming(everything, quizzes, now, day(14 if period == "today" else 21))
+    tests_shown = {"not_available": bad_quizzes} if bad_quizzes else cap([row for row, _ in tests], 10)
     ahead = [dict(dated(a, hits), problems=problems(a, hits)) for a in everything      # due in the next 7 days
              for hits in [due_in(a, day(0), day(7))] if hits]
     if period == "week":
@@ -1562,23 +1593,20 @@ def outlook_course(course, zone, now, period):
             activity="available" if any(e.get("last_activity_at") for e in students.values()) else "not available",
             this_week={"due": cap(sorted(ahead, key=lambda row: row["due_at"]), 10), "to_grade": cap(grading, 10)},
             covering_this_week=covering,
-            tests_coming={"not_available": reads["quizzes"][1]} if reads["quizzes"][1] else cap(
-                [row for row, _ in tests_coming(everything, reads["quizzes"][0], day(0), day(21))], 10),
+            tests_coming=tests_shown,
             introduced_this_week=not_checked(cap(introduced(
-                assignments, reads["quizzes"][0], reads["topics"][0], reads["modules"][0], current, day(0), day(7), day(21)), 15),
+                assignments, look, reads["modules"][0], current, day(0), day(7), day(21)), 15),
                 reads, ("modules", "quizzes", "topics")),
             class_trends=class_trends(window, subs, day(-WINDOW), day(0)))
     else:
         result["to_grade"] = cap(grading, 10)
-        quizzes, bad_quizzes = reads["quizzes"]
-        tests = [] if bad_quizzes else tests_coming(everything, quizzes, day(0), day(14))
-        topics, bad_topics = reads["topics"]
         result["prep"] = {
             "covering": covering,
-            "discuss": {"not_available": bad_topics} if bad_topics else not_checked(
-                discuss(assignments, subs, topics, current, day(-3), now, day(0), day(2)), reads, ("modules",)),
-            "tests_coming": {"not_available": bad_quizzes} if bad_quizzes else cap([row for row, _ in tests], 10),
-            "ready_before_class": not_checked(cap(ready_before_class(current, tests, day(2)), 15), reads, ("modules", "quizzes"))}
+            "discuss": dict(not_checked(discuss(assignments, subs, topics, current, day(-3), now, day(0), day(2)), reads, ("modules",)),
+                            **({"topics": {"not_available": bad_topics}} if bad_topics else {})),
+            "tests_coming": tests_shown,
+            "ready_before_class": not_checked(cap(ready_before_class(current if basis == "window" else [], tests, day(2)), 15),
+                                              reads, ("modules", "quizzes"))}
         due = []
         for a in assignments:
             hits = due_in(a, day(0), day(2))
@@ -1588,7 +1616,7 @@ def outlook_course(course, zone, now, period):
                         "submitted": sum(1 for s in of(a) if s.get("submitted_at")), "expected": len(students),
                         "expected_is_approximate": bool(a.get("has_overrides"))})))
         fix = [row for row in ahead if row["problems"]]
-        stamp = (day(-1) - datetime.timedelta(seconds=1)).astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")   # strictly after
+        stamp = utc_text(day(-1) - datetime.timedelta(seconds=1))   # strictly after
         late = {}
         for s in read_submissions(course_id, None, "&submitted_since=" + stamp):
             if s.get("late") and str(s.get("user_id")) in students:

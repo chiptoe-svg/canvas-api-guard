@@ -392,7 +392,8 @@ courses, assignments, modules, classic quizzes, discussion topics, the course's 
 syllabus text only when nothing else says what class covers (reported as present or absent, never
 printed), the active student roster (names, current score, last activity),
 submission states, grades and times, and submission comments, plus the instructor's
-unread-message count. Every submissions read asks Canvas to leave out each submission's text
+unread-message count. Module and item titles, event titles and locations, and up to 300 characters
+of each event description (instructor-written text, not student text) reach the output. Every submissions read asks Canvas to leave out each submission's text
 body, attachments, preview URL and discussion entries (`exclude_response_fields[]`), so student
 work does not pass through. Comment text does pass through the guard to the program, which
 outputs only each comment's author and time, never the text. If a Canvas deployment ignored
