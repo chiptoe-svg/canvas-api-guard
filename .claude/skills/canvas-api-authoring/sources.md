@@ -1344,6 +1344,7 @@ params:
 fetched: 2026-11-29
 endpoints:
 - POST /api/v1/courses/:course_id/content_migrations
+- GET /api/v1/courses/:course_id/content_migrations
 - GET /api/v1/courses/:course_id/content_migrations/:id
 - GET /api/v1/courses/:course_id/content_migrations/:content_migration_id/migration_issues
 params:
@@ -1380,3 +1381,4 @@ params:
 - all_dates
 - has_overrides
 - published
+- override_assignment_dates

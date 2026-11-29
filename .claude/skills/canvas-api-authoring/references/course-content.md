@@ -566,6 +566,7 @@ The course's own start and end are set only if blank.
 | Verb | Path | Purpose |
 | --- | --- | --- |
 | POST | `/api/v1/courses/:course_id/content_migrations` | Start the copy into this course |
+| GET | `/api/v1/courses/:course_id/content_migrations` | The course's migrations: a copy still under way, or one already completed |
 | GET | `/api/v1/courses/:course_id/content_migrations/:id` | The migration's state; `include[]=audit_info` adds what it stored |
 | GET | `/api/v1/progress/:id` | The job's progress, from `progress_url` |
 | GET | `/api/v1/courses/:course_id/content_migrations/:content_migration_id/migration_issues` | What went wrong or needs review |
@@ -594,9 +595,12 @@ The course's own start and end are set only if blank.
   `app/models/importers/course_content_importer.rb#remove_bad_end_dates!`). Validate all four
   before sending.
 - A date step that fails is caught. The migration still ends `completed`, with only the
-  warning "Couldn't adjust the due dates." (source:
+  warning "Couldn't adjust the due dates.", or "Couldn't adjust dates on assignment %{name}
+  (ID %{id})" for one assignment (source:
   `app/models/importers/course_content_importer.rb#adjust_dates`). Read the issues, and check
-  the dates yourself.
+  the dates yourself. The text is translated, so a non-English Canvas may word it differently.
+- A copy queued but not yet run adds nothing yet, so the target still reads empty. List the
+  target's migrations first, or a second copy can be queued behind the first.
 - Section, student and group due dates are not copied at all. The exporter writes only Mastery
   Paths (`Noop`) overrides (source: `lib/cc/assignment_resources.rb#create_canvas_assignment`).
   A copied assignment has only its "Everyone" dates.
@@ -615,8 +619,15 @@ Used by `course-check`. Evidence: the research notes of 2026-11-29, cited per li
 
 - Assignments: `GET /api/v1/courses/:course_id/assignments?include[]=all_dates` adds
   `all_dates`, with one entry for the base dates (`base: true`) and one per override with its
-  `title`. It also gives `has_overrides` and `published` (docs:
-  https://canvas.instructure.com/doc/api/assignments.html). Over 25 overrides, `all_dates` is
+  `title`. It also gives `published`, and `has_overrides` only to a caller with manage rights,
+  which a teacher of a concluded course lacks (docs:
+  https://canvas.instructure.com/doc/api/assignments.html; source:
+  `lib/api/v1/assignment.rb#assignment_json`). So decide "has section or student dates" from
+  `all_dates`. `override_assignment_dates=false` returns each assignment's base dates; by default
+  a teacher sees a top-level date with overrides applied, such as the latest section date (docs:
+  https://canvas.instructure.com/doc/api/assignments.html; source:
+  `app/controllers/assignments_api_controller.rb#index`, `lib/assignment_override_applicator.rb#assignment_overridden_for`).
+  Over 25 overrides, `all_dates` is
   empty and `all_dates_count` gives the number (source: `lib/api/v1/assignment.rb#ALL_DATES_LIMIT`).
   The peer review date is returned as `peer_reviews_assign_at`, and only for automatic peer
   reviews (source: `lib/api/v1/assignment.rb#extract_peer_review_params`).
@@ -627,5 +638,9 @@ Used by `course-check`. Evidence: the research notes of 2026-11-29, cited per li
   with `delayed_post_at` (docs: https://canvas.instructure.com/doc/api/discussion_topics.html).
 - Pages: the page JSON has `page_id`, `published`, `todo_date` and `publish_at`. It has no
   `lock_at` or `unlock_at` (source: `lib/api/v1/wiki_page.rb#wiki_page_json`).
+- Classic quizzes: a graded quiz has an `assignment_id`, and its due, lock and unlock dates are
+  its assignment's. `show_correct_answers_at` and `hide_correct_answers_at` are shifted by a copy
+  (source: `app/models/importers/course_content_importer.rb#adjust_dates`) but `course-check`
+  lists them as not checked.
 - Not readable as dates at all: dates typed into page, assignment or syllabus text, and the
   settings inside New Quizzes or an LTI tool.

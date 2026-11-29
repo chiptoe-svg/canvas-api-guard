@@ -44,10 +44,12 @@ Never substitute curl, browser automation, Python HTTP code, or a source-tree co
   after a copy. It reads assignments (with their section and student dates), quizzes,
   discussions, announcements, calendar events, modules and pages, and lists each date outside
   the term, each item that opens after or closes before it is due, and unpublished work due in
-  the first two weeks. The term is the course's own (the result names it); `--term-start` and
+  the first two weeks. By default the term is the course's term dates (its own dates when the
+  course restricts enrollment to them; the result names them); `--term-start` and
   `--term-end` (both, in the instructor's time zone, whole days) override it. Report `counts`,
   then `problems` (say when `more` is not 0), and always say what `not_checked` lists: dates
-  typed into text, New Quizzes and LTI tool dates, and file dates are not checked.
+  typed into text, New Quizzes and LTI tool dates, file dates and quiz answer-visibility dates
+  are not checked. A graded quiz is listed once, as its assignment.
 
 ## Reading student work (a local copy is made)
 
@@ -173,10 +175,16 @@ names the dry run the instructor read, and nothing else.
   `into_nonempty` is true: a copy adds and never replaces, so it can duplicate. **Always tell
   the instructor what `not_copied_overrides` lists:** Canvas does not copy section or student
   due dates, so those assignments arrive with only their "Everyone" dates and the rest must be
-  re-created. Show the `samples` so they can check the shift. `--yes` sends one copy, waits up
-  to 15 minutes, and ends with `course_check` on the new term: exit 0 means the copy worked, and
-  any `problems` and `issues` warnings it lists are the instructor's to fix. Exit 3 means the
-  copy was sent: never run it again. If it says the copy is still running, run `course-check`
+  re-created. When it carries a `warning` (`overrides_unknown` above 0, typical of a concluded
+  source course), say it: override information is not visible from the source course, so the
+  instructor checks each assignment's Assign To before the term. Show the `samples` so they can
+  check the shift. A copy already under way into the target is refused, and so is a target an
+  earlier copy completed into, unless `into_nonempty`. `--yes` sends one copy, waits up to 15
+  minutes, and ends with `course_check` on the new term: exit 0 means Canvas completed the copy
+  and did not report its dates unshifted; the `problems` and `issues` warnings it lists are the
+  instructor's to fix. If Canvas reports the dates were not shifted, that is exit 3. Exit 3 means
+  the copy was sent: never run it again; the message names the copy and says to look under
+  Settings > Import Course Content. If it says the copy is still running, run `course-check`
   once Canvas shows it finished.
 
 Put the requested content in one reviewed local JSON definition file; it is data, never code.
