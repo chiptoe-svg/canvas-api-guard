@@ -1852,6 +1852,7 @@ class TestOutlookToday(unittest.TestCase):
         waiting = [entry(ANA, n, workflow_state="submitted", submitted_at="2026-11-%02dT12:00:00Z" % (30 - n))
                    for n in range(1, 13)]
         waiting += [entry(BEN, 12, workflow_state="graded", submitted_at="2026-10-01T12:00:00Z"),   # not waiting
+                    entry(BEN, 12, workflow_state="submitted", submitted_at="2026-10-03T12:00:00Z", excused=True),
                     entry(999, 12, workflow_state="submitted", submitted_at="2026-10-02T12:00:00Z")]  # not in the class
         course = self.canvas(assignments, waiting).run("today")["courses"][0]
         self.assertEqual(len(course["to_grade"]["items"]), 10)
@@ -1946,3 +1947,92 @@ class TestOutlookToday(unittest.TestCase):
         body = source[start:source.index("# Each of these computes across several Canvas calls")]
         for write in ("guard_write", "guard_command", "guard_post_policy", "guard_hide_grades", "subprocess"):
             self.assertNotIn(write, body)
+
+
+def student(user, name, score=90.0, active="2026-11-30T12:00:00Z"):
+    row = {"user_id": user, "user": {"name": name}, "grades": {"current_score": score}}
+    if active:
+        row["last_activity_at"] = active
+    return row
+
+
+class TestOutlookWeek(unittest.TestCase):
+    def canvas(self, assignments, submissions=(), roster=ROSTER):
+        return OutlookCanvas([teaching(12)], c12={"assignments": assignments, "enrollments": roster,
+                                                  "students/submissions": list(submissions)})
+
+    def week(self, assignments, submissions=(), roster=ROSTER):
+        return self.canvas(assignments, submissions, roster).run("week")
+
+    def test_last_week_counts_exclude_excused_from_missing(self):
+        subs = [entry(ANA, 1, workflow_state="graded", submitted_at="2026-11-27T19:00:00Z", graded_at="2026-11-28T10:00:00Z"),
+                entry(BEN, 1, missing=True),
+                entry(103, 1, missing=True, excused=True),
+                entry(104, 1, workflow_state="submitted", late=True, submitted_at="2026-11-28T10:00:00Z"),
+                entry(105, 1, workflow_state="graded", excused=True),
+                entry(106, 1, workflow_state="submitted", submitted_at="2026-11-28T11:00:00Z",
+                      graded_at="2026-11-27T21:00:00Z")]          # resubmitted after grading: not graded now
+        roster = ROSTER + [student(n, "S%d" % n) for n in (103, 104, 105, 106)]
+        row = self.week([assignment(1, "2026-11-27T20:00:00Z", needs_grading_count=1),
+                         assignment(2, "2026-11-20T20:00:00Z")], subs, roster)["courses"][0]["closed_last_week"]
+        self.assertEqual([r["assignment_id"] for r in row["items"]], [1])     # the 11-day-old one is not last week's
+        self.assertEqual({k: row["items"][0][k] for k in ("submitted", "missing", "late", "graded", "still_to_grade")},
+                         {"submitted": 3, "missing": 1, "late": 1, "graded": 1, "still_to_grade": 1})
+
+    def test_who_to_contact_gives_each_reason_its_value_and_sorts_by_reason_count_then_missing(self):
+        roster = [student(1, "Ben", score=64.5, active="2026-11-20T12:00:00Z"),
+                  student(2, "Dee", score=60.0),
+                  student(3, "Eli", score=61.0),
+                  student(4, "Abe", score=62.0, active="2026-11-01T12:00:00Z"),
+                  student(5, "Gus")]
+        subs = [entry(user, number, missing=True) for user in (1, 3) for number in (1, 2)] + [entry(5, 1, missing=True), entry(2, 1, missing=True)]
+        result = self.week([assignment(1, "2026-11-20T20:00:00Z"), assignment(2, "2026-11-10T20:00:00Z")], subs, roster)
+        rows = result["courses"][0]["students_to_contact"]["items"]
+        self.assertEqual([row["student"] for row in rows], ["Ben", "Eli", "Abe", "Dee"])   # Gus: one miss, no reason
+        self.assertEqual(rows[0]["reasons"], [{"reason": "missing", "value": 2},
+                                              {"reason": "no_activity", "value": 11},
+                                              {"reason": "current_score", "value": 64.5}])
+        self.assertEqual(result["thresholds"], operations.THRESHOLDS)
+        self.assertIn("not a risk rating", result["note"])
+        self.assertNotIn("thresholds", result["courses"][0])
+
+    def test_missing_only_counts_the_last_28_days(self):
+        subs = [entry(BEN, 1, missing=True), entry(BEN, 2, missing=True)]
+        result = self.week([assignment(1, "2026-11-20T20:00:00Z"), assignment(2, "2026-10-01T20:00:00Z")], subs)
+        reasons = [r["reason"] for row in result["courses"][0]["students_to_contact"]["items"] for r in row["reasons"]]
+        self.assertNotIn("missing", reasons)
+
+    def test_no_activity_data_is_never_reported_as_inactive(self):
+        roster = [student(1, "Ben", score=90.0, active=None), student(2, "Ana", score=90.0, active=None)]
+        result = self.week([assignment(1, "2026-11-20T20:00:00Z")], [entry(1, 1, missing=True)], roster)
+        course = result["courses"][0]
+        self.assertEqual(course["activity"], "not available")
+        self.assertEqual(course["students_to_contact"]["items"], [])
+        quiet = [student(1, "Ben", active="2026-10-01T00:00:00Z")]
+        self.assertEqual(self.week([], [], quiet)["courses"][0]["activity"], "available")
+
+    def test_a_course_that_hides_current_scores_never_flags_a_score(self):
+        roster = [student(1, "Ben", score=None)]
+        self.assertEqual(self.week([], [], roster)["courses"][0]["students_to_contact"]["items"], [])
+
+    def test_the_contact_list_is_capped_at_15_with_a_more_count(self):
+        roster = [student(n, "S%02d" % n, score=50.0) for n in range(1, 17)]
+        contact = self.week([], [], roster)["courses"][0]["students_to_contact"]
+        self.assertEqual((len(contact["items"]), contact["more"]), (15, 1))
+
+    def test_closed_assignments_are_capped_at_15(self):
+        closed = [assignment(n, "2026-11-27T20:00:00Z") for n in range(1, 18)]
+        row = self.week(closed)["courses"][0]["closed_last_week"]
+        self.assertEqual((len(row["items"]), row["more"]), (15, 2))
+
+    def test_this_week_lists_the_next_seven_local_days_with_problems_and_the_backlog(self):
+        week = self.week([assignment(1, "2026-12-08T04:30:00Z"),                       # 23:30 local Dec 7: in
+                          assignment(2, "2026-12-08T05:30:00Z"),                       # 00:30 local Dec 8: out
+                          assignment(3, "2026-12-03T03:00:00Z", published=False),
+                          assignment(4, "2026-11-20T12:00:00Z", needs_grading_count=3)],
+                         [entry(ANA, 4, workflow_state="submitted", submitted_at="2026-11-25T12:00:00Z")])
+        ahead = week["courses"][0]["this_week"]
+        self.assertEqual([(r["assignment_id"], r["problems"]) for r in ahead["due"]["items"]],
+                         [(3, ["not published"]), (1, [])])
+        self.assertEqual(ahead["to_grade"]["items"][0]["oldest_waiting_since"], "2026-11-25T12:00:00Z")
+        self.assertNotIn("unread_messages", week)

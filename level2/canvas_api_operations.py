@@ -1041,9 +1041,7 @@ def student_attention(args):
 
 # class-outlook: a read-only to-do (today) or wrap-up (week) across the instructor's courses.
 OUTLOOK_COURSES = 10
-THRESHOLDS = {"missing": "2 or more assignments due in the last 28 days",
-              "no_activity": "7 or more days since last activity",
-              "current_score": "under 70"}
+THRESHOLDS = {"missing_assignments": 2, "missing_window_days": 28, "no_activity_days": 7, "current_score_below": 70}
 
 
 def utcnow():
@@ -1156,6 +1154,28 @@ def comments_waiting(assignments, subs, students):
     return sorted(rows, key=lambda row: row["comment_at"])
 
 
+def students_to_contact(students, window_subs, now):
+    """One row per student with at least one reason: facts to check, never a score."""
+    missing = {}
+    for s in window_subs:
+        if s.get("missing") and not s.get("excused"):
+            missing[str(s["user_id"])] = missing.get(str(s["user_id"]), 0) + 1
+    rows = []
+    for user_id, enrollment in students.items():
+        reasons, count = [], missing.get(user_id, 0)
+        seen, score = instant(enrollment.get("last_activity_at")), (enrollment.get("grades") or {}).get("current_score")
+        if count >= THRESHOLDS["missing_assignments"]:
+            reasons.append({"reason": "missing", "value": count})
+        if seen and (now - seen).days >= THRESHOLDS["no_activity_days"]:
+            reasons.append({"reason": "no_activity", "value": (now - seen).days})
+        if isinstance(score, (int, float)) and score < THRESHOLDS["current_score_below"]:
+            reasons.append({"reason": "current_score", "value": score})
+        if reasons:
+            rows.append({"student": (enrollment.get("user") or {}).get("name"), "student_id": enrollment.get("user_id"),
+                         "missing": count, "reasons": reasons})
+    return sorted(rows, key=lambda row: (-len(row["reasons"]), -row["missing"], str(row["student"])))
+
+
 def outlook_course(course, zone, now, period):
     course_id = course["id"]
     everything = all_items("courses/%s/assignments?per_page=100" % course_id)
@@ -1164,12 +1184,14 @@ def outlook_course(course, zone, now, period):
         "courses/%s/enrollments?type[]=StudentEnrollment&state[]=active&per_page=100" % course_id)}
     day = lambda offset: day_start(zone, now, offset)
     within = lambda a, first, last: bool(instant(a.get("due_at"))) and first <= instant(a["due_at"]) < last
+    WINDOW = THRESHOLDS["missing_window_days"]
+    of = lambda a: subs.get(a["id"], [])
     waiting = [a for a in assignments if number(a.get("needs_grading_count")) > 0]
     recent = [a for a in assignments if within(a, day(-14), day(1))]
     if period == "today":
         wanted = waiting + [a for a in assignments if within(a, day(0), day(2))] + recent
     else:
-        wanted = waiting + [a for a in assignments if within(a, day(-28), day(0))]
+        wanted = waiting + [a for a in assignments if within(a, day(-WINDOW), day(0))]
     ids = list(dict.fromkeys(a["id"] for a in wanted))
     with_comments = {a["id"] for a in recent} if period == "today" else set()
     subs = {}
@@ -1179,17 +1201,34 @@ def outlook_course(course, zone, now, period):
                 subs.setdefault(s.get("assignment_id"), []).append(s)
     grading = to_grade(assignments, subs)
     result = {"course_id": str(course_id), "name": course.get("name"),
-              "to_grade_total": sum(row["needs_grading"] for row in grading), "to_grade": cap(grading, 10)}
-    if period == "today":
+              "to_grade_total": sum(row["needs_grading"] for row in grading)}
+    if period == "week":
+        closed = [{"assignment_id": a["id"], "name": a.get("name"), "due_at": a["due_at"],
+                   "submitted": sum(1 for s in of(a) if s.get("submitted_at")),
+                   "missing": sum(1 for s in of(a) if s.get("missing") and not s.get("excused")),
+                   "late": sum(1 for s in of(a) if s.get("late")),
+                   "graded": sum(1 for s in of(a) if s.get("workflow_state") == "graded" and not s.get("excused")),
+                   "still_to_grade": number(a.get("needs_grading_count"))}
+                  for a in assignments if within(a, day(-7), day(0))]
+        ahead = [{"assignment_id": a["id"], "name": a.get("name"), "due_at": a["due_at"], "problems": problems(a)}
+                 for a in everything if within(a, day(0), day(7))]
+        window = [a for a in assignments if within(a, day(-WINDOW), day(0))]
+        result.update(
+            closed_last_week=cap(sorted(closed, key=lambda row: row["due_at"]), 15),
+            students_to_contact=cap(students_to_contact(students, [s for a in window for s in of(a)], now), 15),
+            activity="available" if any(e.get("last_activity_at") for e in students.values()) else "not available",
+            this_week={"due": cap(sorted(ahead, key=lambda row: row["due_at"]), 10), "to_grade": cap(grading, 10)})
+    else:
+        result["to_grade"] = cap(grading, 10)
         due = [{"assignment_id": a["id"], "name": a.get("name"), "due_at": a["due_at"],
                 "day": "today" if instant(a["due_at"]) < day(1) else "tomorrow",
-                "submitted": sum(1 for s in subs.get(a["id"], []) if s.get("submitted_at")),
+                "submitted": sum(1 for s in of(a) if s.get("submitted_at")),
                 "expected": len(students), "expected_is_approximate": bool(a.get("has_overrides"))}
                for a in assignments if within(a, day(0), day(2))]
         fix = [{"assignment_id": a["id"], "name": a.get("name"), "due_at": a["due_at"], "problems": problems(a)}
                for a in everything if within(a, day(0), day(7)) and problems(a)]
         late = [{"assignment_id": a["id"], "name": a.get("name"),
-                 "late": sum(1 for s in subs.get(a["id"], []) if s.get("late") and submitted_since(s, day(-1)))}
+                 "late": sum(1 for s in of(a) if s.get("late") and submitted_since(s, day(-1)))}
                 for a in recent]
         result.update(due=cap(sorted(due, key=lambda row: row["due_at"]), 10),
                       fix_before_due=cap(sorted(fix, key=lambda row: row["due_at"]), 10),
@@ -1223,6 +1262,9 @@ def class_outlook(args):
             unread = None
         result.update(to_grade_total=sum(c["to_grade_total"] for c in courses), unread_messages=unread,
                       note="to_grade counts come from Canvas; New Quizzes' items needing grading may not be counted")
+    else:
+        result.update(thresholds=THRESHOLDS, note="students_to_contact is a list of facts to check, not a risk "
+                      "rating or a prediction; activity can only be shown where Canvas reports it")
     return result
 
 
