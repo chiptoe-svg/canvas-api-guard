@@ -1398,7 +1398,7 @@ class TestGradeBatch(unittest.TestCase):
 
     def sub(self, student_id, score=None, **fields):
         return dict({"user_id": student_id, "score": score, "grader_id": None, "excused": False,
-                     "user": {"name": "Student %d" % student_id}}, **fields)
+                     "user": {"display_name": "Student %d" % student_id}}, **fields)
 
     def run_batch(self, rows, assignment=None, subs=None, yes=False, expect=None, fail_at=None,
                   fail_with=None, proved=True, max_rows=100):
@@ -1408,7 +1408,7 @@ class TestGradeBatch(unittest.TestCase):
         def read(path):
             if path == "courses/12/assignments/22":
                 return {"object": dict(self.ASSIGNMENT, **(assignment or {}))}
-            base = "courses/12/assignments/22/submissions?include[]=user&per_page=100"
+            base = "courses/12/assignments/22/submissions?include[]=user_summary&per_page=100"
             self.assertTrue(path.startswith(base), path)         # the whole list, never one student
             page = int(path.partition("&page=")[2] or 1)
             everyone = list(subs.values())
@@ -1494,6 +1494,21 @@ class TestGradeBatch(unittest.TestCase):
         plan, _ = self.run_batch([(4, 16)], subs={4: self.sub(4)})
         self.assertEqual((plan["class"]["before"]["stdev"], plan["class"]["before"]["mean"]), (None, None))
         self.assertIsNone(plan["class"]["after"]["stdev"])
+
+    def test_the_test_student_is_ignored_everywhere(self):
+        fake = self.sub(9, 50.0, user={"display_name": "Test Student", "fake_student": True})
+        subs = {4: self.sub(4, 10.0), 9: fake, 5: self.sub(5)}
+        plan, _ = self.run_batch([(4, 16)], subs=subs)
+        self.assertEqual(plan["class"]["before"]["graded"], 1)
+        self.assertEqual((plan["class"]["after"]["graded"], plan["class"]["ungraded_after"]), (1, 1))
+        self.refused([(4, 16), (9, 5)], "student 9 has no submission", subs=subs)
+
+    def test_after_statistics_follow_excusals_in_and_out_of_the_batch(self):
+        subs = {4: self.sub(4, 10.0, excused=True), 5: self.sub(5, excused=True), 6: self.sub(6, 20.0)}
+        plan, _ = self.run_batch([(4, 16)], subs=subs)      # 4 is un-excused by the write; 5 stays excused
+        self.assertEqual(plan["class"]["before"]["graded"], 1)
+        self.assertEqual(plan["class"]["after"]["graded"], 2)
+        self.assertEqual(plan["class"]["ungraded_after"], 0)
 
     def test_max_rows_is_bound_into_the_digest(self):
         self.assertNotEqual(self.run_batch([(4, 5)])[0]["plan_digest"],

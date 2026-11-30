@@ -202,7 +202,8 @@ nothing: fix the request and propose a new dry run.
   stdev, min, max), the table (each name, from -> to out of Z, and the markers `extra`,
   `entered_by_person`, `excused: will be un-excused`, `already`) and the `visibility` line. `already`
   rows are not written; all of them is `ALREADY IN PLACE`. Exit 3 lists rows applied, failed and
-  not attempted: never rerun; read back, report, ask.
+  not attempted: never rerun; read back, report, ask. The dry run is bound to the whole class's
+  current scores: if any score in the course changes before approval, run the dry run again.
 - **Releasing is the instructor's click, never this tool's.** The run ends with
   `grades_not_yet_visible`; their one step is Post grades, then **Graded**, in the gradebook: grade,
   criteria and comments appear together for the students who have a grade, and the rest stay hidden

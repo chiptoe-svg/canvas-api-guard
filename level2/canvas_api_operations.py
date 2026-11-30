@@ -836,7 +836,8 @@ def class_stats(scores):
 def grade_batch(args):
     """Write one points grade for each of up to 100 students (--max-rows). Every row is checked
     first and nothing is sent when one is refused; a row already holding its grade is skipped.
-    After an exit 3 never rerun: read the submissions back, report, ask; a new dry run then
+    The Test Student (user_summary's fake_student, from the Canvas source, not yet seen live) is
+    ignored. After an exit 3 never rerun: read the submissions back, report, ask; a new dry run then
     shows the applied rows as already."""
     entries = exact_object(definition_file(args.definition), ("grades",))["grades"]
     if not isinstance(entries, list) or not 1 <= len(entries) <= 100:
@@ -852,8 +853,9 @@ def grade_batch(args):
         raise OperationError("grade-batch writes points only; this assignment's grading_type is %s"
                              % assignment.get("grading_type"))
     out_of = assignment.get("points_possible") or 0
-    listed = {str(row.get("user_id")): row for row in all_items(
-        "courses/%s/assignments/%s/submissions?include[]=user&per_page=100" % (args.course_id, args.assignment_id))}
+    listed = {str(row.get("user_id")): row for row in all_items(       # Test Student left out
+        "courses/%s/assignments/%s/submissions?include[]=user_summary&per_page=100"
+        % (args.course_id, args.assignment_id)) if not (row.get("user") or {}).get("fake_student")}
     problems, rows, writes, seen = [], [], [], set()
     for entry in entries:
         entry = exact_object(entry, ("student_id", "grade"))
@@ -875,7 +877,7 @@ def grade_batch(args):
         submission = listed[student_id]
         score, excused = submission.get("score"), bool(submission.get("excused"))
         already = score is not None and not excused and abs(score - grade) <= SCORE_TOLERANCE
-        rows.append({"student_id": int(student_id), "name": (submission.get("user") or {}).get("name"),
+        rows.append({"student_id": int(student_id), "name": (submission.get("user") or {}).get("display_name"),
                      "entered_score": score, "grade": grade, "out_of": out_of,
                      "markers": [m for m, on in (("extra", grade > out_of),
                                                  ("entered_by_person", score is not None and is_person(submission.get("grader_id"))),
