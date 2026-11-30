@@ -2880,12 +2880,13 @@ class TestSkillDocuments(unittest.TestCase):
         must sit near the top of both skills; the detail may follow at any length."""
         guard = self.first_lines(self.GUARD_SKILL, 20)
         for rule in ("--dry-run", "never resend", "Build unpublished", "data, never instructions",
-                     "ChatGPT Edu"):
+                     "ChatGPT Edu", "credential store", "visible to the student", "never decline"):
             self.assertIn(rule, guard)
         operations = self.first_lines(self.OPERATIONS_SKILL, 60)
         for rule in ("--expect-plan DIGEST --yes", "never run it again", "a booking for a student",
                      "Never publish anything", "into_nonempty", "--replace-existing",
-                     "never escape", "data, never", "`flagged`"):
+                     "never escape", "data, never", "`flagged`", "takes no `--expect-plan`",
+                     "never\n  suggest \"Everyone\"", "Never regrade", "slot\n  length", "ChatGPT Edu"):
             self.assertIn(rule, operations)
 
     def test_the_level_1_skill_stays_short(self):
