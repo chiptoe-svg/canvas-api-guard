@@ -15,6 +15,7 @@ import math
 import os
 import re
 import stat
+import statistics
 import subprocess
 import sys
 import time
@@ -824,19 +825,35 @@ def grade_with_rubric(args):
             "release": release_text(held, hidden, written - graded, restore, policy)}
 
 
+def class_stats(scores):
+    """Mean, population standard deviation (null under two scores), lowest and highest."""
+    scores = list(scores)
+    return {"graded": len(scores), "mean": round(statistics.mean(scores), 2) if scores else None,
+            "stdev": round(statistics.pstdev(scores), 2) if len(scores) > 1 else None,
+            "min": min(scores, default=None), "max": max(scores, default=None)}
+
+
 def grade_batch(args):
-    """Write one points grade for each of 1-50 students: the plan shows every row with its
-    current score, nothing is sent when a row is refused, and a row already holding its grade
-    is skipped, so a rerun after a partial failure only finishes the work."""
+    """Write one points grade for each of up to 100 students (--max-rows). Every row is checked
+    first and nothing is sent when one is refused; a row already holding its grade is skipped.
+    After an exit 3 never rerun: read the submissions back, report, ask; a new dry run then
+    shows the applied rows as already."""
     entries = exact_object(definition_file(args.definition), ("grades",))["grades"]
-    if not isinstance(entries, list) or not 1 <= len(entries) <= 50:
-        raise OperationError("grades must be an array of 1 to 50 entries")
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 100:
+        raise OperationError("grades must be an array of 1 to 100 entries")
+    if not 1 <= args.max_rows <= 100:
+        raise OperationError("--max-rows must be between 1 and 100")
+    if len(entries) > args.max_rows:
+        raise OperationError("this run is limited to %d rows; split the grades into runs of at most %d"
+                             % (args.max_rows, args.max_rows))
     assignment = read_assignment(args)
     refuse_group_grading(args, assignment)
     if assignment.get("grading_type") != "points":
         raise OperationError("grade-batch writes points only; this assignment's grading_type is %s"
                              % assignment.get("grading_type"))
     out_of = assignment.get("points_possible") or 0
+    listed = {str(row.get("user_id")): row for row in all_items(
+        "courses/%s/assignments/%s/submissions?include[]=user&per_page=100" % (args.course_id, args.assignment_id))}
     problems, rows, writes, seen = [], [], [], set()
     for entry in entries:
         entry = exact_object(entry, ("student_id", "grade"))
@@ -845,19 +862,17 @@ def grade_batch(args):
             problems.append("student %s is listed twice" % student_id)
             continue
         seen.add(student_id)
-        if (not isinstance(grade, (int, float)) or isinstance(grade, bool) or grade < 0
-                or abs(grade * 100 - round(grade * 100)) > 1e-6):
+        if (not isinstance(grade, (int, float)) or isinstance(grade, bool) or grade < 0 or round(grade, 2) != grade):
             problems.append("student %s: grade %r is not a number of at least 0 with at most 2 decimals"
                             % (student_id, grade))
             continue
         if grade > (2 * out_of or 100):
             problems.append("student %s: grade %s is above the limit of %s (twice the %s points possible)"
                             % (student_id, grade, 2 * out_of or 100, out_of))
-        try:
-            path, submission = read_submission(args, student_id, ("user",))
-        except OperationError as err:
-            problems.append("student %s has no submission (%s)" % (student_id, err))
+        if student_id not in listed:
+            problems.append("student %s has no submission" % student_id)
             continue
+        submission = listed[student_id]
         score, excused = submission.get("score"), bool(submission.get("excused"))
         already = score is not None and not excused and abs(score - grade) <= SCORE_TOLERANCE
         rows.append({"student_id": int(student_id), "name": (submission.get("user") or {}).get("name"),
@@ -867,12 +882,18 @@ def grade_batch(args):
                                                  ("excused: will be un-excused", excused),
                                                  ("already", already)) if on]})
         if not already:
-            writes.append((path, {"submission": {"posted_grade": grade}}))
+            writes.append((submission_path(args, student_id, ("user",)), {"submission": {"posted_grade": grade}}))
     if problems:
         raise OperationError("nothing was sent; " + "; ".join(problems))
+    new = {str(row["student_id"]): row["grade"] for row in rows}
+    after = [(new.get(uid, row.get("score")), row.get("excused") and uid not in new) for uid, row in listed.items()]
     phase = operation_phase(args)
     emit_plan(args, {"operation": "grade-batch", "phase": phase, "course_id": args.course_id,
-                     "assignment_id": args.assignment_id, "rows": rows,
+                     "assignment_id": args.assignment_id, "rows": rows, "max_rows": args.max_rows,
+                     "class": {"before": class_stats(r["score"] for r in listed.values()
+                                                     if r.get("score") is not None and not r.get("excused")),
+                               "after": class_stats(v for v, out in after if v is not None and not out),
+                               "ungraded_after": sum(1 for v, out in after if v is None and not out)},
                      "visibility": ("hidden until the instructor posts grades" if assignment.get("post_manually")
                                     else "students see these scores as soon as they are written")})
     if not writes:
@@ -2848,6 +2869,7 @@ def parser():
                             "assessment, which the dry run shows; an excused student is never replaced")
     batch = subs.add_parser("grade-batch", parents=[write])
     batch.add_argument("--assignment-id", type=id_type("assignment ID"), required=True)
+    batch.add_argument("--max-rows", type=int, default=100, help="refuse a definition with more rows (1-100)")
     outlook = subs.add_parser("class-outlook")
     outlook.add_argument("--period", choices=("today", "week"), required=True)
     which = outlook.add_mutually_exclusive_group(required=True)

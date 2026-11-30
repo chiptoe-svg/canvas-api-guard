@@ -1,6 +1,6 @@
 ---
 name: canvas-api-operations
-description: Named Canvas operations - today's or this week's class outlook, a course date check, copying a course into a new term, moving its dates around holidays and a new class time, creating or editing Scheduler appointment groups (office hours, presentation slots), rubric create and rubric grading, quiz question regrade, building anything that takes several writes (one approval), submission review and download, students needing attention. Use one whenever it fits; use the API Only guard for everything else.
+description: Named Canvas operations - today's or this week's class outlook, a course date check, copying a course into a new term, moving its dates around holidays and a new class time, creating or editing Scheduler appointment groups (office hours, presentation slots), rubric create and rubric grading, entering several students' scores (grade-batch), quiz question regrade, building anything that takes several writes (one approval), submission review and download, students needing attention. Use one whenever it fits; use the API Only guard for everything else.
 ---
 
 # Canvas specialized operations
@@ -9,7 +9,7 @@ description: Named Canvas operations - today's or this week's class outlook, a c
 opens no network connection. Every Canvas request it makes goes through the root-owned API Only
 guard, with the same host pinning, approval, and audit record.
 
-There are twelve operations, and each one exists because it computes something across several Canvas
+There are thirteen operations, and each one exists because it computes something across several Canvas
 calls or validates structured input. **Anything else - any documented Canvas endpoint, any one-off
 read, any write these do not cover - belongs to the `canvas-api-guard` skill, which can do all of
 it.** A missing named operation is never a reason to decline a Canvas task. Never substitute curl,
@@ -197,11 +197,12 @@ nothing: fix the request and propose a new dry run.
   automatic assignment automatic, and then everything is visible to each student the moment it is
   written. Never pass it unless the instructor asked for that.
 - **`grade-batch`** writes one points grade per student: `--assignment-id A --definition grades.json`,
-  `{"grades": [{"student_id": N, "grade": X}, ...]}`, 1-50 entries. Before approval show the table
-  (each name, current score, from -> to out of Z, and the markers `extra`, `entered_by_person`,
-  `excused: will be un-excused`, `already`) and the `visibility` line. `already` rows are not
-  written; all of them is `ALREADY IN PLACE`. Exit 3 lists rows applied, failed and not attempted:
-  never rerun; read back, report, ask.
+  `{"grades": [{"student_id": N, "grade": X}, ...]}`, 1-100 entries (`--max-rows N` lowers that
+  limit; more rows are refused). Before approval show the class before/after line (graded, mean,
+  stdev, min, max), the table (each name, from -> to out of Z, and the markers `extra`,
+  `entered_by_person`, `excused: will be un-excused`, `already`) and the `visibility` line. `already`
+  rows are not written; all of them is `ALREADY IN PLACE`. Exit 3 lists rows applied, failed and
+  not attempted: never rerun; read back, report, ask.
 - **Releasing is the instructor's click, never this tool's.** The run ends with
   `grades_not_yet_visible`; their one step is Post grades, then **Graded**, in the gradebook: grade,
   criteria and comments appear together for the students who have a grade, and the rest stay hidden

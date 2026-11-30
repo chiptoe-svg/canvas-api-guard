@@ -1393,7 +1393,7 @@ class TestGradeBatch(unittest.TestCase):
     def args(self, dry_run=False):
         args = Args()
         args.assignment_id, args.definition = "22", "unused"
-        args.dry_run, args.yes, args.expect_plan = dry_run, not dry_run, None
+        args.dry_run, args.yes, args.expect_plan, args.max_rows = dry_run, not dry_run, None, 100
         return args
 
     def sub(self, student_id, score=None, **fields):
@@ -1401,25 +1401,26 @@ class TestGradeBatch(unittest.TestCase):
                      "user": {"name": "Student %d" % student_id}}, **fields)
 
     def run_batch(self, rows, assignment=None, subs=None, yes=False, expect=None, fail_at=None,
-                  fail_with=None, proved=True):
+                  fail_with=None, proved=True, max_rows=100):
         grades = {"grades": [{"student_id": s, "grade": g} for s, g in rows]}
         subs = subs if subs is not None else {s: self.sub(s) for s, _ in rows}
         sent = self.sent = []
         def read(path):
             if path == "courses/12/assignments/22":
                 return {"object": dict(self.ASSIGNMENT, **(assignment or {}))}
-            student_id = int(path.split("/submissions/")[1].split("?")[0])
-            if student_id not in subs:
-                raise operations.OperationError("API Only guard failed: 404")
-            self.assertIn("include[]=user", path)
-            return {"object": subs[student_id]}
+            base = "courses/12/assignments/22/submissions?include[]=user&per_page=100"
+            self.assertTrue(path.startswith(base), path)         # the whole list, never one student
+            page = int(path.partition("&page=")[2] or 1)
+            everyone = list(subs.values())
+            return {"items": everyone[2 * page - 2:2 * page],      # two to a page: every page is read
+                    "next": base + "&page=%d" % (page + 1) if len(everyone) > 2 * page else None}
         def put(verb, path, body, phase, extra=None):
             sent.append((path, body, phase))
             if phase == "yes" and fail_at == len(sent):
                 raise fail_with or operations.GuardUncertain("uncertain")
             return None if phase == "dry-run" else {"changes": [{"field": "posted_grade", "match": proved}]}
         args = self.args(dry_run=not yes)
-        args.expect_plan = expect
+        args.expect_plan, args.max_rows = expect, max_rows
         with mock.patch.object(operations, "definition_file", return_value=grades), \
                 mock.patch.object(operations, "guard_get", side_effect=read), \
                 mock.patch.object(operations, "guard_write", side_effect=put), \
@@ -1439,19 +1440,25 @@ class TestGradeBatch(unittest.TestCase):
 
     def test_refusals_list_every_offending_row(self):
         self.refused([(4, 5), (4, 6)], "student 4")                       # duplicate
-        message = self.refused([(4, 5), (9, 5)], "student 9", subs={4: self.sub(4)})   # no submission
+        message = self.refused([(4, 5), (9, 5)], "student 9 has no submission", subs={4: self.sub(4)})
         self.assertNotIn("student 4", message)
+        for bad in (float("nan"), float("inf"), 1e308):                  # a refusal, never a traceback
+            self.refused([(4, bad)], "student 4")
+        self.run_batch([(4, 100)], assignment={"points_possible": 0})     # 100 passes on a 0-point assignment
         message = self.refused([(4, "5"), (5, -1), (6, 5.123), (7, True)], "student 7")
         for student in "456":
             self.assertIn("student %s" % student, message)
         message = self.refused([(4, 41), (5, 40), (6, 3)], "student 4")   # above 2 x 20
         self.assertNotIn("student 5", message)
         self.refused([(4, 101)], "student 4", assignment={"points_possible": 0})
+        self.refused([(4, 5), (5, 5)], "limited to 1 rows; split the grades into runs of at most 1", max_rows=1)
+        self.refused([(4, 5)], "between 1 and 100", max_rows=0)
+        self.refused([(4, 5)], "between 1 and 100", max_rows=101)
         self.refused([(4, 5)], "points", assignment={"grading_type": "letter_grade"})
         self.refused([(4, 5)], "group assignment", assignment={"group_category_id": 3})
 
     def test_the_definition_has_one_to_fifty_exact_entries(self):
-        for rows in ([], [(n, 1) for n in range(1, 52)]):
+        for rows in ([], [(n, 1) for n in range(1, 102)]):
             self.refused(rows, "grades")
         with mock.patch.object(operations, "definition_file",
                                return_value={"grades": [{"student_id": 4, "grade": 1, "x": 1}]}), \
@@ -1475,6 +1482,22 @@ class TestGradeBatch(unittest.TestCase):
         self.assertEqual(plan["visibility"], "hidden until the instructor posts grades")
         plan, _ = self.run_batch([(4, 1)], assignment={"post_manually": False})
         self.assertEqual(plan["visibility"], "students see these scores as soon as they are written")
+
+    def test_the_plan_carries_whole_class_statistics_from_the_full_list(self):
+        subs = {4: self.sub(4, 10.0), 5: self.sub(5, 99.0, excused=True), 6: self.sub(6, 20.0),
+                7: self.sub(7), 8: self.sub(8)}
+        plan, _ = self.run_batch([(4, 16), (7, 8)], subs=subs)
+        self.assertEqual(plan["class"]["before"], {"graded": 2, "mean": 15.0, "stdev": 5.0, "min": 10.0, "max": 20.0})
+        self.assertEqual(plan["class"]["after"], {"graded": 3, "mean": 14.67, "stdev": 4.99, "min": 8, "max": 20.0})
+        self.assertEqual(plan["class"]["ungraded_after"], 1)            # student 8 only; 5 is excused
+        self.assertEqual(plan["max_rows"], 100)
+        plan, _ = self.run_batch([(4, 16)], subs={4: self.sub(4)})
+        self.assertEqual((plan["class"]["before"]["stdev"], plan["class"]["before"]["mean"]), (None, None))
+        self.assertIsNone(plan["class"]["after"]["stdev"])
+
+    def test_max_rows_is_bound_into_the_digest(self):
+        self.assertNotEqual(self.run_batch([(4, 5)])[0]["plan_digest"],
+                            self.run_batch([(4, 5)], max_rows=30)[0]["plan_digest"])
 
     def test_every_row_already_in_place_sends_nothing(self):
         for yes in (False, True):
@@ -1505,9 +1528,8 @@ class TestGradeBatch(unittest.TestCase):
         with self.assertRaises(operations.GuardUncertain) as caught:
             self.run_batch(rows, yes=True, expect=digest, fail_at=2)
         message = str(caught.exception)
-        self.assertIn("applied: 4", message)
-        self.assertIn("failed (uncertain): 5", message)
-        self.assertIn("not attempted: 6", message)
+        self.assertTrue(message.startswith("grade-batch stopped; applied: 4; failed (uncertain): 5; "
+                                           "not attempted: 6; "), message)
         self.assertEqual(len(self.sent), 2)
         with self.assertRaises(operations.GuardUncertain):          # an unproved read-back is uncertain too
             self.run_batch(rows, yes=True, expect=digest, proved=False)
