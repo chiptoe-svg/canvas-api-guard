@@ -1397,7 +1397,7 @@ class TestGradeBatch(unittest.TestCase):
         return args
 
     def sub(self, student_id, score=None, **fields):
-        return dict({"user_id": student_id, "score": score, "grader_id": None, "excused": False,
+        return dict({"user_id": student_id, "score": score, "entered_score": score, "grader_id": None, "excused": False,
                      "user": {"display_name": "Student %d" % student_id}}, **fields)
 
     def run_batch(self, rows, assignment=None, subs=None, yes=False, expect=None, fail_at=None,
@@ -1529,6 +1529,29 @@ class TestGradeBatch(unittest.TestCase):
     def test_clearing_an_excused_student_is_refused(self):
         self.refused([(4, None)], "student 4 is excused; un-excuse in Canvas first",
                      subs={4: self.sub(4, excused=True)})
+
+    def test_the_before_value_is_the_entered_score_not_the_penalised_one(self):
+        late = {"score": 9.0, "entered_score": 10.0, "late": True}       # a 1 point late penalty
+        plan, _ = self.run_batch([(4, 10)], subs={4: self.sub(4, **late)})
+        self.assertEqual(plan["rows"][0]["entered_score"], 10.0)
+        self.assertEqual(plan["rows"][0]["markers"], ["already"])
+        self.assertEqual(self.sent, [])
+        plan, _ = self.run_batch([(4, 10)], subs={4: self.sub(4, score=8.1, entered_score=9.0, late=True)})
+        self.assertEqual((plan["rows"][0]["entered_score"], plan["rows"][0]["markers"]), (9.0, []))
+        self.assertEqual(len(self.sent), 1)
+
+    def test_class_statistics_use_entered_scores(self):
+        subs = {4: self.sub(4, score=9.0, entered_score=10.0), 5: self.sub(5, score=18.0, entered_score=20.0)}
+        plan, _ = self.run_batch([(4, 12)], subs=subs)
+        self.assertEqual(plan["class"]["before"]["mean"], 15.0)
+        self.assertEqual(plan["class"]["after"]["mean"], 16.0)
+
+    def test_a_missing_entered_score_falls_back_to_score_and_says_so(self):
+        sub = self.sub(4, 9.0)
+        del sub["entered_score"]
+        plan, _ = self.run_batch([(4, 10)], subs={4: sub})
+        self.assertEqual((plan["rows"][0]["entered_score"], plan["rows"][0]["markers"]),
+                         (9.0, ["late_penalty_unknown"]))
 
     def test_max_rows_is_bound_into_the_digest(self):
         self.assertNotEqual(self.run_batch([(4, 5)])[0]["plan_digest"],

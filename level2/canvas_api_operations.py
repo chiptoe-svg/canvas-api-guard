@@ -22,7 +22,7 @@ import time
 import zoneinfo
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.23.0"
+USER_AGENT = "canvas-api-operations/0.23.1"
 MAX_REVIEW_ATTACHMENTS = 500
 MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
 MAX_FILE_BYTES = 500 * 1024 ** 2   # API Only's per-attachment limit (MAX_DOWNLOAD_BYTES)
@@ -834,7 +834,9 @@ def class_stats(scores):
 
 
 def grade_batch(args):
-    """Write one points grade (null clears it) for each of up to 100 students (--max-rows). Every row is checked
+    """Compare and show entered_score, the grade before any late penalty (score is after it);
+    a row with only score is marked late_penalty_unknown.
+    Write one points grade (null clears it) for each of up to 100 students (--max-rows). Every row is checked
     first and nothing is sent when one is refused; a row already holding its grade is skipped.
     The Test Student (user_summary's fake_student, from the Canvas source, not yet seen live) is
     ignored. After an exit 3 never rerun: read the submissions back, report, ask; a new dry run then
@@ -856,6 +858,8 @@ def grade_batch(args):
     listed = {str(row.get("user_id")): row for row in all_items(       # Test Student left out
         "courses/%s/assignments/%s/submissions?include[]=user_summary&per_page=100"
         % (args.course_id, args.assignment_id)) if not (row.get("user") or {}).get("fake_student")}
+    entered = {uid: row["entered_score"] if row.get("entered_score") is not None else row.get("score")
+               for uid, row in listed.items()}      # never score: Canvas reports it after a late penalty
     problems, rows, writes, seen = [], [], [], set()
     for entry in entries:
         entry = exact_object(entry, ("student_id", "grade"))
@@ -876,7 +880,7 @@ def grade_batch(args):
             problems.append("student %s has no submission" % student_id)
             continue
         submission = listed[student_id]
-        score, excused = submission.get("score"), bool(submission.get("excused"))
+        score, excused = entered[student_id], bool(submission.get("excused"))
         if grade is None and excused:
             problems.append("student %s is excused; un-excuse in Canvas first" % student_id)
             continue
@@ -887,18 +891,20 @@ def grade_batch(args):
                      "markers": [m for m, on in (("cleared", grade is None), ("extra", grade is not None and grade > out_of),
                                                  ("entered_by_person", score is not None and is_person(submission.get("grader_id"))),
                                                  ("excused: will be un-excused", excused),
-                                                 ("already", already)) if on]})
+                                                 ("already", already),
+                                                 ("late_penalty_unknown", submission.get("entered_score") is None
+                                                  and submission.get("score") is not None)) if on]})
         if not already:
             writes.append((submission_path(args, student_id, ("user",)), {"submission": {"posted_grade": "" if grade is None else grade}}))
     if problems:
         raise OperationError("nothing was sent; " + "; ".join(problems))
     new = {str(row["student_id"]): row["grade"] for row in rows}
-    after = [(new.get(uid, row.get("score")), row.get("excused") and uid not in new) for uid, row in listed.items()]
+    after = [(new.get(uid, entered[uid]), row.get("excused") and uid not in new) for uid, row in listed.items()]
     phase = operation_phase(args)
     emit_plan(args, {"operation": "grade-batch", "phase": phase, "course_id": args.course_id,
                      "assignment_id": args.assignment_id, "rows": rows, "max_rows": args.max_rows,
-                     "class": {"before": class_stats(r["score"] for r in listed.values()
-                                                     if r.get("score") is not None and not r.get("excused")),
+                     "class": {"before": class_stats(entered[uid] for uid, r in listed.items()
+                                                     if entered[uid] is not None and not r.get("excused")),
                                "after": class_stats(v for v, out in after if v is not None and not out),
                                "ungraded_after": sum(1 for v, out in after if v is None and not out)},
                      "visibility": ("hidden until the instructor posts grades" if assignment.get("post_manually")
