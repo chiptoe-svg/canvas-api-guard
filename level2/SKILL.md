@@ -197,7 +197,8 @@ nothing: fix the request and propose a new dry run.
   automatic assignment automatic, and then everything is visible to each student the moment it is
   written. Never pass it unless the instructor asked for that.
 - **`grade-batch`** writes one points grade per student: `--assignment-id A --definition grades.json`,
-  `{"grades": [{"student_id": N, "grade": X}, ...]}`, 1-100 entries (`--max-rows N` lowers that
+  `{"grades": [{"student_id": N, "grade": X}, ...]}` (`"grade": null` clears that score, marker
+  `cleared`; an excused student is refused), 1-100 entries (`--max-rows N` lowers that
   limit; more rows are refused). Before approval show the class before/after line (graded, mean,
   stdev, min, max), the table (each name, from -> to out of Z, and the markers `extra`,
   `entered_by_person`, `excused: will be un-excused`, `already`) and the `visibility` line. `already`

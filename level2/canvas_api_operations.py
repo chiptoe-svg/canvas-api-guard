@@ -834,7 +834,7 @@ def class_stats(scores):
 
 
 def grade_batch(args):
-    """Write one points grade for each of up to 100 students (--max-rows). Every row is checked
+    """Write one points grade (null clears it) for each of up to 100 students (--max-rows). Every row is checked
     first and nothing is sent when one is refused; a row already holding its grade is skipped.
     The Test Student (user_summary's fake_student, from the Canvas source, not yet seen live) is
     ignored. After an exit 3 never rerun: read the submissions back, report, ask; a new dry run then
@@ -864,11 +864,12 @@ def grade_batch(args):
             problems.append("student %s is listed twice" % student_id)
             continue
         seen.add(student_id)
-        if (not isinstance(grade, (int, float)) or isinstance(grade, bool) or grade < 0 or round(grade, 2) != grade):
+        if grade is not None and (not isinstance(grade, (int, float)) or isinstance(grade, bool)
+                                  or grade < 0 or round(grade, 2) != grade):
             problems.append("student %s: grade %r is not a number of at least 0 with at most 2 decimals"
                             % (student_id, grade))
             continue
-        if grade > (2 * out_of or 100):
+        if grade is not None and grade > (2 * out_of or 100):
             problems.append("student %s: grade %s is above the limit of %s (twice the %s points possible)"
                             % (student_id, grade, 2 * out_of or 100, out_of))
         if student_id not in listed:
@@ -876,15 +877,19 @@ def grade_batch(args):
             continue
         submission = listed[student_id]
         score, excused = submission.get("score"), bool(submission.get("excused"))
-        already = score is not None and not excused and abs(score - grade) <= SCORE_TOLERANCE
+        if grade is None and excused:
+            problems.append("student %s is excused; un-excuse in Canvas first" % student_id)
+            continue
+        already = not excused and (score is None if grade is None
+                                   else score is not None and abs(score - grade) <= SCORE_TOLERANCE)
         rows.append({"student_id": int(student_id), "name": (submission.get("user") or {}).get("display_name"),
                      "entered_score": score, "grade": grade, "out_of": out_of,
-                     "markers": [m for m, on in (("extra", grade > out_of),
+                     "markers": [m for m, on in (("cleared", grade is None), ("extra", grade is not None and grade > out_of),
                                                  ("entered_by_person", score is not None and is_person(submission.get("grader_id"))),
                                                  ("excused: will be un-excused", excused),
                                                  ("already", already)) if on]})
         if not already:
-            writes.append((submission_path(args, student_id, ("user",)), {"submission": {"posted_grade": grade}}))
+            writes.append((submission_path(args, student_id, ("user",)), {"submission": {"posted_grade": "" if grade is None else grade}}))
     if problems:
         raise OperationError("nothing was sent; " + "; ".join(problems))
     new = {str(row["student_id"]): row["grade"] for row in rows}

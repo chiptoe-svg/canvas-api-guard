@@ -1510,6 +1510,26 @@ class TestGradeBatch(unittest.TestCase):
         self.assertEqual(plan["class"]["after"]["graded"], 2)
         self.assertEqual(plan["class"]["ungraded_after"], 0)
 
+    def test_a_null_grade_clears_that_students_score(self):
+        subs = {4: self.sub(4, 12.0), 5: self.sub(5), 6: self.sub(6, 20.0), 7: self.sub(7, 8.0)}
+        plan, _ = self.run_batch([(4, None), (5, None)], subs=subs)
+        rows = {row["student_id"]: row for row in plan["rows"]}
+        self.assertEqual((rows[4]["grade"], rows[4]["entered_score"], rows[4]["markers"]), (None, 12.0, ["cleared"]))
+        self.assertEqual(rows[5]["markers"], ["cleared", "already"])          # nothing to clear
+        self.assertEqual([s[0].split("/submissions/")[1][0] for s in self.sent], ["4"])
+        self.assertEqual(plan["class"]["after"]["graded"], 2)                  # 6 and 7 stay graded
+        self.assertEqual(plan["class"]["ungraded_after"], 2)                   # 4 and 5
+        digest = plan["plan_digest"]
+        self.run_batch([(4, None), (5, None)], subs=subs, yes=True, expect=digest)
+        self.assertEqual(self.sent, [("courses/12/assignments/22/submissions/4?include[]=user",
+                                      {"submission": {"posted_grade": ""}}, "yes")])
+        _, result = self.run_batch([(5, None)], subs=subs)
+        self.assertEqual(result["result"], "ALREADY IN PLACE")
+
+    def test_clearing_an_excused_student_is_refused(self):
+        self.refused([(4, None)], "student 4 is excused; un-excuse in Canvas first",
+                     subs={4: self.sub(4, excused=True)})
+
     def test_max_rows_is_bound_into_the_digest(self):
         self.assertNotEqual(self.run_batch([(4, 5)])[0]["plan_digest"],
                             self.run_batch([(4, 5)], max_rows=30)[0]["plan_digest"])

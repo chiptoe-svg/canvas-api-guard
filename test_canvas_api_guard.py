@@ -1023,6 +1023,22 @@ class TestEvidence(GuardTestCase):
         self.assertFalse(guard.compare_fields({"submission": {"posted_grade": "pass"}}, {},
                                               {"entered_grade": "incomplete"})[0]["match"])
 
+    def test_clearing_a_grade_is_proved_by_a_null_read_back_and_only_by_that(self):
+        """posted_grade "" clears a grade; Canvas then returns entered_grade and grade as null."""
+        self.assertTrue(guard.matches("", None))
+        self.assertTrue(guard.matches(" ", ""))
+        self.assertFalse(guard.matches("", "18"))
+        held = {"id": 3, "user_id": 3, "grade": "18", "entered_grade": "18", "score": 18.0,
+                "entered_score": 18.0, "excused": False}
+        cleared = dict(held, grade=None, entered_grade=None, score=None, entered_score=None)
+        for after, code in ((cleared, 0), (held, 3)):          # a clear Canvas ignored stays a mismatch
+            with mock.patch("urllib.request.urlopen",
+                            side_effect=[FakeResponse(payload=held), FakeResponse(payload=cleared),
+                                         FakeResponse(payload=after)]):
+                result, _ = self.run_main(["put", "courses/1/assignments/2/submissions/3", "--yes",
+                                           "-d", '{"submission": {"posted_grade": ""}}'])
+            self.assertEqual(result, code)
+
     def test_before_and_after_are_read_from_the_same_field(self):
         """The before object may lack the field the after object proved the grade with;
         honestly report no before value rather than one read from a different field."""
@@ -3310,7 +3326,7 @@ class TestGuardHeader(unittest.TestCase):
             return handle.read()
 
     def test_the_version_is_pinned(self):
-        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.25.0")
+        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.25.1")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):
         """The map must be derived truth, not a copy that can silently go stale."""

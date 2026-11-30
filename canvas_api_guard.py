@@ -60,7 +60,7 @@ import argparse, datetime, getpass, hashlib, json, os, pwd, re, stat, subprocess
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.25.0"
+USER_AGENT = "canvas-api-guard/1.25.1"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -911,6 +911,8 @@ def matches(requested, got, field=None):
     if field in RICH_TEXT_FIELDS and isinstance(requested, str) and isinstance(got, str) \
             and requested != got:
         got = OVERRIDE_SCRIPTS.sub("", OVERRIDE_LINKS.sub("", got))
+    if isinstance(requested, str) and not requested.strip():     # a cleared grade reads back null
+        return got is None or (isinstance(got, str) and not got.strip())
     want, have = number_or_none(requested), number_or_none(got)
     if want is not None and have is not None:
         return abs(have - want) <= SCORE_TOLERANCE

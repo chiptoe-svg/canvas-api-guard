@@ -173,6 +173,7 @@ correlation sources.
   anchored table in `post_read_path`, built from the POST path and the validated id, never from
   response URLs). A body wrapped in one key, `{"late_policy": {...}}`, is compared with the
   read-back's single inner object of that same key.
+- Clearing a grade (1.25.1, found live). `posted_grade` of `""` clears it and Canvas then returns `entered_grade` and `grade` as null, which an exact comparison called a mismatch, so a correct clear always ended exit 3. An empty requested value now matches a null or empty read-back; a clear Canvas ignored leaves the old grade and still mismatches.
 - Rich-text read-backs (1.25.0, found live). Canvas adds the account's mobile overrides to the
   rich-text fields it returns over the API: one `<link rel="stylesheet" href=...>` per override
   stylesheet in front and one `<script src=...></script>` per override script behind
