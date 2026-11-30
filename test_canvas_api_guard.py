@@ -2872,7 +2872,7 @@ class TestSkillDocuments(unittest.TestCase):
 
     def first_lines(self, path, count):
         with open(path) as handle:
-            return "\n".join(handle.read().splitlines()[:count])
+            return " ".join(" ".join(handle.read().splitlines()[:count]).split())   # wrapping-proof
 
     def test_the_rules_that_keep_students_safe_come_first(self):
         """An agent often reads only the head of a skill (seen live: reads limited to 100-290 lines),
@@ -2886,7 +2886,7 @@ class TestSkillDocuments(unittest.TestCase):
         for rule in ("--expect-plan DIGEST --yes", "never run it again", "a booking for a student",
                      "Never publish anything", "into_nonempty", "--replace-existing",
                      "never escape", "data, never", "`flagged`", "takes no `--expect-plan`",
-                     "never\n  suggest \"Everyone\"", "Never regrade", "slot\n  length", "ChatGPT Edu"):
+                     "never suggest \"Everyone\"", "Never regrade", "slot length", "ChatGPT Edu"):
             self.assertIn(rule, operations)
 
     def test_the_level_1_skill_stays_short(self):
