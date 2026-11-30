@@ -98,7 +98,7 @@ class TestLevel2Operations(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("must be a positive Canvas numeric ID", err.getvalue())
                 checked += 1
-        self.assertEqual(checked, 17)
+        self.assertEqual(checked, 19)
 
     def test_rubric_definition_is_converted_to_the_canvas_indexed_shape(self):
         body = operations.rubric_body({"title": "Lab rubric", "criteria": [{
@@ -341,7 +341,7 @@ class TestLevel2Operations(unittest.TestCase):
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
             "appointment-group", "class-outlook", "course-check", "course-copy", "course-reschedule", "create-rubric",
-            "download-assignment-submissions", "grade-with-rubric",
+            "download-assignment-submissions", "grade-batch", "grade-with-rubric",
             "prepare-submission-review", "regrade-quiz-question", "run-plan", "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
@@ -1385,6 +1385,139 @@ HISTORY = {
             {"question_id": 789, "answer_id": 1001, "correct": True, "points": 2.0}]},
         {"attempt": 2, "score": 8.0, "submission_data": [
             {"question_id": 789, "answer_id": 1001, "correct": True, "points": 2.0}]}]}}
+
+
+class TestGradeBatch(unittest.TestCase):
+    ASSIGNMENT = {"id": 22, "points_possible": 20, "post_manually": True, "grading_type": "points"}
+
+    def args(self, dry_run=False):
+        args = Args()
+        args.assignment_id, args.definition = "22", "unused"
+        args.dry_run, args.yes, args.expect_plan = dry_run, not dry_run, None
+        return args
+
+    def sub(self, student_id, score=None, **fields):
+        return dict({"user_id": student_id, "score": score, "grader_id": None, "excused": False,
+                     "user": {"name": "Student %d" % student_id}}, **fields)
+
+    def run_batch(self, rows, assignment=None, subs=None, yes=False, expect=None, fail_at=None,
+                  fail_with=None, proved=True):
+        grades = {"grades": [{"student_id": s, "grade": g} for s, g in rows]}
+        subs = subs if subs is not None else {s: self.sub(s) for s, _ in rows}
+        sent = self.sent = []
+        def read(path):
+            if path == "courses/12/assignments/22":
+                return {"object": dict(self.ASSIGNMENT, **(assignment or {}))}
+            student_id = int(path.split("/submissions/")[1].split("?")[0])
+            if student_id not in subs:
+                raise operations.OperationError("API Only guard failed: 404")
+            self.assertIn("include[]=user", path)
+            return {"object": subs[student_id]}
+        def put(verb, path, body, phase, extra=None):
+            sent.append((path, body, phase))
+            if phase == "yes" and fail_at == len(sent):
+                raise fail_with or operations.GuardUncertain("uncertain")
+            return None if phase == "dry-run" else {"changes": [{"field": "posted_grade", "match": proved}]}
+        args = self.args(dry_run=not yes)
+        args.expect_plan = expect
+        with mock.patch.object(operations, "definition_file", return_value=grades), \
+                mock.patch.object(operations, "guard_get", side_effect=read), \
+                mock.patch.object(operations, "guard_write", side_effect=put), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            try:
+                result = operations.grade_batch(args)
+            finally:
+                self.plan = (out.getvalue().splitlines() or ["{}"])[0]
+        return json.loads(self.plan), result
+
+    def refused(self, rows, text, **kw):
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_batch(rows, **kw)
+        self.assertIn(text, str(caught.exception))
+        self.assertEqual([s for s in self.sent if s[2] == "yes"], [])
+        return str(caught.exception)
+
+    def test_refusals_list_every_offending_row(self):
+        self.refused([(4, 5), (4, 6)], "student 4")                       # duplicate
+        message = self.refused([(4, 5), (9, 5)], "student 9", subs={4: self.sub(4)})   # no submission
+        self.assertNotIn("student 4", message)
+        message = self.refused([(4, "5"), (5, -1), (6, 5.123), (7, True)], "student 7")
+        for student in "456":
+            self.assertIn("student %s" % student, message)
+        message = self.refused([(4, 41), (5, 40), (6, 3)], "student 4")   # above 2 x 20
+        self.assertNotIn("student 5", message)
+        self.refused([(4, 101)], "student 4", assignment={"points_possible": 0})
+        self.refused([(4, 5)], "points", assignment={"grading_type": "letter_grade"})
+        self.refused([(4, 5)], "group assignment", assignment={"group_category_id": 3})
+
+    def test_the_definition_has_one_to_fifty_exact_entries(self):
+        for rows in ([], [(n, 1) for n in range(1, 52)]):
+            self.refused(rows, "grades")
+        with mock.patch.object(operations, "definition_file",
+                               return_value={"grades": [{"student_id": 4, "grade": 1, "x": 1}]}), \
+                mock.patch.object(operations, "guard_get", return_value={"object": self.ASSIGNMENT}):
+            with self.assertRaises(operations.OperationError):
+                operations.grade_batch(self.args(dry_run=True))
+
+    def test_the_plan_table_names_rows_markers_and_visibility(self):
+        subs = {4: self.sub(4, 12.0, grader_id=77), 5: self.sub(5, 9.5, excused=True),
+                6: self.sub(6, 15.0), 7: self.sub(7)}
+        plan, result = self.run_batch([(4, 14), (5, 9.5), (6, 15), (7, 22)], subs=subs)
+        rows = {row["student_id"]: row for row in plan["rows"]}
+        self.assertEqual((rows[4]["name"], rows[4]["entered_score"], rows[4]["grade"], rows[4]["out_of"]),
+                         ("Student 4", 12.0, 14, 20))
+        self.assertEqual(rows[4]["markers"], ["entered_by_person"])
+        self.assertEqual(rows[5]["markers"], ["excused: will be un-excused"])    # never "already"
+        self.assertEqual(rows[6]["markers"], ["already"])
+        self.assertEqual((rows[7]["entered_score"], rows[7]["markers"]), (None, ["extra"]))
+        self.assertEqual([s[0].split("/submissions/")[1][0] for s in self.sent], ["4", "5", "7"])
+        self.assertEqual(len(plan["plan_digest"]), 64)
+        self.assertEqual(plan["visibility"], "hidden until the instructor posts grades")
+        plan, _ = self.run_batch([(4, 1)], assignment={"post_manually": False})
+        self.assertEqual(plan["visibility"], "students see these scores as soon as they are written")
+
+    def test_every_row_already_in_place_sends_nothing(self):
+        for yes in (False, True):
+            subs, expect = {4: self.sub(4, 7.004)}, None
+            if yes:
+                expect = self.run_batch([(4, 7)], subs=subs)[0]["plan_digest"]
+            plan, result = self.run_batch([(4, 7)], subs=subs, yes=yes, expect=expect)
+            self.assertEqual(result["result"], "ALREADY IN PLACE")
+            self.assertEqual(self.sent, [])
+
+    def test_a_score_that_changes_after_the_dry_run_refuses_yes_before_any_write(self):
+        digest = self.run_batch([(4, 5), (5, 5)])[0]["plan_digest"]
+        self.refused([(4, 5), (5, 5)], "not the plan that was approved", yes=True, expect=digest,
+                     subs={4: self.sub(4), 5: self.sub(5, 3.0)})
+        self.assertEqual(self.sent, [])
+
+    def test_a_happy_yes_run_writes_one_posted_grade_per_row(self):
+        digest = self.run_batch([(4, 5), (5, 6)])[0]["plan_digest"]
+        _, result = self.run_batch([(4, 5), (5, 6)], yes=True, expect=digest)
+        self.assertEqual(self.sent, [
+            ("courses/12/assignments/22/submissions/4?include[]=user", {"submission": {"posted_grade": 5}}, "yes"),
+            ("courses/12/assignments/22/submissions/5?include[]=user", {"submission": {"posted_grade": 6}}, "yes")])
+        self.assertEqual(result["rows_written"], 2)
+
+    def test_a_partial_failure_reports_each_row_and_is_uncertain(self):
+        rows = [(4, 5), (5, 6), (6, 7)]
+        digest = self.run_batch(rows)[0]["plan_digest"]
+        with self.assertRaises(operations.GuardUncertain) as caught:
+            self.run_batch(rows, yes=True, expect=digest, fail_at=2)
+        message = str(caught.exception)
+        self.assertIn("applied: 4", message)
+        self.assertIn("failed (uncertain): 5", message)
+        self.assertIn("not attempted: 6", message)
+        self.assertEqual(len(self.sent), 2)
+        with self.assertRaises(operations.GuardUncertain):          # an unproved read-back is uncertain too
+            self.run_batch(rows, yes=True, expect=digest, proved=False)
+
+    def test_a_first_write_refused_outright_is_an_ordinary_refusal(self):
+        digest = self.run_batch([(4, 5)])[0]["plan_digest"]
+        with self.assertRaises(operations.OperationError) as caught:
+            self.run_batch([(4, 5)], yes=True, expect=digest, fail_at=1,
+                           fail_with=operations.OperationError("API Only guard failed: 422"))
+        self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
 
 
 class QuizRegradeFixtures(object):

@@ -456,7 +456,7 @@ does not show them the run can still exit 0, and its output says `date_shift_opt
 this Canvas; the course-check below is the only check of the dates"`. Codex rules prompt
 for each Specialized Functions write and for each of the two operations that download student
 work. An API Only exit status of 3 - a write that was sent and could not be verified -
-propagates out of these operations unchanged and is never retried.
+propagates out of these operations unchanged and is never retried. `grade-batch` writes only a points grade per student (1-50, one audited PUT each, read back), bound to its dry run by digest, and never regrades a row already holding that score.
 
 `course-reschedule` changes dates students see, so it is written to move less rather than more. It
 reads one course (assignments, quizzes, ungraded discussions, modules; never submissions, grades

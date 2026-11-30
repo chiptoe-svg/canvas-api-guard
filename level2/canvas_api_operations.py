@@ -21,7 +21,7 @@ import time
 import zoneinfo
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.22.0"
+USER_AGENT = "canvas-api-operations/0.23.0"
 MAX_REVIEW_ATTACHMENTS = 500
 MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
 MAX_FILE_BYTES = 500 * 1024 ** 2   # API Only's per-attachment limit (MAX_DOWNLOAD_BYTES)
@@ -338,12 +338,54 @@ def created_rubric_result(args, body, assignment_id, evidence):
     return {"result": result}
 
 
+def read_assignment(args):
+    return guard_get("courses/%s/assignments/%s" % (args.course_id, args.assignment_id)).get("object") or {}
+
+
+def read_submission(args, student_id, includes):
+    """One student's submission, and the path a write to it must use so the read-back proves it."""
+    path = submission_path(args, student_id, includes)
+    return path, guard_get(path).get("object") or {}
+
+
+def emit_plan(args, document):
+    """Digest the plan, refuse a --yes that is not the approved one, then print it."""
+    digest = plan_digest(document)
+    bind(args, digest)
+    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+
+
+def run_writes(writes, phase, stopped, sent_before=False):
+    """One guard PUT per (path, body); a grade must read back proved. After the first failure
+    stopped(written, err) words the exit-3 report; None re-raises err as it is."""
+    written = 0
+    try:
+        for path, body in writes:
+            evidence = guard_write("put", path, body, phase)
+            if phase != "dry-run" and "submission" in body:
+                rows_by_field = {row.get("field"): row for row in (evidence or {}).get("changes") or []}
+                if (rows_by_field.get("posted_grade") or {}).get("match") is not True:
+                    raise GuardUncertain("WRITE STATUS UNCERTAIN: the grade for student %s was sent "
+                                         "but the read-back did not prove it; %d of %d students "
+                                         "written; inspect Canvas and the audit log rather than "
+                                         "running this again"
+                                         % (path.split("/submissions/")[1].split("?")[0],
+                                            written, len(writes)))
+            written += 1
+    except OperationError as err:         # GuardUncertain included: an unproved write ends here too
+        message = None if phase == "dry-run" else stopped(written, err)
+        if message is None or (not isinstance(err, GuardUncertain) and not (written or sent_before)):
+            raise                         # a dry run, its own message, or nothing was sent
+        raise GuardUncertain(message)
+    return written
+
+
 def live_rubric(args):
     """The assignment object carries its attached rubric's criteria (ids, points and the
     ignore_for_scoring flag Canvas sets on outcome-linked rows; source: lib/api/v1/assignment.rb
     line 344) in `rubric`, plus use_rubric_for_grading and post_manually. One read is the whole
     preflight; Canvas exposes no read for the association itself."""
-    assignment = guard_get("courses/%s/assignments/%s" % (args.course_id, args.assignment_id)).get("object") or {}
+    assignment = read_assignment(args)
     criteria = assignment.get("rubric")
     if not isinstance(criteria, list) or not criteria:
         raise OperationError("assignment has no attached Canvas rubric; attach a rubric first")
@@ -669,8 +711,7 @@ def grade_with_rubric(args):
     rows, writes, protected, dropped = [], [], [], []
     for entry in grades:                                      # every entry, before any write
         student_id, criteria, total, excluded, grade = grade_entry(entry, limits)
-        path = submission_path(args, student_id, ("rubric_assessment", "user"))
-        submission = guard_get(path).get("object") or {}
+        path, submission = read_submission(args, student_id, ("rubric_assessment", "user"))
         stored = submission.get("rubric_assessment")
         row = {"student_id": student_id,
                "student_name": (submission.get("user") or {}).get("name"),
@@ -733,9 +774,7 @@ def grade_with_rubric(args):
                 "course_id": args.course_id, "assignment_id": args.assignment_id,
                 "post_policy": policy, "student_visibility": VISIBILITY[after_policy],
                 "hidden_first": hide, "grades": rows}
-    digest = plan_digest(document)
-    bind(args, digest)                        # before the switch, the hide and every write
-    print(json.dumps(dict(document, plan_digest=digest), separators=(",", ":"), sort_keys=True))
+    emit_plan(args, document)                 # binds before the switch, the hide and every write
     if switch:                                # before the first student; a refusal or an
         guard_post_policy(args.course_id, args.assignment_id, "manual", phase)   # uncertain ends it
     done = ["the assignment is now on manual posting"] if switch else []
@@ -753,31 +792,15 @@ def grade_with_rubric(args):
             raise GuardUncertain("hiding grades failed after the switch was made, so %s and no "
                                  "grade was written: %s" % (done[0], err))
         done.append("%d previously visible grade(s) are now hidden" % len(hide))
-    written = 0
-    try:
-        for path, body in writes:
-            evidence = guard_write("put", path, body, phase)
-            if phase != "dry-run" and "submission" in body:
-                rows_by_field = {row.get("field"): row for row in (evidence or {}).get("changes") or []}
-                if (rows_by_field.get("posted_grade") or {}).get("match") is not True:
-                    raise GuardUncertain("WRITE STATUS UNCERTAIN: the grade for student %s was sent "
-                                         "but the read-back did not prove it; %d of %d students "
-                                         "written; inspect Canvas and the audit log rather than "
-                                         "running this again"
-                                         % (path.split("/submissions/")[1].split("?")[0],
-                                            written, len(writes)))
-            written += 1
-    except OperationError as err:         # GuardUncertain included: an unproved write ends here too
-        if phase == "dry-run" or str(err).startswith("WRITE STATUS UNCERTAIN: the grade for student"):
-            raise                      # its own message already says how far it got
-        if not isinstance(err, GuardUncertain) and not (written or done):
-            raise                      # nothing was sent, so this is an ordinary refusal
+    def stopped(written, err):
+        if str(err).startswith("WRITE STATUS UNCERTAIN: the grade for student"):
+            return None                # its own message already says how far it got
         if not written:
-            raise GuardUncertain("grade-with-rubric stopped after 0 of %d students%s: %s"
-                                 % (len(writes), ", but " + "; ".join(done) if done else "", err))
-        raise GuardUncertain("grade-with-rubric stopped after %d of %d students; the writes "
-                             "already made stand and are not retried%s: %s"
-                             % (written, len(writes), "; " + "; ".join(done) if done else "", err))
+            return ("grade-with-rubric stopped after 0 of %d students%s: %s"
+                    % (len(writes), ", but " + "; ".join(done) if done else "", err))
+        return ("grade-with-rubric stopped after %d of %d students; the writes already made stand "
+                "and are not retried%s: %s" % (written, len(writes), "; " + "; ".join(done) if done else "", err))
+    written = run_writes(writes, phase, stopped, bool(done))
     if restore:                               # after every write: switching posts nothing hidden
         try:                                  # (source: set_assignment_post_policy.rb)
             guard_post_policy(args.course_id, args.assignment_id, "automatic", phase)
@@ -799,6 +822,68 @@ def grade_with_rubric(args):
             "student_visibility": VISIBILITY[after_policy],
             "already_visible": graded - hidden if after_policy == "manual" else 0,
             "release": release_text(held, hidden, written - graded, restore, policy)}
+
+
+def grade_batch(args):
+    """Write one points grade for each of 1-50 students: the plan shows every row with its
+    current score, nothing is sent when a row is refused, and a row already holding its grade
+    is skipped, so a rerun after a partial failure only finishes the work."""
+    entries = exact_object(definition_file(args.definition), ("grades",))["grades"]
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 50:
+        raise OperationError("grades must be an array of 1 to 50 entries")
+    assignment = read_assignment(args)
+    refuse_group_grading(args, assignment)
+    if assignment.get("grading_type") != "points":
+        raise OperationError("grade-batch writes points only; this assignment's grading_type is %s"
+                             % assignment.get("grading_type"))
+    out_of = assignment.get("points_possible") or 0
+    problems, rows, writes, seen = [], [], [], set()
+    for entry in entries:
+        entry = exact_object(entry, ("student_id", "grade"))
+        student_id, grade = canvas_id(str(entry["student_id"]), "student ID"), entry["grade"]
+        if student_id in seen:
+            problems.append("student %s is listed twice" % student_id)
+            continue
+        seen.add(student_id)
+        if (not isinstance(grade, (int, float)) or isinstance(grade, bool) or grade < 0
+                or abs(grade * 100 - round(grade * 100)) > 1e-6):
+            problems.append("student %s: grade %r is not a number of at least 0 with at most 2 decimals"
+                            % (student_id, grade))
+            continue
+        if grade > (2 * out_of or 100):
+            problems.append("student %s: grade %s is above the limit of %s (twice the %s points possible)"
+                            % (student_id, grade, 2 * out_of or 100, out_of))
+        try:
+            path, submission = read_submission(args, student_id, ("user",))
+        except OperationError as err:
+            problems.append("student %s has no submission (%s)" % (student_id, err))
+            continue
+        score, excused = submission.get("score"), bool(submission.get("excused"))
+        already = score is not None and not excused and abs(score - grade) <= SCORE_TOLERANCE
+        rows.append({"student_id": int(student_id), "name": (submission.get("user") or {}).get("name"),
+                     "entered_score": score, "grade": grade, "out_of": out_of,
+                     "markers": [m for m, on in (("extra", grade > out_of),
+                                                 ("entered_by_person", score is not None and is_person(submission.get("grader_id"))),
+                                                 ("excused: will be un-excused", excused),
+                                                 ("already", already)) if on]})
+        if not already:
+            writes.append((path, {"submission": {"posted_grade": grade}}))
+    if problems:
+        raise OperationError("nothing was sent; " + "; ".join(problems))
+    phase = operation_phase(args)
+    emit_plan(args, {"operation": "grade-batch", "phase": phase, "course_id": args.course_id,
+                     "assignment_id": args.assignment_id, "rows": rows,
+                     "visibility": ("hidden until the instructor posts grades" if assignment.get("post_manually")
+                                    else "students see these scores as soon as they are written")})
+    if not writes:
+        return {"operation": "grade-batch", "phase": phase, "result": "ALREADY IN PLACE"}
+    ids = [path.split("/submissions/")[1].split("?")[0] for path, _ in writes]
+    def stopped(written, err):
+        return ("grade-batch stopped; applied: %s; failed (uncertain): %s; not attempted: %s; %s"
+                % (", ".join(ids[:written]) or "none", ids[written], ", ".join(ids[written + 1:]) or "none", err))
+    written = run_writes(writes, phase, stopped)
+    return None if phase == "dry-run" else {"operation": "grade-batch", "phase": phase, "rows_written": written,
+                                            "already_in_place": len(rows) - written}
 
 
 def release_text(held, grades, assessments, restored, policy):
@@ -2719,7 +2804,7 @@ def course_reschedule(args):
             "steps_total": len(document["steps"]), "course_check": check}
 
 
-OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric,
+OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric, "grade-batch": grade_batch,
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
               "student-attention": student_attention, "class-outlook": class_outlook,
@@ -2761,6 +2846,8 @@ def parser():
     grade.add_argument("--replace-existing", action="store_true",
                        help="also replace a score a person entered, or an existing rubric "
                             "assessment, which the dry run shows; an excused student is never replaced")
+    batch = subs.add_parser("grade-batch", parents=[write])
+    batch.add_argument("--assignment-id", type=id_type("assignment ID"), required=True)
     outlook = subs.add_parser("class-outlook")
     outlook.add_argument("--period", choices=("today", "week"), required=True)
     which = outlook.add_mutually_exclusive_group(required=True)

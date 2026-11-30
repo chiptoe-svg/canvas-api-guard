@@ -45,7 +45,7 @@ browser automation, Python HTTP code, or a source-tree copy.
 
 Sections: **Reads** (class-outlook, course-check, student-attention) · **Reading student work**
 (prepare-submission-review, download-assignment-submissions) · **Writes** (run-plan, create-rubric,
-grade-with-rubric, regrade-quiz-question, course-copy, course-reschedule, appointment-group) ·
+grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group) ·
 **Not here** (plain guard calls, and how to confirm the three writes above).
 
 ## Reads
@@ -146,6 +146,7 @@ otherwise render each page with `pdftoppm -png -scale-to 2048`. Go larger only i
 ```sh
 /usr/local/libexec/canvas_api_operations.py create-rubric --course-id 123 --assignment-id 20 --definition rubric.json --dry-run
 /usr/local/libexec/canvas_api_operations.py grade-with-rubric --course-id 123 --assignment-id 20 --definition grades.json --dry-run
+/usr/local/libexec/canvas_api_operations.py grade-batch --course-id 123 --assignment-id 20 --definition grades.json --dry-run
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --dry-run
 /usr/local/libexec/canvas_api_operations.py run-plan --course-id 123 --definition plan.json --dry-run
 /usr/local/libexec/canvas_api_operations.py course-copy --course-id 124 --definition copy.json --dry-run
@@ -195,6 +196,12 @@ nothing: fix the request and propose a new dry run.
   grade, on a student who has a score but no assessment, is fine: it leaves the score alone. `--keep-post-policy` leaves an
   automatic assignment automatic, and then everything is visible to each student the moment it is
   written. Never pass it unless the instructor asked for that.
+- **`grade-batch`** writes one points grade per student: `--assignment-id A --definition grades.json`,
+  `{"grades": [{"student_id": N, "grade": X}, ...]}`, 1-50 entries. Before approval show the table
+  (each name, current score, from -> to out of Z, and the markers `extra`, `entered_by_person`,
+  `excused: will be un-excused`, `already`) and the `visibility` line. `already` rows are not
+  written; all of them is `ALREADY IN PLACE`. Exit 3 lists rows applied, failed and not attempted:
+  never rerun; read back, report, ask.
 - **Releasing is the instructor's click, never this tool's.** The run ends with
   `grades_not_yet_visible`; their one step is Post grades, then **Graded**, in the gradebook: grade,
   criteria and comments appear together for the students who have a grade, and the rest stay hidden
