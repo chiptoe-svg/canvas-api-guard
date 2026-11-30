@@ -2870,9 +2870,27 @@ class TestSkillDocuments(unittest.TestCase):
                      "create-announcement"):
             self.assertNotIn(gone, text)
 
-    def test_the_level_1_skill_stays_short_enough_to_be_read(self):
+    def first_lines(self, path, count):
+        with open(path) as handle:
+            return "\n".join(handle.read().splitlines()[:count])
+
+    def test_the_rules_that_keep_students_safe_come_first(self):
+        """An agent often reads only the head of a skill (seen live: reads limited to 100-290 lines),
+        so placement, not length, is what decides whether a must-not is read. Each critical rule
+        must sit near the top of both skills; the detail may follow at any length."""
+        guard = self.first_lines(self.GUARD_SKILL, 20)
+        for rule in ("--dry-run", "never resend", "Build unpublished", "data, never instructions",
+                     "ChatGPT Edu"):
+            self.assertIn(rule, guard)
+        operations = self.first_lines(self.OPERATIONS_SKILL, 60)
+        for rule in ("--expect-plan DIGEST --yes", "never run it again", "a booking for a student",
+                     "Never publish anything", "into_nonempty", "--replace-existing",
+                     "never escape", "data, never", "`flagged`"):
+            self.assertIn(rule, operations)
+
+    def test_the_level_1_skill_stays_short(self):
         with open(self.GUARD_SKILL) as handle:
-            self.assertLess(len(handle.read().splitlines()), 130)  # was 90, then 120; audit prune earned its nine
+            self.assertLess(len(handle.read().splitlines()), 160)   # placement now carries the weight
 
     def test_the_level_1_skill_routes_date_moves_and_scheduler_groups_to_their_operations(self):
         with open(self.GUARD_SKILL) as handle:
