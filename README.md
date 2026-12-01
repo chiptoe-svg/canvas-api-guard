@@ -108,16 +108,18 @@ review commands, and residual risks.
    without them stops at step 2 with a message saying exactly this.
 1. Make a Canvas access token once: in Canvas open Account, Settings, Approved Integrations,
    "+ New Access Token", and copy it. The installer opens that page for you when it needs it.
-2. Open Terminal and paste this one line:
+2. Open Terminal and paste this one line, with your school's Canvas address in place of
+   `yourschool.instructure.com`:
 
    ```sh
-   curl -fsSL https://raw.githubusercontent.com/chiptoe-svg/canvas-api-guard/release/install-from-github.sh | sh
+   curl -fsSL https://raw.githubusercontent.com/chiptoe-svg/canvas-api-guard/release/install-from-github.sh | sh -s -- --host yourschool.instructure.com
    ```
 
    It shows what it will install, waits for Return, asks for your Mac password only when a
    root-owned file must change, and asks for the token only if none is stored. It also
    installs both Codex skills, the Codex execution rules, and the three Codex settings.
-   Running the same line again is how you update; an up-to-date Mac is told so.
+   Running the line again is how you update, and an update needs no `--host`: it reuses the
+   address this Mac is installed for. An up-to-date Mac is told so.
 3. Quit and reopen the ChatGPT app so Codex loads the new skills and settings, start a new
    conversation, and ask: "In Canvas, what are my current classes?" Do the same after an
    update that changed the rules or skills.

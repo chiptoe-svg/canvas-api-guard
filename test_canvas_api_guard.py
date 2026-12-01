@@ -4048,11 +4048,9 @@ class TestInstallerPlan(unittest.TestCase):
                 self.assertIn(expected, proc.stderr)
                 self.assertNotIn("clone", proc.stderr)          # it never reached the network
 
-    def test_github_bootstrap_needs_no_arguments_on_the_release_copy(self):
-        """The human command is the bare curl | sh: host and profile default to this
-        repository's institution and the reviewed commit is pinned on the release branch. A
-        scratch copy with a pin and a fake git proves the defaults are accepted and the run
-        gets as far as the first git call."""
+    def run_pinned_bootstrap(self, args, config=None):
+        """A scratch release copy with a pin, a fake git that only says it was reached, and
+        INSTALLED_CONFIG pointed at `config` (a host config's text) or at a missing file."""
         import subprocess
         directory = tempfile.mkdtemp(prefix="cag-defaults-")
         self.addCleanup(shutil.rmtree, directory, True)
@@ -4060,21 +4058,64 @@ class TestInstallerPlan(unittest.TestCase):
         with open(fake, "w") as handle:
             handle.write("#!/bin/sh\necho reached-git >&2\nexit 1\n")
         os.chmod(fake, 0o755)
+        installed = os.path.join(directory, "config.json")
+        if config is not None:
+            with open(installed, "w") as handle:
+                handle.write(config)
         with open(self.BOOTSTRAP) as handle:
             script = handle.read()
-        self.assertIn("DEFAULT_HOST=clemson.instructure.com", script)
-        self.assertIn("DEFAULT_PROFILE=specialized-functions", script)
         pinned = re.sub(r"(?m)^RELEASE_REF=.*$", "RELEASE_REF=%s" % ("a" * 40), script, count=1)
         pinned = pinned.replace("GIT_BIN=/usr/bin/git", "GIT_BIN=%s" % fake, 1)
+        pinned = re.sub(r"(?m)^INSTALLED_CONFIG=\S+", "INSTALLED_CONFIG=%s" % installed, pinned,
+                        count=1)
         copy = os.path.join(directory, "install-from-github.sh")
         with open(copy, "w") as handle:
             handle.write(pinned)
         os.chmod(copy, 0o755)
-        proc = subprocess.run([copy], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        return subprocess.run([copy] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               universal_newlines=True, stdin=subprocess.DEVNULL)
+
+    def test_github_bootstrap_names_no_institution(self):
+        """The public script carries no school's host: a first install names it with --host,
+        and an update takes it from the installed configuration."""
+        with open(self.BOOTSTRAP) as handle:
+            script = handle.read()
+        self.assertNotIn("DEFAULT_HOST", script)
+        self.assertNotRegex(script, r"[a-z]+\.instructure\.com(?<!yourschool\.instructure\.com)"
+                                    r"(?<!school\.instructure\.com)")
+        self.assertIn("DEFAULT_PROFILE=specialized-functions", script)
+
+    def test_github_bootstrap_first_install_without_host_says_what_to_add(self):
+        """No --host and nothing installed: it stops before any download and prints the
+        command with --host to paste instead."""
+        proc = self.run_pinned_bootstrap([])
         self.assertEqual(proc.returncode, 1)
-        self.assertIn("reached-git", proc.stderr)                 # ref, host and profile all accepted
-        self.assertNotIn("--host needs", proc.stderr)
+        self.assertNotIn("reached-git", proc.stderr)
+        self.assertIn("install-from-github.sh | sh -s -- --host yourschool.instructure.com",
+                      proc.stderr)
+        self.assertIn("Nothing was changed.", proc.stderr)
+
+    def test_github_bootstrap_update_reuses_the_installed_host(self):
+        """The bare command still updates: the host comes from the installed configuration
+        (install.sh's exact format) and the run gets as far as the first git call."""
+        proc = self.run_pinned_bootstrap([], '{"host":"canvas.example.edu","profile":"level-2"}')
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("reached-git", proc.stderr)
+        self.assertIn("Updating for canvas.example.edu", proc.stdout)
+
+    def test_github_bootstrap_still_validates_an_installed_host(self):
+        proc = self.run_pinned_bootstrap([], '{"host":"bad host;rm","profile":"level-2"}')
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("reached-git", proc.stderr)
+        self.assertIn("invalid Canvas host", proc.stderr)
+
+    def test_github_bootstrap_explicit_host_wins_and_uninstall_needs_none(self):
+        proc = self.run_pinned_bootstrap(["--host", "other.example.edu"],
+                                         '{"host":"canvas.example.edu","profile":"level-2"}')
+        self.assertIn("reached-git", proc.stderr)
+        self.assertNotIn("Updating for", proc.stdout)
+        proc = self.run_pinned_bootstrap(["--uninstall"])
+        self.assertIn("reached-git", proc.stderr)
 
     def test_github_bootstrap_runs_inline_when_it_has_a_terminal(self):
         """Pasted into Terminal, the launcher runs in that window with stdin from /dev/tty and

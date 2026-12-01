@@ -14,7 +14,7 @@ VERBOSE=no
 UNINSTALL=no
 PURGE=no
 RELEASE_REF=                            # set only on the release branch, by tools/release.sh
-DEFAULT_HOST=clemson.instructure.com    # this repository's institution; --host overrides
+INSTALLED_CONFIG=/usr/local/etc/canvas-api-guard/config.json  # an update reuses its host
 DEFAULT_PROFILE=specialized-functions
 PROFILE=
 
@@ -27,10 +27,12 @@ usage() {
     cat <<'EOF'
 Install or update canvas-api-guard. Paste into Terminal:
 
-  curl -fsSL https://raw.githubusercontent.com/chiptoe-svg/canvas-api-guard/release/install-from-github.sh | sh
+  curl -fsSL https://raw.githubusercontent.com/chiptoe-svg/canvas-api-guard/release/install-from-github.sh | sh -s -- --host yourschool.instructure.com
+
+An update needs no --host: it reuses the host this Mac is already installed for.
 
 Options: [--ref FULL_COMMIT_SHA] [--host school.instructure.com] [--profile api-only|specialized-functions] [--verbose] [--uninstall [--purge-data]]
-Defaults: the reviewed commit pinned on the release branch, clemson.instructure.com, specialized-functions.
+Defaults: the reviewed commit pinned on the release branch, the installed host, specialized-functions.
 
 Downloads exactly one commit, checks it, says what will change, and installs it. --verbose
 shows the full test run and the installer's file-by-file plan (hashes, owners, modes). Run from
@@ -61,7 +63,20 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
-CANVAS_HOST=${CANVAS_HOST:-$DEFAULT_HOST}
+# No --host: an update reuses the host in the installed, root-owned configuration. A first
+# install has none, so it stops here, before any download, and says what to add.
+if [ -z "$CANVAS_HOST" ] && [ -f "$INSTALLED_CONFIG" ]; then
+    CANVAS_HOST=$(sed -n 's/.*"host": *"\([^"]*\)".*/\1/p' "$INSTALLED_CONFIG" | head -n 1)
+    if [ -n "$CANVAS_HOST" ]; then
+        printf 'Updating for %s, the Canvas host this Mac is installed for.\n' "$CANVAS_HOST"
+    fi
+fi
+if [ -z "$CANVAS_HOST" ] && [ "$UNINSTALL" = no ]; then
+    printf 'canvas-api-guard needs your school'"'"'s Canvas address the first time. Run:\n\n' >&2
+    printf '  curl -fsSL https://raw.githubusercontent.com/chiptoe-svg/canvas-api-guard/release/install-from-github.sh | sh -s -- --host yourschool.instructure.com\n\n' >&2
+    printf 'with the address you use for Canvas in place of yourschool.instructure.com. Nothing was changed.\n' >&2
+    exit 1
+fi
 PROFILE=${PROFILE:-$DEFAULT_PROFILE}
 PURGE_FLAG=""
 [ "$PURGE" = yes ] && PURGE_FLAG="--purge-data"
@@ -80,8 +95,8 @@ case "$SOURCE_REF" in
 esac
 [ "${#SOURCE_REF}" -eq 40 ] || die "--ref must contain exactly 40 hexadecimal characters"
 
-case "$CANVAS_HOST" in
-    ""|*[!A-Za-z0-9.-]*|.*|*..*|*.) die "invalid Canvas host: $CANVAS_HOST" ;;
+[ -z "$CANVAS_HOST" ] || case "$CANVAS_HOST" in
+    *[!A-Za-z0-9.-]*|.*|*..*|*.) die "invalid Canvas host: $CANVAS_HOST" ;;
 esac
 
 [ "$(uname -s)" = Darwin ] || die "the .command workflow is available only on macOS"
@@ -190,7 +205,7 @@ if [ "$UNINSTALL" = yes ]; then
     else
         printf 'No Canvas token was in the Keychain.\n'
     fi
-    printf 'Removed. The token itself stays valid until you delete it in Canvas: https://$CANVAS_HOST/profile/settings (Approved Integrations).\n'
+    printf 'Removed. The token itself stays valid until you delete it in Canvas: ${CANVAS_HOST:+https://$CANVAS_HOST/profile/settings }(Account, Settings, Approved Integrations).\n'
     printf 'Quit and reopen the ChatGPT app.\n'
     completed=yes
     exit 0
