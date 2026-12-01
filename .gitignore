@@ -5,3 +5,6 @@ __pycache__/
 # never commit an audit log or a host config
 audit.jsonl
 config.json
+
+# Design notes, plans and live-check records stay local (not published)
+docs/superpowers/

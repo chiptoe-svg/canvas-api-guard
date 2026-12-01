@@ -525,7 +525,7 @@ hidden or moved."
 ### Copying a course into a new term, with its dates shifted
 
 Used by `course-copy`. Evidence: the research notes of 2026-11-29 and instructure/canvas-lms
-master, cited per line; master is not Clemson's deployed version.
+master, cited per line; master is not any institution's deployed version.
 
 **What Canvas does.** A course copy is a content migration created on the TARGET course with
 `migration_type=course_copy_importer` and `settings[source_course_id]`. With no `select`,
@@ -679,7 +679,7 @@ Evidence: the research notes of 2026-11-29 (canvas-lms master 1c9f0bb), cited pe
 ### Moving dates for holidays and a new class time
 
 Used by `course-reschedule`. Evidence: the research notes and hostile review of 2026-11-29, cited
-per line; master is not Clemson's deployed version.
+per line; master is not any institution's deployed version.
 
 **One date PUT per object.** Send full ISO 8601 with `Z` or an offset: a time with no zone is read
 in the requesting user's zone (docs: https://canvas.instructure.com/doc/api/assignments.html).
@@ -736,7 +736,7 @@ without pacing is unconfirmed.
 ### Appointment groups (Scheduler)
 
 Used by `appointment-group`. Evidence: the research notes of 2026-11-29 and instructure/canvas-lms
-master, cited per line; nothing here was run against a live Canvas, and master is not Clemson's
+master, cited per line; nothing here was run against a live Canvas, and master is not any institution's
 deployed version.
 
 **What Canvas does.** An appointment group is a bundle of time slots that students sign up for

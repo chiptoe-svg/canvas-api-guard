@@ -356,7 +356,7 @@ applies).
 ### Reads behind a per-instructor outlook (courses, time zone, activity, unread count)
 
 Used by `class-outlook`. Evidence: the research notes of 2026-11-29 (Canvas docs and
-instructure/canvas-lms source), cited per line; master is not Clemson's deployed version.
+instructure/canvas-lms source), cited per line; master is not any institution's deployed version.
 
 - `GET /api/v1/courses?enrollment_type=teacher&include[]=term` lists the courses the caller
   teaches. Each course carries `workflow_state`, `start_at`, `end_at`,

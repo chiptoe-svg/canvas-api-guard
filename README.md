@@ -4,15 +4,44 @@ A small, audited **API Only** transport for using the Canvas REST API from Codex
 putting a Canvas token in `.env`, a repository, a command, or agent-visible output.
 
 The review surface is deliberately small: one Python 3.9+ standard-library program
-(`canvas_api_guard.py`, about 1,100 lines), one POSIX system installer, one macOS bootstrap,
+(`canvas_api_guard.py`, about 1,900 lines), one POSIX system installer, one macOS bootstrap,
 one Codex rules file, two Codex skills, the optional Specialized Functions program in
 `level2/`, and two stdlib test suites - the offline test suite, all run by `python3 -m unittest`.
 
-The guard is also importable. A host-side agent service (see the shared-core spec) replaces
-six module names, listed under "EDGE SEAM" in the file header, and nothing else: the credential
+The guard is also importable. A host-side agent service replaces seven module names, listed under "EDGE SEAM" in the file header, and nothing else: the credential
 read, the transport opener, the write confirmation, the provenance check, and two paths.
 `tools/replay-probe.py main` shows that a stock installation's audit records, output, exit codes
 and help are byte-identical before and after a change; it runs on every change to the guard.
+
+## Why this design
+
+Other ways to let an AI assistant work in Canvas exist. This one is built around three choices:
+
+- **Small enough to read.** The part that holds the token is one standard-library Python file
+  with no dependencies, so a reviewer could read all of it, run its offline tests, and check its
+  hash against the reviewed commit. Everything an operation does goes through that one file.
+- **The token stays out of the assistant's reach.** It lives in the operating system's credential
+  store and is used only by the installed program, which talks to one fixed Canvas host. The
+  assistant never sees it, and it never appears in a command, a file, or output.
+- **Every write is shown, approved, logged, and checked.** A write is previewed exactly, runs only
+  after a person approves it, and is read back from Canvas afterwards; one local audit log holds
+  the record. A write that cannot be proven is reported as uncertain, never as done.
+
+Compared with the usual alternatives:
+
+- **A token in `.env` with direct API calls** gives the assistant the token itself and leaves no
+  approval step or audit trail.
+- **An MCP server or a larger client** (a compiled CLI, a broad Canvas library) can do the same
+  work, but it is a long-running service or a much bigger body of code to review, and the token
+  usually lives in its configuration.
+- **Browser automation** acts with the person's whole session, cannot be previewed as an exact
+  request, and is hard to audit.
+- **An institution-wide integration** (an LTI tool, a service account) needs broader permissions
+  and central administration; this guard adds no Canvas permission beyond the person's own token.
+
+None of this is a claim that any institution has reviewed or approved it. The aim is that a
+review, if one were wanted, would be short: one file to read, one log to inspect, and tests that
+run offline. [docs/IT-REVIEW.md](docs/IT-REVIEW.md) is written as a guide for such a review.
 
 ## The two-profile design
 
@@ -30,12 +59,13 @@ and help are byte-identical before and after a change; it runs on every change t
   separate, token-free request, described under "Optional Specialized Functions" below.
 
 **Specialized Functions** are an additive layer, not a second transport, an allow-list, or a
-more privileged token. They leave API Only available for all general API work and add the ten
+more privileged token. They leave API Only available for all general API work and add the thirteen
 operations that compute across several Canvas calls or validate structured input: participation
 and activity analysis, a today or week outlook across courses, a course date check, a course
 copy into a new term, submission-file review for one student or a whole assignment, rubric
-creation and rubric grading with a hidden review window, a quiz question regrade, and multi-write
-plans approved once. An operation that would be a single documented API call is
+creation and rubric grading with a hidden review window, points grades for several students,
+a quiz question regrade, moving a course's dates around holidays or a new class time, Scheduler
+appointment groups, and multi-write plans approved once. An operation that would be a single documented API call is
 deliberately absent - API Only does those, with the Canvas documentation. These writes use the
 same dry-run, explicit approval, and verified read-back as API Only.
 
@@ -407,9 +437,8 @@ human-readable student identity is required.
 
 ## Confidential data
 
-The intended Clemson deployment assumes student names, grades, submissions, and other
-confidential education records are processed only with the institution-approved Clemson
-ChatGPT Edu account. That approval is an external deployment control and is not established
+The intended deployment assumes student names, grades, submissions, and other confidential
+education records are processed only with the institution-approved ChatGPT Edu account. That approval is an external deployment control and is not established
 by this repository.
 
 The local audit file intentionally persists student identity and before/after write evidence.

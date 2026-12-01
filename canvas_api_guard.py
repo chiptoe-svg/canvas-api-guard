@@ -43,9 +43,8 @@
 # the one request function, attachment downloads, confirmation, evidence helpers, verbs,
 # argparse.
 #
-# EDGE SEAM. This file is also importable. An edge that runs the guard somewhere else - the
-# NanoClaw host service in docs/superpowers/specs/2026-09-08-shared-core-host-and-agent-design.md -
-# replaces exactly seven module names and nothing else: read_token (the credential, or None when
+# EDGE SEAM. This file is also importable. An edge that runs the guard somewhere else, such as
+# an agent's host service, replaces exactly seven module names and nothing else: read_token (the credential, or None when
 # the edge's transport carries it), confirm (how a person approves a write), and check_provenance
 # (what "installed correctly" means there) are looked up at call time; so are the three paths
 # CONFIG_PATH, DEFAULT_LOG, and REVIEW_DIR, which are also read at call time. DEFAULT_DIR is

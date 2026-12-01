@@ -1,10 +1,11 @@
-# IT review: canvas-api-guard API Only and optional Specialized Functions
+# Review guide: canvas-api-guard API Only and optional Specialized Functions
 
-## Decision requested
+## Purpose
 
-Approve a controlled Codex-only deployment of `canvas-api-guard` as a safer local transport
-for an instructor's existing Canvas API token. This is not a request for additional Canvas
-permissions, a shared service account, an MCP server, or ChatGPT Work integration.
+This guide is for anyone who wants to review a Codex-only deployment of `canvas-api-guard`, a
+local transport for an instructor's existing Canvas API token. It describes what such a review
+would cover; it does not record that a review has happened. The deployment needs no additional
+Canvas permissions, shared service account, MCP server, or ChatGPT Work integration.
 
 ## Review boundary
 
@@ -22,8 +23,6 @@ The runtime and installation boundary consists of:
 | `test_canvas_api_operations.py` | offline Specialized Functions behavior tests |
 | `level2/` | optional Specialized Functions, installed with `--profile specialized-functions` |
 
-The documents under `docs/superpowers/` are historical design/implementation records, not
-runtime components.
 
 ## Intended data flow
 
@@ -34,7 +33,7 @@ Instructor request
   -> user Keychain or Secret Service token lookup
   -> fixed https://<installed Canvas host>/api/v1/...
   -> Canvas response
-  -> Codex result in the Clemson-approved ChatGPT Edu account
+  -> Codex result in the institution-approved ChatGPT Edu account
 
 Submitted-file review (the one flow that leaves the pinned API host)
   -> pinned https://<installed Canvas host>/api/v1/files/<id> (authenticated) for the file URL;
@@ -56,7 +55,7 @@ is never printed or logged.
 
 1. The user authenticates to Canvas with an individually issued token carrying only their
    existing Canvas permissions.
-2. Canvas content is processed only in the institution-approved Clemson ChatGPT Edu account.
+2. Canvas content is processed only in the institution-approved ChatGPT Edu account.
    The repository does not independently prove the institution's contractual or policy
    approval; deployment owners must verify the effective account and workspace.
 3. The workstation is managed and the local audit log is handled as confidential education
@@ -494,7 +493,7 @@ changes or copies, with its slots and booking counts; no student is named.
 - Codex rules are prefix decisions and cannot enumerate every possible OS-level bypass.
 - A user-approved process outside the sandbox may be able to access that user's credential
   store.
-- Read data is returned to the model. Correct use of the approved Clemson account is an
+- Read data is returned to the model. Correct use of the approved institutional account is an
   external identity and policy control.
 - A malicious root user can replace the executable/configuration or alter the audit.
 - The local audit can grow without bound until deployment schedules `audit prune`, or adds
@@ -536,9 +535,9 @@ installed write. A source-tree command such as `./canvas_api_guard.py get course
 
 ## Pilot acceptance checks
 
-1. Confirm the effective Clemson ChatGPT Edu account and relevant workspace controls.
+1. Confirm the effective ChatGPT Edu account and relevant workspace controls.
 2. Review the no-change installation plan and source hashes.
-3. Install with the exact Clemson Canvas hostname.
+3. Install with the institution's exact Canvas hostname.
 4. Verify executable/config ownership and audit modes.
 5. Enter a purpose-created instructor token through hidden input.
 6. Run one harmless `GET users/self/profile` and verify the resulting `read` audit line.

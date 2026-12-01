@@ -4022,7 +4022,7 @@ class TestCourseRescheduleDefinition(unittest.TestCase):
         self.assertIn("Course Settings", text_)
 
     def test_term_flags_plan_a_course_canvas_gives_no_dates(self):
-        """Clemson's terms carry no start_at and its course dates are not teacher-editable, so the
+        """Some institutions' terms carry no start_at and course dates are not teacher-editable, so the
         instructor names the term; the bounds are shown and bound into the digest."""
         canvas = reschedule_canvas()
         dated = plan_for(canvas)
