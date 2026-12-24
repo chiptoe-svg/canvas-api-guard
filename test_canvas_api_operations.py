@@ -2,6 +2,7 @@
 """Offline behavior tests for the optional Level 2 analysis program."""
 
 import argparse
+import ast
 import copy
 import datetime
 import hashlib
@@ -10,6 +11,7 @@ import io
 import json
 import os
 import re
+import sysconfig
 import time
 import unittest
 import urllib.error
@@ -2083,6 +2085,40 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
             row = row_for(raw)
             self.assertIn("skipped", row)
             self.assertIsNone(row["selected_answer_id"])
+
+
+class TestImportBoundary(unittest.TestCase):
+    """Level 2 reaches the guard only as the installed program. Importing it would run a source
+    copy in this process, past its provenance check and Codex's approval rule for that path, and
+    an install has no pip step, so both programs import the standard library and nothing else."""
+
+    def imports(self, path):
+        with open(path) as source:
+            tree = ast.parse(source.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    yield alias.name.split(".")[0]
+            elif isinstance(node, ast.ImportFrom):
+                yield "." if node.level else node.module.split(".")[0]
+
+    def assert_standard_library(self, name):
+        spec = importlib.util.find_spec(name) if name != "." else None
+        origin = spec and spec.origin
+        stdlib = sysconfig.get_paths()["stdlib"]
+        self.assertTrue(origin in ("built-in", "frozen") or (
+            origin and origin.startswith(stdlib + os.sep) and "site-packages" not in origin),
+            "%s is not in the standard library (%s)" % (name, origin))
+
+    def test_level2_never_imports_the_guard(self):
+        self.assertNotIn("canvas_api_guard", set(self.imports(SOURCE)))
+
+    def test_both_programs_import_only_the_standard_library(self):
+        guard = os.path.join(os.path.dirname(SOURCE), os.pardir, "canvas_api_guard.py")
+        for path in (SOURCE, guard):
+            for name in set(self.imports(path)):
+                with self.subTest(path=os.path.basename(path), module=name):
+                    self.assert_standard_library(name)
 
 
 class TestGuardWriteContract(GuardTestCase):
