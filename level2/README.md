@@ -33,6 +33,9 @@ those, with the Canvas documentation, and does them as well.
 | `set-published` | one PUT of an assignment's published state; publishing reads the assignment first and refuses a past due date |
 | `post-announcement` | one POST of a plain-text announcement, escaped, posted at once to everyone in the course |
 | `create-assignment` | one POST of a new, always unpublished assignment; refuses a name the course already has |
+| `create-calendar-event` | one POST of an event on a course calendar or the instructor's own, in the instructor's zone (refuses a past start and a daylight-saving guess); takes no `--course-id`, the course is in the definition |
+| `edit-calendar-event` | one PUT of the named fields of an ordinary event; refuses assignment dates, Scheduler slots, repeating and per-section events and other people's calendars |
+| `delete-calendar-event` | one DELETE of an ordinary event; Canvas notifies no one, and the plan says so |
 | `edit-assignment-instructions` | one PUT replacing an assignment's instructions with plain text; binds the current text and published state, so a change since the dry run refuses |
 
 The read operations are open; the two download operations and every write require the same Codex

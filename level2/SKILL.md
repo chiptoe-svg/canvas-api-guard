@@ -45,7 +45,7 @@ browser automation, Python HTTP code, or a source-tree copy.
 
 Sections: **Reads** (class-outlook, course-check, student-attention) · **Reading student work**
 (prepare-submission-review, download-assignment-submissions) · **Writes** (run-plan, create-rubric,
-grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group, set-published, post-announcement, create-assignment, edit-assignment-instructions) ·
+grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group, set-published, post-announcement, create-assignment, edit-assignment-instructions, create-calendar-event, edit-calendar-event, delete-calendar-event) ·
 **Not here** (plain guard calls).
 
 ## Reads
@@ -156,6 +156,9 @@ otherwise render each page with `pdftoppm -png -scale-to 2048`. Go larger only i
 /usr/local/libexec/canvas_api_operations.py post-announcement --course-id 123 --definition task.json --dry-run
 /usr/local/libexec/canvas_api_operations.py create-assignment --course-id 123 --definition task.json --dry-run
 /usr/local/libexec/canvas_api_operations.py edit-assignment-instructions --course-id 123 --definition task.json --dry-run
+/usr/local/libexec/canvas_api_operations.py create-calendar-event --definition event.json --dry-run
+/usr/local/libexec/canvas_api_operations.py edit-calendar-event --definition event.json --dry-run
+/usr/local/libexec/canvas_api_operations.py delete-calendar-event --definition event.json --dry-run
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --expect-plan DIGEST --yes
 ```
 
@@ -265,6 +268,11 @@ nothing: fix the request and propose a new dry run.
   and optional `instructions`, `submission_types`, `allowed_extensions`, `assignment_group_id`) and
   `edit-assignment-instructions` (`{"assignment_id", "instructions"}`) each make one reviewed write. An
   announcement posts at once to everyone; an assignment is always created unpublished.
+- `create-calendar-event` (`{"title", "start_at", "end_at"}` and either `"course_id"` or `"personal": true`, optional
+  `location`, `description`), `edit-calendar-event` (`{"event_id"}` and any of those fields) and
+  `delete-calendar-event` (`{"event_id"}`) take no `--course-id`. A time without an offset is read in the
+  instructor's zone, and one in a daylight-saving change is refused. They refuse assignment dates, Scheduler
+  slots, repeating and per-section events; deleting notifies no one.
 - `appointment-group` creates, duplicates or edits a Scheduler group (office hours, presentation
   slots) on ONE course's calendar. **Ask the instructor every time, and never fill in a default:
   which course and who can sign up (everyone in it, named sections, or a group set, where groups

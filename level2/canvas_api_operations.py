@@ -3235,6 +3235,245 @@ def edit_assignment_instructions(args):
                      context={"name": current["name"], "published": current.get("published"), "description": old})
 
 
+# Calendar events. A time given without an offset is the instructor's wall clock in the zone of the
+# calendar the event is on (their Canvas profile, then the course), never a fixed zone; when no zone
+# is known only an explicit offset is accepted. A kept boundary is resent in that same zone.
+EVENT_TITLE_MAX_CHARS = 120
+EVENT_FIELDS = ("title", "start_at", "end_at", "location", "description")
+SLOT_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:Z|[+-][0-9]{2}:[0-9]{2})?")
+OWN_CALENDAR = re.compile(r"(?:course|user)_[0-9]+")
+
+
+def read_object(path, what):
+    """One Canvas object, or a plain refusal; an unreadable state is never treated as an empty one."""
+    try:
+        answer = guard_get(path).get("object")
+    except OperationError as err:
+        raise OperationError("could not read %s (%s). Nothing was written." % (what, err))
+    if not isinstance(answer, dict) or answer.get("id") is None:
+        raise OperationError("could not read %s: the answer was not a Canvas object. Nothing was written." % what)
+    return answer
+
+
+def own_calendar():
+    """This account's personal calendar code, user_N, from users/self."""
+    uid = str(read_object("users/self", "your Canvas profile")["id"])
+    if not uid.isascii() or not uid.isdigit() or int(uid) < 1:
+        raise OperationError("could not read your Canvas user id. Nothing was written.")
+    return "user_%s" % int(uid)
+
+
+def calendar_zone(code):
+    """(zone, source) for the calendar `code`: a course's own zone is the fallback to the profile's."""
+    if code.startswith("course_"):
+        return instructor_zone(read_object("courses/" + code[len("course_"):], "the course").get("time_zone"))
+    return instructor_zone(None)
+
+
+def event_title(definition, required):
+    raw = definition.get("title")
+    if raw is None and not required:
+        return None
+    title = raw.strip() if isinstance(raw, str) else ""
+    if not title:
+        raise OperationError("missing: title")
+    refuse_invisible(title, "title")
+    if "\n" in title or "\t" in title:
+        raise OperationError("title must be one line")
+    if len(title) > EVENT_TITLE_MAX_CHARS:
+        raise OperationError("title is longer than %d characters" % EVENT_TITLE_MAX_CHARS)
+    return title
+
+
+def event_location(definition):
+    raw = definition.get("location")
+    if raw is None:
+        return None
+    place = raw.strip() if isinstance(raw, str) else ""
+    refuse_invisible(place, "location")
+    if "\n" in place or "\t" in place or len(place) > EVENT_TITLE_MAX_CHARS:
+        raise OperationError("location must be one line of at most %d characters" % EVENT_TITLE_MAX_CHARS)
+    return place          # "" clears it
+
+
+def event_description(definition):
+    """The description as HTML, from plain text, or None when absent. It cannot be cleared."""
+    raw = definition.get("description")
+    if raw is None:
+        return None
+    return instructions_html(instruction_paragraphs(raw, "description", "edit-calendar-event"))
+
+
+def slot_time(raw, label, zone):
+    """An aware datetime for one boundary: an offset or Z is kept; a wall-clock time is read in `zone`,
+    and one a daylight-saving change skips or repeats is refused (ag_instant), because it names no
+    single instant."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    shape = ("%s must be a local time like 2026-10-30T11:15 (or carry Z or an offset like -04:00); got %r"
+             % (label, raw))
+    if not SLOT_TIME.fullmatch(text) or int(text[11:13]) > 23:
+        raise OperationError(shape)
+    try:
+        moment = iso_instant(text)
+    except ValueError:
+        raise OperationError(shape)
+    if not 2000 <= moment.year <= 2100:
+        raise OperationError("%s year %d is out of range" % (label, moment.year))
+    if moment.tzinfo is None:
+        if not isinstance(zone, zoneinfo.ZoneInfo):
+            raise OperationError("%s has no offset: give the time with an offset, e.g. 2026-10-30T11:00-04:00; "
+                                 "no time zone was found for this calendar" % label)
+        moment = ag_instant(moment, zone, label).astimezone(zone)
+    return moment
+
+
+def canvas_instant(value):
+    """A Canvas timestamp as an aware datetime, or None. Without a zone it means UTC."""
+    try:
+        moment = iso_instant(str(value or "").strip())
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def refuse_past(moment, label, zone):
+    if moment <= utcnow():
+        raise OperationError("%s (%s) is in the past. Nothing was written - check the date."
+                             % (label, moment.astimezone(zone).strftime("%a %b %-d %Y, %-I:%M %p")))
+
+
+def refuse_foreign_event(event):
+    """Only an ordinary course or personal event is changed here; the rest have their own owners."""
+    if str(event.get("id") or "").startswith("assignment_") or event.get("type") == "assignment" or event.get("assignment"):
+        raise OperationError("this is an assignment's due date, not a calendar event; change it through the "
+                             "assignment. Nothing was written.")
+    if event.get("appointment_group_id") or event.get("appointment_group_url") or event.get("reserve_url"):
+        raise OperationError("this is a Scheduler sign-up slot or booking; it belongs to its sign-up group and is "
+                             "not changed here. Nothing was written.")
+    if event.get("parent_event_id") or event.get("child_events_count"):
+        # Canvas's own shape for an event with different dates per section: a parent with one child per
+        # section. Changing one side alone would leave the two disagreeing.
+        raise OperationError("this event has different dates for different sections; change it in Canvas's "
+                             "calendar, where every section's date is shown. Nothing was written.")
+    if event.get("series_uuid"):
+        raise OperationError("this is a repeating event; change it in Canvas's calendar, where you choose this "
+                             "one or the whole series. Nothing was written.")
+    code = str(event.get("context_code") or "")
+    if not OWN_CALENDAR.fullmatch(code):
+        raise OperationError("only course and personal calendar events are changed here; this one is on %r. "
+                             "Nothing was written." % code)
+    if event.get("workflow_state") == "deleted":
+        raise OperationError("this event is already deleted. Nothing was written.")
+
+
+def read_event(event_id):
+    event = read_object("calendar_events/%s" % event_id, "the calendar event")
+    refuse_foreign_event(event)
+    code = str(event.get("context_code"))
+    if code.startswith("user_") and code != own_calendar():
+        raise OperationError("this event is on another person's calendar; only your own and your courses' "
+                             "calendars are changed here. Nothing was written.")
+    return event
+
+
+def event_now(event):
+    """The event as it stands, for the person judging the plan."""
+    return {key: event.get(key) for key in ("title", "start_at", "end_at", "all_day", "context_code")}
+
+
+def create_calendar_event(args):
+    definition = exact_object(definition_file(args.definition), (),
+                              ("title", "start_at", "end_at", "course_id", "personal", "location", "description"))
+    personal = definition.get("personal")
+    if personal is not None and not isinstance(personal, bool):
+        raise OperationError("personal must be true or false")
+    if bool(personal) == bool(str(definition.get("course_id") or "").strip()):
+        raise OperationError("give exactly one of course_id (a course calendar) or personal: true "
+                             "(your own calendar)")
+    code = own_calendar() if personal else "course_%s" % definition_ids(definition, "course_id")[0]
+    zone, source = calendar_zone(code)       # for a course this read also proves the course exists
+    title = event_title(definition, True)
+    start = slot_time(definition.get("start_at"), "start_at", zone)
+    end = slot_time(definition.get("end_at"), "end_at", zone)
+    if end <= start:
+        raise OperationError("end_at must be after start_at")
+    refuse_past(start, "start_at", zone)
+    place = event_location(definition)
+    description = event_description(definition)
+    event = {"context_code": code, "title": title,
+             "start_at": start.isoformat(timespec="seconds"), "end_at": end.isoformat(timespec="seconds")}
+    if place:
+        event["location_name"] = place
+    if description:
+        event["description"] = description
+    effect = ("Only you see it." if personal else
+              "Everyone in the course sees it on their calendar, and in a published course Canvas notifies them "
+              "it was added (by each person's notification settings).")
+    return task_plan(args, "create-calendar-event",
+                     [{"method": "post", "path": "calendar_events", "body": {"calendar_event": event}}],
+                     context={"calendar": code, "time_zone": {"name": str(zone), "source": source}, "effect": effect})
+
+
+def edit_calendar_event(args):
+    definition = exact_object(definition_file(args.definition), (), ("event_id",) + EVENT_FIELDS)
+    event_id, = definition_ids(definition, "event_id")
+    if not any(definition.get(field) is not None for field in EVENT_FIELDS):
+        raise OperationError("nothing to change: give at least one of %s" % ", ".join(EVENT_FIELDS))
+    event = read_event(event_id)
+    code = str(event.get("context_code"))
+    zone, source = calendar_zone(code)
+    # a kept boundary is resent in the calendar's zone, the same form as the one given
+    old_start, old_end = (canvas_instant(event.get(key)) for key in ("start_at", "end_at"))
+    old_start, old_end = (moment.astimezone(zone) if moment else None for moment in (old_start, old_end))
+    change = {}
+    title = event_title(definition, False)
+    if title is not None:
+        change["title"] = title
+    start = slot_time(definition["start_at"], "start_at", zone) if definition.get("start_at") is not None else old_start
+    end = slot_time(definition["end_at"], "end_at", zone) if definition.get("end_at") is not None else old_end
+    moved = definition.get("start_at") is not None or definition.get("end_at") is not None
+    if moved:
+        if start is None or end is None:
+            raise OperationError("this event has no start or end time to keep; give both start_at and end_at")
+        if end <= start:
+            raise OperationError("end_at must be after start_at")
+        # only the boundary the person gave is judged: an end-only edit of an event already under way is fine
+        if definition.get("start_at") is not None:
+            refuse_past(start, "start_at", zone)
+        else:
+            refuse_past(end, "end_at", zone)
+        change["start_at"], change["end_at"] = (m.isoformat(timespec="seconds") for m in (start, end))
+        # Canvas sends its "time changed" notice only when the time really changes, so only then is it promised
+        moved = start != old_start or end != old_end
+    place = event_location(definition)
+    if place is not None:
+        change["location_name"] = place
+    description = event_description(definition)
+    if description is not None:
+        change["description"] = description
+    effect = "Only what is listed changes."
+    if moved and code.startswith("course_"):
+        effect += " In a published course Canvas notifies its people that the time changed."
+    return task_plan(args, "edit-calendar-event",
+                     [{"method": "put", "path": "calendar_events/%s" % event_id, "body": {"calendar_event": change}}],
+                     context={"event": event_now(event), "time_zone": {"name": str(zone), "source": source},
+                              "effect": effect})
+
+
+def delete_calendar_event(args):
+    """Canvas sends a delete notice only for Scheduler events (calendar_event.rb set_broadcast_policy),
+    and those are refused by read_event, so no one is notified: the plan says so, and that the person
+    must tell people themselves."""
+    definition = exact_object(definition_file(args.definition), (), ("event_id",))
+    event_id, = definition_ids(definition, "event_id")
+    event = read_event(event_id)
+    return task_plan(args, "delete-calendar-event",
+                     [{"method": "delete", "path": "calendar_events/%s" % event_id, "body": None}],
+                     context={"event": event_now(event),
+                              "effect": "It disappears from everyone's calendar and Canvas does NOT notify anyone; "
+                                        "tell people yourself if they were planning on it. This cannot be undone here."})
+
+
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric, "grade-batch": grade_batch,
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
@@ -3243,7 +3482,9 @@ OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-
               "regrade-quiz-question": regrade_quiz_question, "appointment-group": appointment_group,
               "set-published": set_published,
               "post-announcement": post_announcement, "create-assignment": make_assignment,
-              "edit-assignment-instructions": edit_assignment_instructions}
+              "edit-assignment-instructions": edit_assignment_instructions,
+              "create-calendar-event": create_calendar_event, "edit-calendar-event": edit_calendar_event,
+              "delete-calendar-event": delete_calendar_event}
 
 
 def parser():
@@ -3260,15 +3501,16 @@ def parser():
     download = subs.add_parser("download-assignment-submissions")
     download.add_argument("--course-id", type=id_type("course ID"), required=True)
     download.add_argument("--assignment-id", type=id_type("assignment ID"), required=True)
-    write = argparse.ArgumentParser(add_help=False)
-    write.add_argument("--course-id", type=id_type("course ID"), required=True)
-    write.add_argument("--definition", required=True, help="path to a reviewed JSON operation definition")
-    write.add_argument("--expect-plan", metavar="DIGEST",
-                       help="the plan_digest the dry run printed; --yes needs it, and is refused if "
-                            "the plan, read again now, is no longer exactly that")
-    phase = write.add_mutually_exclusive_group(required=True)
+    plan_options = argparse.ArgumentParser(add_help=False)
+    plan_options.add_argument("--definition", required=True, help="path to a reviewed JSON operation definition")
+    plan_options.add_argument("--expect-plan", metavar="DIGEST",
+                              help="the plan_digest the dry run printed; --yes needs it, and is refused if "
+                                   "the plan, read again now, is no longer exactly that")
+    phase = plan_options.add_mutually_exclusive_group(required=True)
     phase.add_argument("--dry-run", action="store_true", help="read and show the exact write; send nothing")
     phase.add_argument("--yes", action="store_true", help="perform the previously reviewed write")
+    write = argparse.ArgumentParser(add_help=False, parents=[plan_options])
+    write.add_argument("--course-id", type=id_type("course ID"), required=True)
     create = subs.add_parser("create-rubric", parents=[write])
     create.add_argument("--assignment-id", type=id_type("assignment ID"),
                         help="also attach the new rubric to this assignment for grading, in the same write")
@@ -3301,6 +3543,8 @@ def parser():
     subs.add_parser("appointment-group", parents=[write])
     for task in ("set-published", "post-announcement", "create-assignment", "edit-assignment-instructions"):
         subs.add_parser(task, parents=[write])
+    for task in ("create-calendar-event", "edit-calendar-event", "delete-calendar-event"):
+        subs.add_parser(task, parents=[plan_options])      # the course, or "personal", is in the definition
     return result
 
 

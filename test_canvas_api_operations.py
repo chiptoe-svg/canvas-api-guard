@@ -352,7 +352,8 @@ class TestLevel2Operations(unittest.TestCase):
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
             "appointment-group", "class-outlook", "course-check", "course-copy", "course-reschedule",
-            "create-assignment", "create-rubric", "download-assignment-submissions", "edit-assignment-instructions",
+            "create-assignment", "create-calendar-event", "create-rubric", "delete-calendar-event",
+            "download-assignment-submissions", "edit-assignment-instructions", "edit-calendar-event",
             "grade-batch", "grade-with-rubric", "post-announcement",
             "prepare-submission-review", "regrade-quiz-question", "run-plan", "set-published",
             "student-attention"])
@@ -6147,3 +6148,464 @@ class TestContentTasks(TaskFixtures, unittest.TestCase):
                     with self.assertRaises(operations.OperationError):
                         self.go(operation, definition, yes=True, expect=expect, get=get)
                 write.assert_not_called()
+
+
+class TestCalendarTasks(TaskFixtures, unittest.TestCase):
+    """create-, edit- and delete-calendar-event. The clock is fixed at Mon 2026-10-19 12:00Z (8:00 AM
+    in New York), so no test depends on today's date."""
+    NOW = datetime.datetime(2026, 10, 19, 12, 0, tzinfo=datetime.timezone.utc)
+    START, END = "2026-10-30T11:00", "2026-10-30T12:00"
+    WIRE_START, WIRE_END = "2026-10-30T11:00:00-04:00", "2026-10-30T12:00:00-04:00"
+
+    def setUp(self):
+        patch = mock.patch.object(operations, "utcnow", return_value=self.NOW)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def event(self, **over):
+        return dict({"id": 500, "title": "Review session", "start_at": "2026-10-30T15:00:00Z",
+                     "end_at": "2026-10-30T16:00:00Z", "all_day": False, "context_code": "course_12",
+                     "workflow_state": "active"}, **over)
+
+    def site(self, event=None, profile_zone="America/New_York", course_zone=None, me=42, replies=None):
+        """What Canvas answers. `replies` overrides a path with an answer or an exception to raise."""
+        replies = replies or {}
+
+        def get(path):
+            if path in replies:
+                if isinstance(replies[path], Exception):
+                    raise replies[path]
+                return replies[path]
+            if path == "users/self":
+                return {"object": {"id": me}}
+            if path == "users/self/profile":
+                return {"object": {"time_zone": profile_zone}}
+            if path == "courses/12":
+                return {"object": {"id": 12, "name": "GC 3800", "time_zone": course_zone}}
+            if path == "calendar_events/500":
+                return {"object": event if event is not None else self.event()}
+            raise AssertionError("unexpected read of " + path)
+        return get
+
+    def create(self, definition=None, **kwargs):
+        kwargs.setdefault("get", self.site())
+        base = {"course_id": "12", "title": "Review session", "start_at": self.START, "end_at": self.END}
+        return self.go("create-calendar-event", dict(base, **definition) if definition is not None else base, **kwargs)
+
+    def create_refused(self, definition, message, **kwargs):
+        kwargs.setdefault("get", self.site())
+        base = {"course_id": "12", "title": "Review session", "start_at": self.START, "end_at": self.END}
+        return self.refused("create-calendar-event", dict(base, **definition), message, **kwargs)
+
+    def edit(self, change, event=None, **kwargs):
+        kwargs.setdefault("get", self.site(event))
+        return self.go("edit-calendar-event", dict({"event_id": "500"}, **change), **kwargs)
+
+    def edit_refused(self, change, message, event=None, **kwargs):
+        kwargs.setdefault("get", self.site(event))
+        return self.refused("edit-calendar-event", dict({"event_id": "500"}, **change), message, **kwargs)
+
+    def body(self, plan):
+        self.assertEqual(len(plan["requests"]), 1)
+        return plan["requests"][0]["body"]["calendar_event"]
+
+    # ---- create-calendar-event
+
+    def test_a_course_event_posts_one_event_in_the_instructors_zone(self):
+        _, plan, writes, reads = self.create({"location": "Lee 1-100"})
+        self.assertEqual(plan["requests"], [{"method": "post", "path": "calendar_events", "body": {"calendar_event": {
+            "context_code": "course_12", "title": "Review session", "location_name": "Lee 1-100",
+            "start_at": self.WIRE_START, "end_at": self.WIRE_END}}}])
+        self.assertEqual(plan["context"]["time_zone"], {"name": "America/New_York", "source": "your Canvas profile"})
+        self.assertEqual([c[0][0] for c in reads.call_args_list], ["courses/12", "users/self/profile"])
+        self.assertEqual([c[0][3] for c in writes.call_args_list], ["dry-run"])
+
+    def test_the_course_calendars_zone_is_used_when_the_profile_has_none(self):
+        _, plan, _, _ = self.create(get=self.site(profile_zone=None, course_zone="America/Chicago"))
+        self.assertEqual(self.body(plan)["start_at"], "2026-10-30T11:00:00-05:00")
+        self.assertEqual(plan["context"]["time_zone"], {"name": "America/Chicago", "source": "the course"})
+
+    def test_a_personal_event_uses_this_accounts_own_id_and_reads_no_course(self):
+        _, plan, _, reads = self.create({"course_id": None, "personal": True}, get=self.site(me=42))
+        self.assertEqual(self.body(plan)["context_code"], "user_42")
+        self.assertEqual([c[0][0] for c in reads.call_args_list], ["users/self", "users/self/profile"])
+        self.assertIn("Only you", plan["context"]["effect"])
+        self.assertNotIn("notif", plan["context"]["effect"])
+
+    def test_exactly_one_calendar_is_named(self):
+        message = "give exactly one of course_id (a course calendar) or personal: true (your own calendar)"
+        for override in ({"personal": True}, {"course_id": None}, {"course_id": "  "}, {"course_id": None, "personal": False},
+                         {"course_id": None, "personal": None}):
+            with self.subTest(override=override):
+                self.create_refused(override, message)
+        self.create_refused({"personal": "true", "course_id": None}, "personal must be true or false")
+        self.create_refused({"personal": 1}, "personal must be true or false")
+
+    def test_the_course_id_is_canonical_and_a_bad_one_changes_no_path(self):
+        _, plan, _, _ = self.create({"course_id": "0012"})
+        self.assertEqual(self.body(plan)["context_code"], "course_12")
+        for bad in ("12/x", "../7", "-5", "0", "²", "+5", "1" * 20):
+            with self.subTest(bad=bad):
+                self.create_refused({"course_id": bad}, "course_id must be a positive Canvas numeric ID")
+
+    def test_the_course_must_be_readable_and_a_course_object(self):
+        self.create_refused({}, "could not read the course (API Only guard failed: 404)",
+                            get=self.site(replies={"courses/12": operations.OperationError("API Only guard failed: 404")}))
+        for answer in ({"object": None}, {"object": {"name": "x"}}, {"object": []}, {}):
+            with self.subTest(answer=answer):
+                self.create_refused({}, "could not read the course: the answer was not a Canvas object",
+                                    get=self.site(replies={"courses/12": answer}))
+
+    def test_the_personal_calendar_needs_a_readable_numeric_user_id(self):
+        personal = {"course_id": None, "personal": True}
+        self.create_refused(personal, "could not read your Canvas profile (API Only guard failed: 500)",
+                            get=self.site(replies={"users/self": operations.OperationError("API Only guard failed: 500")}))
+        for answer in ({"object": None}, {"object": {"name": "me"}}):
+            with self.subTest(answer=answer):
+                self.create_refused(personal, "could not read your Canvas profile: the answer was not a Canvas object",
+                                    get=self.site(replies={"users/self": answer}))
+        for uid in ("abc", "4²", "-4", "", "4/5", "0", 0):
+            with self.subTest(uid=uid):
+                self.create_refused(personal, "could not read your Canvas user id", get=self.site(me=uid))
+        _, plan, _, _ = self.create(personal, get=self.site(me="0042"))
+        self.assertEqual(self.body(plan)["context_code"], "user_42")
+
+    def test_the_title_is_required_one_line_and_at_most_120(self):
+        for title in (None, "", "   ", 5, ["x"]):
+            with self.subTest(title=title):
+                self.create_refused({"title": title}, "missing: title")
+        self.refused("create-calendar-event", {"course_id": "12", "start_at": self.START, "end_at": self.END},
+                     "missing: title", get=self.site())
+        for title in ("a\nb", "a\tb"):
+            self.create_refused({"title": title}, "title must be one line")
+        self.create_refused({"title": "a" * 121}, "title is longer than 120 characters")
+        self.create_refused({"title": "Rev‮iew"}, "title contains an invisible control or formatting character (U+202E)")
+        _, plan, _, _ = self.create({"title": " " + "a" * 120 + " "})
+        self.assertEqual(self.body(plan)["title"], "a" * 120)
+
+    def test_a_time_that_does_not_parse_is_refused_in_both_forms(self):
+        shape = "must be a local time like 2026-10-30T11:15 (or carry Z or an offset like -04:00)"
+        for field in ("start_at", "end_at"):
+            for bad in (None, "", "  ", 5, "tomorrow", "2026-10-30 11:00", "2026-10-30T24:00", "2026-13-40T11:00",
+                        "2026-10-30T11:00+99:00", "2026-10-30T11:00Z+01", "2026-10-30"):
+                with self.subTest(field=field, bad=bad):
+                    error = self.create_refused({field: bad}, field + " " + shape)
+                    self.assertIn("got %r" % (bad,), str(error))
+
+    def test_a_year_out_of_range_is_refused_with_or_without_an_offset(self):
+        for field in ("start_at", "end_at"):
+            for bad, year in (("2101-01-01T10:00", 2101), ("1999-12-31T23:00", 1999), ("2101-01-01T10:00-04:00", 2101)):
+                with self.subTest(field=field, bad=bad):
+                    self.create_refused({field: bad}, "%s year %d is out of range" % (field, year))
+
+    def test_a_time_is_trimmed_before_it_is_read(self):
+        _, plan, _, _ = self.create({"start_at": " 2026-10-30T11:00 ", "end_at": "\t2026-10-30T12:00\n"})
+        self.assertEqual(self.body(plan)["start_at"], self.WIRE_START)
+
+    def test_a_canvas_time_with_no_zone_means_utc(self):
+        _, plan, _, _ = self.edit({"start_at": "2026-10-30T11:00", "end_at": "2026-10-30T12:00"},
+                                  event=self.event(start_at="2026-10-30T15:00:00", end_at="2026-10-30T16:00:00"))
+        self.assertNotIn("notifies", plan["context"]["effect"])
+
+    def test_an_offset_is_kept_and_z_is_sent_as_plus_zero(self):
+        _, plan, _, _ = self.create({"start_at": "2026-10-30T11:00-07:00", "end_at": "2026-10-30T19:30:15Z"})
+        self.assertEqual(self.body(plan)["start_at"], "2026-10-30T11:00:00-07:00")
+        self.assertEqual(self.body(plan)["end_at"], "2026-10-30T19:30:15+00:00")
+
+    def test_the_end_must_be_after_the_start(self):
+        self.create_refused({"end_at": self.START}, "end_at must be after start_at")
+        self.create_refused({"end_at": "2026-10-30T10:59"}, "end_at must be after start_at")
+
+    def test_a_start_at_or_before_now_is_refused_and_shown_in_the_calendars_zone(self):
+        for start in ("2026-10-19T08:00", "2026-10-19T07:59", "2026-10-19T12:00Z"):
+            with self.subTest(start=start):
+                self.create_refused({"start_at": start, "end_at": "2026-10-20T08:00"}, "is in the past. Nothing was written - check the date.")
+        self.create_refused({"start_at": "2026-10-19T08:00", "end_at": "2026-10-20T08:00"},
+                            "start_at (Mon Oct 19 2026, 8:00 AM) is in the past")
+        self.create({"start_at": "2026-10-19T08:01", "end_at": "2026-10-20T08:00"})
+
+    def test_a_wall_clock_time_in_a_daylight_saving_gap_or_overlap_is_refused(self):
+        message = "%s (%s) does not exist or happens twice on a daylight-saving change; choose another time"
+        for naive, other in (("2027-03-14 02:30", ("2027-03-14T01:00", "2027-03-14T05:00")),     # spring forward
+                             ("2026-11-01 01:30", ("2026-11-01T00:30", "2026-11-01T05:00"))):     # fall back
+            gap = naive.replace(" ", "T")
+            with self.subTest(naive=naive):
+                self.create_refused({"start_at": gap, "end_at": other[1]}, message % ("start_at", naive))
+                self.create_refused({"start_at": other[0], "end_at": gap}, message % ("end_at", naive))
+        self.create({"start_at": "2027-03-14T03:00", "end_at": "2027-03-14T04:00"})
+
+    def test_a_wall_clock_time_with_no_zone_found_is_refused_but_an_offset_still_works(self):
+        message = ("give the time with an offset, e.g. 2026-10-30T11:00-04:00; "
+                   "no time zone was found for this calendar")
+        for field in ("start_at", "end_at"):
+            with self.subTest(field=field):
+                self.create_refused({}, message, get=self.site(profile_zone="Not/AZone", course_zone="Also/Not"))
+                self.create_refused({field: "2026-10-30T13:00" if field == "end_at" else "2026-10-30T10:00"}, message,
+                                    get=self.site(profile_zone=None, course_zone=None,
+                                                  replies={"users/self/profile": operations.OperationError("down")}))
+        _, plan, _, _ = self.create({"start_at": "2026-10-30T11:00-04:00", "end_at": "2026-10-30T12:00-04:00"},
+                                    get=self.site(profile_zone=None))
+        self.assertEqual(self.body(plan)["start_at"], "2026-10-30T11:00:00-04:00")
+        self.assertEqual(plan["context"]["time_zone"]["source"], "UTC (no usable time zone was found)")
+
+    def test_the_description_is_plain_text_escaped_and_never_blank(self):
+        _, plan, _, _ = self.create({"description": "Bring <b>notes</b> & a pen\nlines\n\nSecond"})
+        self.assertEqual(self.body(plan)["description"],
+                         "<p>Bring &lt;b&gt;notes&lt;/b&gt; &amp; a pen<br>lines</p><p>Second</p>")
+        for blank in ("", "   ", 5):
+            with self.subTest(blank=blank):
+                self.create_refused({"description": blank}, "description must be non-empty plain text")
+        self.create_refused({"description": "a​b"}, "description contains an invisible control")
+        _, plan, _, _ = self.create({"description": None})
+        self.assertNotIn("description", self.body(plan))
+
+    def test_a_description_too_long_to_read_in_full_names_edit_calendar_event(self):
+        error = self.create_refused({"description": "x" * 1600}, "description is too long for the approval card")
+        self.assertIn("a second edit-calendar-event call later", str(error))
+        self.assertNotIn("assignment", str(error))
+        self.create({"description": "x" * 1499})
+
+    def test_the_location_is_one_short_line_and_blank_is_left_out(self):
+        for place in ("a\tb", "a\nb", "x" * 121):
+            with self.subTest(place=place):
+                self.create_refused({"location": place}, "location must be one line of at most 120 characters")
+        self.create_refused({"location": "Lee‮"}, "location contains an invisible control")
+        for place in ("", "  ", None):
+            _, plan, _, _ = self.create({"location": place})
+            self.assertNotIn("location_name", self.body(plan))
+        _, plan, _, _ = self.create({"location": " " + "x" * 120 + " "})
+        self.assertEqual(self.body(plan)["location_name"], "x" * 120)
+
+    def test_the_definition_is_exact(self):
+        self.create_refused({"all_day": True}, "unsupported field(s): all_day")
+        self.refused("edit-calendar-event", {"event_id": "500", "context_code": "course_1"}, "unsupported field(s): context_code",
+                     get=self.site())
+        self.refused("delete-calendar-event", {"event_id": "500", "title": "x"}, "unsupported field(s): title", get=self.site())
+
+    def test_a_course_event_says_who_is_notified(self):
+        _, plan, _, _ = self.create()
+        self.assertIn("Everyone in the course sees it", plan["context"]["effect"])
+        self.assertIn("notifies", plan["context"]["effect"])
+
+    def test_a_create_yes_run_sends_exactly_what_was_approved(self):
+        digest = self.approved("create-calendar-event", {"course_id": "12", "title": "T", "start_at": self.START, "end_at": self.END},
+                               get=self.site())
+        result, _, writes, _ = self.go("create-calendar-event", {"course_id": "12", "title": "T", "start_at": self.START,
+                                                               "end_at": self.END}, yes=True, expect=digest, get=self.site())
+        self.assertEqual(writes.call_args[0][:2], ("post", "calendar_events"))
+        self.assertEqual(writes.call_args[0][3], "yes")
+        self.assertEqual(result["requests_sent"], 1)
+        with mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError):
+                self.go("create-calendar-event", {"course_id": "12", "title": "T2", "start_at": self.START, "end_at": self.END},
+                        yes=True, expect=digest, get=self.site())
+        write.assert_not_called()
+
+    def test_a_foreign_or_malformed_plan_digest_sends_nothing_on_each_calendar_task(self):
+        definitions = {"create-calendar-event": {"course_id": "12", "title": "T", "start_at": self.START, "end_at": self.END},
+                       "edit-calendar-event": {"event_id": "500", "location": "Lee"},
+                       "delete-calendar-event": {"event_id": "500"}}
+        foreign = self.approved("edit-calendar-event", {"event_id": "500", "location": "Other"}, get=self.site())
+        for operation, definition in definitions.items():
+            for expect in ("not-a-digest", "0" * 64, foreign, "", None):
+                with self.subTest(operation=operation, expect=expect), mock.patch.object(operations, "guard_write") as write:
+                    with self.assertRaises(operations.OperationError):
+                        self.go(operation, definition, yes=True, expect=expect, get=self.site())
+                write.assert_not_called()
+
+    # ---- edit-calendar-event
+
+    def test_an_edit_sends_only_the_named_fields(self):
+        _, plan, _, _ = self.edit({"location": "Lee 2-111"})
+        self.assertEqual(plan["requests"], [{"method": "put", "path": "calendar_events/500",
+                                             "body": {"calendar_event": {"location_name": "Lee 2-111"}}}])
+        _, plan, _, _ = self.edit({"title": " New title "})
+        self.assertEqual(self.body(plan), {"title": "New title"})
+        _, plan, _, _ = self.edit({"description": "Hi <i>"})
+        self.assertEqual(self.body(plan), {"description": "<p>Hi &lt;i&gt;</p>"})
+
+    def test_an_empty_location_clears_it_but_a_description_cannot_be_cleared(self):
+        _, plan, _, _ = self.edit({"location": ""})
+        self.assertEqual(self.body(plan), {"location_name": ""})
+        self.edit_refused({"description": ""}, "description must be non-empty plain text")
+        self.edit_refused({"title": "  "}, "missing: title")
+        self.edit_refused({"title": "a\nb"}, "title must be one line")
+        self.edit_refused({"title": "a" * 121}, "title is longer than 120 characters")
+        self.edit_refused({"location": "a\tb"}, "location must be one line of at most 120 characters")
+
+    def test_an_edit_with_one_new_time_resends_both_and_keeps_the_other_in_local_time(self):
+        _, plan, _, _ = self.edit({"end_at": "2026-10-30T13:00"})
+        self.assertEqual(self.body(plan), {"start_at": self.WIRE_START, "end_at": "2026-10-30T13:00:00-04:00"})
+        _, plan, _, _ = self.edit({"start_at": "2026-10-30T10:00"})
+        self.assertEqual(self.body(plan), {"start_at": "2026-10-30T10:00:00-04:00", "end_at": self.WIRE_END})
+
+    def test_an_edit_reads_the_zone_of_the_events_own_calendar(self):
+        _, plan, _, reads = self.edit({"end_at": "2026-10-30T13:00"}, get=self.site(profile_zone=None, course_zone="America/Chicago"))
+        self.assertEqual(self.body(plan)["start_at"], "2026-10-30T10:00:00-05:00")
+        self.assertIn("courses/12", [c[0][0] for c in reads.call_args_list])
+        _, plan, _, reads = self.edit({"end_at": "2026-10-30T13:00"}, event=self.event(context_code="user_42"))
+        self.assertNotIn("courses/12", [c[0][0] for c in reads.call_args_list])
+        self.assertEqual(plan["context"]["time_zone"]["source"], "your Canvas profile")
+
+    def test_an_edit_needs_something_to_change_and_an_event_id(self):
+        self.edit_refused({}, "nothing to change: give at least one of title, start_at, end_at, location, description")
+        self.edit_refused({"title": None, "location": None}, "nothing to change")
+        self.refused("edit-calendar-event", {"title": "x"}, "missing: event_id", get=self.site())
+        self.refused("edit-calendar-event", {"event_id": "", "title": "x"}, "missing: event_id", get=self.site())
+        self.refused("delete-calendar-event", {}, "missing: event_id", get=self.site())
+        self.refused("delete-calendar-event", {"event_id": None}, "missing: event_id", get=self.site())
+
+    def test_an_event_id_is_canonical_and_a_bad_one_changes_no_path(self):
+        _, plan, _, _ = self.edit({"event_id": "0500", "location": "x"})
+        self.assertEqual(plan["requests"][0]["path"], "calendar_events/500")
+        for bad in ("5/sections/2", "5?x=1", "../../7", "-5", "0", "²", "+5", "00", "1" * 20):
+            for operation, extra in (("edit-calendar-event", {"location": "x"}), ("delete-calendar-event", {})):
+                with self.subTest(bad=bad, operation=operation):
+                    self.refused(operation, dict({"event_id": bad}, **extra), "event_id must be a positive Canvas numeric ID",
+                                 get=self.site())
+
+    def test_an_end_only_edit_is_judged_on_the_end_not_the_start(self):
+        begun = self.event(start_at="2026-10-19T11:00:00Z", end_at="2026-10-19T14:00:00Z")      # began at 7:00 AM
+        _, plan, _, _ = self.edit({"end_at": "2026-10-19T15:00"}, event=begun)
+        self.assertEqual(self.body(plan), {"start_at": "2026-10-19T07:00:00-04:00", "end_at": "2026-10-19T15:00:00-04:00"})
+        self.edit_refused({"end_at": "2026-10-19T07:30"}, "end_at (Mon Oct 19 2026, 7:30 AM) is in the past", event=begun)
+        self.edit_refused({"start_at": "2026-10-19T07:00"}, "start_at (Mon Oct 19 2026, 7:00 AM) is in the past", event=begun)
+
+    def test_an_edited_end_must_still_be_after_the_start(self):
+        self.edit_refused({"end_at": "2026-10-30T10:00"}, "end_at must be after start_at")
+        self.edit_refused({"start_at": "2026-10-30T12:30"}, "end_at must be after start_at")
+
+    def test_edit_times_are_checked_like_create_times(self):
+        self.edit_refused({"start_at": "soon"}, "start_at must be a local time like")
+        self.edit_refused({"end_at": "2101-01-01T00:00"}, "end_at year 2101 is out of range")
+        self.edit_refused({"end_at": "2027-03-14T02:30"}, "end_at (2027-03-14 02:30) does not exist or happens twice")
+        self.edit_refused({"end_at": "2026-10-30T13:00"}, "no time zone was found for this calendar",
+                          get=self.site(profile_zone=None))
+        _, plan, _, _ = self.edit({"end_at": "2026-10-30T13:00-04:00"}, get=self.site(profile_zone=None))
+        self.assertEqual(self.body(plan)["end_at"], "2026-10-30T13:00:00-04:00")
+
+    def test_one_new_time_on_an_event_with_no_start_or_end_is_refused(self):
+        message = "this event has no start or end time to keep; give both start_at and end_at"
+        end_only, start_only = {"end_at": "2026-10-30T13:00"}, {"start_at": "2026-10-30T10:00"}
+        for event, change in ((self.event(start_at=None, end_at=None), end_only), (self.event(start_at=None, end_at=None), start_only),
+                              (self.event(start_at=None), end_only), (self.event(end_at=""), start_only),
+                              (self.event(start_at="garbage"), end_only)):
+            with self.subTest(event=event, change=change):
+                self.edit_refused(change, message, event=event)
+        _, plan, _, _ = self.edit({"start_at": "2026-10-30T10:00", "end_at": "2026-10-30T13:00"},
+                                  event=self.event(start_at=None, end_at=None))
+        self.assertEqual(self.body(plan), {"start_at": "2026-10-30T10:00:00-04:00", "end_at": "2026-10-30T13:00:00-04:00"})
+        _, plan, _, _ = self.edit({"location": "x"}, event=self.event(start_at=None, end_at=None))
+        self.assertEqual(self.body(plan), {"location_name": "x"})
+
+    def test_a_resent_time_claims_no_notice_and_a_real_move_in_a_course_does(self):
+        _, plan, _, _ = self.edit({"start_at": self.START, "end_at": self.END})
+        self.assertNotIn("notifies", plan["context"]["effect"])
+        self.assertEqual(self.body(plan), {"start_at": self.WIRE_START, "end_at": self.WIRE_END})
+        _, plan, _, _ = self.edit({"start_at": "2026-10-30T11:00-04:00", "end_at": "2026-10-30T16:00:00Z"})
+        self.assertNotIn("notifies", plan["context"]["effect"])
+        for change in ({"start_at": "2026-10-30T10:00"}, {"end_at": "2026-10-30T13:00"}):
+            _, plan, _, _ = self.edit(change)
+            self.assertIn("notifies", plan["context"]["effect"])
+        _, plan, _, _ = self.edit({"location": "x"})
+        self.assertNotIn("notifies", plan["context"]["effect"])
+        _, plan, _, _ = self.edit({"end_at": "2026-10-30T13:00"}, event=self.event(context_code="user_42"))
+        self.assertNotIn("notifies", plan["context"]["effect"])
+
+    def test_the_edit_context_names_the_event_as_it_stands(self):
+        _, plan, _, _ = self.edit({"location": "x"})
+        self.assertEqual(plan["context"]["event"], {
+            "title": "Review session", "start_at": "2026-10-30T15:00:00Z", "end_at": "2026-10-30T16:00:00Z",
+            "all_day": False, "context_code": "course_12"})
+        self.assertEqual(plan["context"]["time_zone"], {"name": "America/New_York", "source": "your Canvas profile"})
+
+    # ---- refusals shared by edit and delete
+
+    FOREIGN = (
+        ({"id": "assignment_5"}, "this is an assignment's due date, not a calendar event"),
+        ({"type": "assignment"}, "this is an assignment's due date, not a calendar event"),
+        ({"assignment": {"id": 5}}, "this is an assignment's due date, not a calendar event"),
+        ({"appointment_group_id": 9}, "this is a Scheduler sign-up slot or booking"),
+        ({"appointment_group_url": "https://x/api/v1/appointment_groups/9"}, "this is a Scheduler sign-up slot or booking"),
+        ({"reserve_url": "https://x/reserve"}, "this is a Scheduler sign-up slot or booking"),
+        ({"parent_event_id": 4}, "this event has different dates for different sections"),
+        ({"child_events_count": 2}, "this event has different dates for different sections"),
+        ({"series_uuid": "abc"}, "this is a repeating event"),
+        ({"context_code": "group_5"}, "only course and personal calendar events are changed here; this one is on 'group_5'"),
+        ({"context_code": ""}, "only course and personal calendar events are changed here"),
+        ({"context_code": "course_x"}, "only course and personal calendar events are changed here"),
+        ({"context_code": "course_12/x"}, "only course and personal calendar events are changed here"),
+        ({"workflow_state": "deleted"}, "this event is already deleted"),
+    )
+
+    def test_edit_and_delete_refuse_what_is_not_an_ordinary_event_and_write_nothing(self):
+        for operation, change in (("edit-calendar-event", {"location": "x"}), ("delete-calendar-event", {})):
+            for over, message in self.FOREIGN:
+                with self.subTest(operation=operation, over=over), mock.patch.object(operations, "guard_write") as write:
+                    error = self.refused(operation, dict({"event_id": "500"}, **change), message + "", get=self.site(self.event(**over)))
+                    self.assertIn("Nothing was written.", str(error))
+                write.assert_not_called()
+
+    def test_edit_and_delete_refuse_another_persons_calendar_but_not_ones_own(self):
+        for operation, change in (("edit-calendar-event", {"location": "x"}), ("delete-calendar-event", {})):
+            with self.subTest(operation=operation):
+                self.refused(operation, dict({"event_id": "500"}, **change),
+                             "this event is on another person's calendar; only your own and your courses' calendars are changed here",
+                             get=self.site(self.event(context_code="user_999")))
+                self.refused(operation, dict({"event_id": "500"}, **change), "another person's calendar",
+                             get=self.site(self.event(context_code="user_42"), me=43))
+                self.go(operation, dict({"event_id": "500"}, **change), get=self.site(self.event(context_code="user_42")))
+
+    def test_edit_and_delete_refuse_an_event_that_cannot_be_read_as_a_canvas_object(self):
+        for operation, change in (("edit-calendar-event", {"location": "x"}), ("delete-calendar-event", {})):
+            definition = dict({"event_id": "500"}, **change)
+            with self.subTest(operation=operation):
+                self.refused(operation, definition, "could not read the calendar event (API Only guard failed: 404). Nothing was written.",
+                             get=self.site(replies={"calendar_events/500": operations.OperationError("API Only guard failed: 404")}))
+                for answer in ({"object": None}, {"object": {"title": "x"}}, {"object": "x"}, {}):
+                    with self.subTest(answer=answer):
+                        self.refused(operation, definition, "could not read the calendar event: the answer was not a Canvas object. "
+                                     "Nothing was written.", get=self.site(replies={"calendar_events/500": answer}))
+
+    def test_an_edit_needs_the_events_calendar_to_be_readable(self):
+        self.edit_refused({"end_at": "2026-10-30T13:00"}, "could not read the course (API Only guard failed: 403)",
+                          get=self.site(replies={"courses/12": operations.OperationError("API Only guard failed: 403")}))
+
+    # ---- delete-calendar-event
+
+    def test_a_delete_sends_delete_with_no_body_and_no_query(self):
+        _, plan, writes, _ = self.go("delete-calendar-event", {"event_id": "0500"}, get=self.site())
+        self.assertEqual(plan["requests"], [{"method": "delete", "path": "calendar_events/500", "body": None}])
+        self.assertEqual(writes.call_args[0], ("delete", "calendar_events/500", None, "dry-run"))
+        self.assertEqual(plan["context"]["event"], {
+            "title": "Review session", "start_at": "2026-10-30T15:00:00Z", "end_at": "2026-10-30T16:00:00Z",
+            "all_day": False, "context_code": "course_12"})
+
+    def test_a_delete_says_canvas_notifies_no_one_and_reads_no_zone(self):
+        _, plan, _, reads = self.go("delete-calendar-event", {"event_id": "500"}, get=self.site())
+        self.assertIn("does NOT notify anyone", plan["context"]["effect"])
+        self.assertIn("cannot be undone", plan["context"]["effect"])
+        self.assertEqual([c[0][0] for c in reads.call_args_list], ["calendar_events/500"])
+
+    def test_a_delete_yes_run_sends_exactly_the_approved_delete(self):
+        digest = self.approved("delete-calendar-event", {"event_id": "500"}, get=self.site())
+        result, _, writes, _ = self.go("delete-calendar-event", {"event_id": "500"}, yes=True, expect=digest, get=self.site())
+        self.assertEqual(writes.call_args[0], ("delete", "calendar_events/500", None, "yes"))
+        self.assertEqual(result["requests_sent"], 1)
+
+    def test_an_all_day_event_is_shown_as_such(self):
+        _, plan, _, _ = self.go("delete-calendar-event", {"event_id": "500"}, get=self.site(
+            self.event(all_day=True, all_day_date="2026-11-26")))
+        self.assertIs(plan["context"]["event"]["all_day"], True)
+
+    def test_the_calendar_tasks_have_no_course_id_option(self):
+        subs = next(action for action in operations.parser()._actions if isinstance(action, argparse._SubParsersAction))
+        for name in ("create-calendar-event", "edit-calendar-event", "delete-calendar-event"):
+            with self.subTest(name=name):
+                options = [o for action in subs.choices[name]._actions for o in action.option_strings]
+                self.assertNotIn("--course-id", options)
+                for needed in ("--definition", "--expect-plan", "--dry-run", "--yes"):
+                    self.assertIn(needed, options)
+                args = operations.parser().parse_args([name, "--definition", "d", "--dry-run"])
+                self.assertEqual(args.operation, name)
+                self.assertIn(name, operations.OPERATIONS)
