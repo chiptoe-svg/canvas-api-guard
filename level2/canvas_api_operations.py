@@ -23,7 +23,7 @@ import unicodedata
 import zoneinfo
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.23.1"
+USER_AGENT = "canvas-api-operations/0.24.0"
 MAX_REVIEW_ATTACHMENTS = 500
 MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
 MAX_FILE_BYTES = 500 * 1024 ** 2   # API Only's per-attachment limit (MAX_DOWNLOAD_BYTES)
@@ -3227,7 +3227,7 @@ def edit_assignment_instructions(args):
     if str(old).strip().lower() == description.strip().lower():
         raise OperationError("ALREADY IN PLACE: assignment %r already has exactly these instructions. Nothing was "
                              "written%s. If you made this change earlier, it is done: do not call this tool again "
-                             "for it." % (current["name"], " and no approval card was shown" if args.dry_run
+                             "for it." % (current["name"], "" if args.dry_run
                                           else " (they were already in place when the approval was run)"))
     return task_plan(args, "edit-assignment-instructions",
                      [{"method": "put", "path": path, "body": {"assignment": {"description": description}}}],
@@ -3289,7 +3289,9 @@ def event_location(definition):
     raw = definition.get("location")
     if raw is None:
         return None
-    place = raw.strip() if isinstance(raw, str) else ""
+    if not isinstance(raw, str):
+        raise OperationError("location must be text")      # a number or false must never read as "" and clear it
+    place = raw.strip()
     refuse_invisible(place, "location")
     if "\n" in place or "\t" in place or len(place) > EVENT_TITLE_MAX_CHARS:
         raise OperationError("location must be one line of at most %d characters" % EVENT_TITLE_MAX_CHARS)
@@ -3327,13 +3329,14 @@ def slot_time(raw, label, zone):
     return moment
 
 
-def canvas_instant(value):
-    """A Canvas timestamp as an aware datetime, or None. Without a zone it means UTC."""
+def canvas_instant(value, zone=UTC):
+    """A Canvas timestamp as an aware datetime in `zone`, or None. Without a zone it means UTC. A
+    time too near year 1 or 9999 to be moved into the zone is unreadable, the same as no time."""
     try:
         moment = iso_instant(str(value or "").strip())
-    except ValueError:
+        return moment.astimezone(zone) if moment.tzinfo else moment.replace(tzinfo=UTC).astimezone(zone)
+    except (ValueError, OverflowError):
         return None
-    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def refuse_past(moment, label, zone):
@@ -3423,8 +3426,7 @@ def edit_calendar_event(args):
     code = str(event.get("context_code"))
     zone, source = calendar_zone(code)
     # a kept boundary is resent in the calendar's zone, the same form as the one given
-    old_start, old_end = (canvas_instant(event.get(key)) for key in ("start_at", "end_at"))
-    old_start, old_end = (moment.astimezone(zone) if moment else None for moment in (old_start, old_end))
+    old_start, old_end = (canvas_instant(event.get(key), zone) for key in ("start_at", "end_at"))
     change = {}
     title = event_title(definition, False)
     if title is not None:

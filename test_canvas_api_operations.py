@@ -6098,7 +6098,7 @@ class TestContentTasks(TaskFixtures, unittest.TestCase):
         same = "<P>Write 750 words.</P><p>cite three sources.</p>"
         error = self.refused("edit-assignment-instructions", {"assignment_id": "5", "instructions":
                              "Write 750 words.\n\nCite three sources."}, "ALREADY IN PLACE: assignment 'Essay' already "
-                             "has exactly these instructions. Nothing was written and no approval card was shown. "
+                             "has exactly these instructions. Nothing was written. "
                              "If you made this change earlier, it is done: do not call this tool again for it.",
                              get=self.current(description="  " + same + " "))
         digest = self.edit()[1]["plan_digest"]
@@ -6470,6 +6470,21 @@ class TestCalendarTasks(TaskFixtures, unittest.TestCase):
         self.assertEqual(self.body(plan), {"start_at": "2026-10-19T07:00:00-04:00", "end_at": "2026-10-19T15:00:00-04:00"})
         self.edit_refused({"end_at": "2026-10-19T07:30"}, "end_at (Mon Oct 19 2026, 7:30 AM) is in the past", event=begun)
         self.edit_refused({"start_at": "2026-10-19T07:00"}, "start_at (Mon Oct 19 2026, 7:00 AM) is in the past", event=begun)
+
+    def test_a_canvas_instant_outside_what_python_can_convert_is_an_unreadable_time(self):
+        # "0001-01-01T00:00:00Z" parses, but moving it into New York's zone overflows; it is no time at all
+        for edge in ("0001-01-01T00:00:00Z", "9999-12-31T23:59:59-23:59"):
+            with self.subTest(edge=edge):
+                self.edit_refused({"end_at": "2026-10-30T13:00"},
+                                  "this event has no start or end time to keep; give both start_at and end_at",
+                                  event=self.event(start_at=edge))
+        self.assertIsNone(operations.canvas_instant("0001-01-01T00:00:00+23:59"))
+
+    def test_a_location_that_is_not_text_is_refused_not_read_as_clearing_it(self):
+        for bad in (5, False, 0, ["Lee"], {}):
+            with self.subTest(bad=bad):
+                self.edit_refused({"location": bad}, "location must be text")
+                self.create_refused({"location": bad}, "location must be text")
 
     def test_an_edited_end_must_still_be_after_the_start(self):
         self.edit_refused({"end_at": "2026-10-30T10:00"}, "end_at must be after start_at")

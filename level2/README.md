@@ -30,13 +30,13 @@ those, with the Canvas documentation, and does them as well.
 | `course-reschedule` | moves dates for holidays and a new class meeting time: reads every assignment, quiz, ungraded discussion and module, leaves past dates alone, moves each item whole or not at all, lists what it will not touch and who Canvas will email, then one PUT per object bound to the dry run and a `course-check` |
 | `regrade-quiz-question` | rewrites a classic quiz question's answer key and rescores every completed attempt of that question: one write for the key, then one audited, individually read-back write per attempt, with the attempt's score read at ?attempt=N because the assignment submission's history lags it; the digest also covers the answer key as written |
 | `appointment-group` | creates, duplicates or edits a Scheduler group of one course: expands blocks of time into slots in the instructor's zone, refuses overlaps, past slots and daylight-saving guesses, shows who can sign up, the limits in words and who is notified, and proves the slots, the limits and the publish with its own read after the writes, because the guard's read-back cannot see them |
-| `set-published` | one PUT of an assignment's published state; publishing reads the assignment first and refuses a past due date |
-| `post-announcement` | one POST of a plain-text announcement, escaped, posted at once to everyone in the course |
-| `create-assignment` | one POST of a new, always unpublished assignment; refuses a name the course already has |
-| `create-calendar-event` | one POST of an event on a course calendar or the instructor's own, in the instructor's zone (refuses a past start and a daylight-saving guess); takes no `--course-id`, the course is in the definition |
-| `edit-calendar-event` | one PUT of the named fields of an ordinary event; refuses assignment dates, Scheduler slots, repeating and per-section events and other people's calendars |
-| `delete-calendar-event` | one DELETE of an ordinary event; Canvas notifies no one, and the plan says so |
-| `edit-assignment-instructions` | one PUT replacing an assignment's instructions with plain text; binds the current text and published state, so a change since the dry run refuses |
+| `set-published` | reads the assignment before one PUT of its published state, and refuses to publish once the due date has passed; Canvas itself refuses to unpublish one with submissions |
+| `post-announcement` | checks a title and a plain-text message (no invisible characters, a length limit), escapes the message into paragraphs, then one POST that posts at once to everyone in the course |
+| `create-assignment` | checks the name, points, due date, submission types and group, reads the course's assignments to refuse a name already there, then one POST of an assignment that is always unpublished |
+| `edit-assignment-instructions` | reads the assignment and binds its current text and published state into the plan, refuses text already in place, then one PUT replacing the instructions with plain text; a change since the dry run refuses |
+| `create-calendar-event` | reads the calendar's time zone, refuses a past start or a daylight-saving guess, then one POST on a course calendar or the instructor's own; takes no `--course-id`, the course is in the definition |
+| `edit-calendar-event` | reads the event and refuses assignment dates, Scheduler slots, repeating and per-section events and other people's calendars, then one PUT of only the fields given |
+| `delete-calendar-event` | reads the event and refuses the same kinds, then one DELETE; Canvas notifies no one, and the plan says so |
 
 The read operations are open; the two download operations and every write require the same Codex
 prompt, dry-run, explicit approval, and API Only read-back evidence. Every write that takes a

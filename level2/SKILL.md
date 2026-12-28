@@ -9,7 +9,7 @@ description: Named Canvas operations - today's or this week's class outlook, a c
 opens no network connection. Every Canvas request it makes goes through the root-owned API Only
 guard, with the same host pinning, approval, and audit record.
 
-There are thirteen operations, and each one exists because it computes something across several Canvas
+There are twenty operations, and each one exists because it computes something across several Canvas
 calls or validates structured input. **Anything else - any documented Canvas endpoint, any one-off
 read, any write these do not cover - belongs to the `canvas-api-guard` skill, which can do all of
 it.** A missing named operation is never a reason to decline a Canvas task. Never substitute curl,
@@ -31,7 +31,9 @@ browser automation, Python HTTP code, or a source-tree copy.
   names that student.
 - **Ask, never assume:** who signs up, students per slot, slots per student, the dates, times, slot
   length and whether to publish (`appointment-group`);
-  the holidays and the old and new class days and times (`course-reschedule`); before setting
+  the holidays and the old and new class days and times (`course-reschedule`); which calendar (a course
+  or personal) and the start and end times (`create-calendar-event`); that it posts at once, to
+  everyone in the course (`post-announcement`); before setting
   `into_nonempty` (`course-copy`); before `--replace-existing` or `--keep-post-policy`
   (`grade-with-rubric`).
 - Before asking for approval, always say what the plan's `flagged`, `warning`, `notifications` and
@@ -45,8 +47,9 @@ browser automation, Python HTTP code, or a source-tree copy.
 
 Sections: **Reads** (class-outlook, course-check, student-attention) · **Reading student work**
 (prepare-submission-review, download-assignment-submissions) · **Writes** (run-plan, create-rubric,
-grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group, set-published, post-announcement, create-assignment, edit-assignment-instructions, create-calendar-event, edit-calendar-event, delete-calendar-event) ·
-**Not here** (plain guard calls).
+grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group,
+set-published, post-announcement, create-assignment, edit-assignment-instructions,
+create-calendar-event, edit-calendar-event, delete-calendar-event) · **Not here** (plain guard calls).
 
 ## Reads
 
@@ -262,17 +265,25 @@ nothing: fix the request and propose a new dry run.
   `--term-start` and `--term-end`. A course with course pacing is refused. At most 200 objects a run; split by holidays. After `--yes` read
   `course_check` ("check not run" is not a failed reschedule). Exit 3 means some PUTs were sent:
   read the objects back and ask; never run it again.
-- `set-published` makes one reviewed write to one assignment (`{"assignment_id", "published": true}`);
-  the dry run prints the requests and `plan_digest`. It refuses to publish a past-due assignment.
-- `post-announcement` (`{"title", "message"}`, plain text), `create-assignment` (`{"name", "points", "due_at"}`
-  and optional `instructions`, `submission_types`, `allowed_extensions`, `assignment_group_id`) and
-  `edit-assignment-instructions` (`{"assignment_id", "instructions"}`) each make one reviewed write. An
-  announcement posts at once to everyone; an assignment is always created unpublished.
-- `create-calendar-event` (`{"title", "start_at", "end_at"}` and either `"course_id"` or `"personal": true`, optional
-  `location`, `description`), `edit-calendar-event` (`{"event_id"}` and any of those fields) and
-  `delete-calendar-event` (`{"event_id"}`) take no `--course-id`. A time without an offset is read in the
-  instructor's zone, and one in a daylight-saving change is refused. They refuse assignment dates, Scheduler
-  slots, repeating and per-section events; deleting notifies no one.
+- `set-published` (`{"assignment_id", "published"}`) makes one reviewed write to one assignment. It
+  refuses to publish once the due date has passed; Canvas refuses to unpublish an assignment that has
+  submissions.
+- `post-announcement` (`{"title", "message"}`) posts at once, to everyone in the course. The message is
+  plain text, never HTML: blank lines make paragraphs.
+- `create-assignment` (`{"name", "points", "due_at"}`, optional `instructions`, `submission_types`,
+  `allowed_extensions`, `assignment_group_id`) always creates it unpublished, and refuses a name the
+  course already has. Publish it afterwards with `set-published`.
+- `edit-assignment-instructions` (`{"assignment_id", "instructions"}`) replaces the whole description
+  with plain text. It refuses if the text or the published state changed since the dry run, or if the
+  text is already in place.
+- `create-calendar-event` (`{"title", "start_at", "end_at"}`, optional `location`, `description`, and
+  either `"course_id"` or `"personal": true`) takes no `--course-id`. A time without an offset is
+  local to the instructor's Canvas zone.
+- `edit-calendar-event` (`{"event_id"}` and any of those fields) changes only the fields given;
+  `"location": ""` clears the location.
+- `delete-calendar-event` (`{"event_id"}`): Canvas notifies no one, so the instructor tells people.
+- Edit and delete refuse Scheduler slots and bookings, events with per-section dates, repeating
+  events, assignment due dates, and other people's calendars.
 - `appointment-group` creates, duplicates or edits a Scheduler group (office hours, presentation
   slots) on ONE course's calendar. **Ask the instructor every time, and never fill in a default:
   which course and who can sign up (everyone in it, named sections, or a group set, where groups
