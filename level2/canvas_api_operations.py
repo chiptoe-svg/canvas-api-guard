@@ -3078,6 +3078,202 @@ def set_published(args):
                                               "body": {"assignment": {"published": published}}}], context=context)
 
 
+
+SUBMISSION_TYPES = ("online_upload", "online_text_entry", "online_url", "media_recording", "on_paper", "none")
+OFFLINE_SUBMISSION_TYPES = ("on_paper", "none")     # Canvas: only online types may be combined
+POINTS_MAX = 999999999
+NAME_MAX_CHARS = 255
+MAX_EXTENSIONS = 10
+
+
+def one_line(value, label):
+    """A title or name: present, whitespace collapsed to one line, no invisible characters, at most
+    255 characters."""
+    if not isinstance(value, str) or not value.strip():
+        raise OperationError("missing: %s" % label)
+    value = " ".join(value.split())
+    refuse_invisible(value, label)
+    if len(value) > NAME_MAX_CHARS:
+        raise OperationError("%s is longer than %d characters" % (label, NAME_MAX_CHARS))
+    return value
+
+
+def post_announcement(args):
+    """Deliberately narrow: no delayed_post_at, so an announcement posts now or not at all. Plain
+    text, like instructions: HTML a model writes would be sent to every student, and the approver
+    could not be shown it as the students will read it."""
+    definition = exact_object(definition_file(args.definition), (), ("title", "message"))
+    if any(not isinstance(definition.get(key), str) or not definition[key].strip() for key in ("title", "message")):
+        raise OperationError("missing: title, message")
+    title = one_line(definition["title"], "title")
+    message = instructions_html(instruction_paragraphs(definition["message"], "message", "post-announcement"))
+    return task_plan(args, "post-announcement", [{"method": "post", "path": "courses/%s/discussion_topics" % args.course_id,
+                                                  "body": {"title": title, "message": message, "is_announcement": True}}],
+                     context={"effect": "posts immediately, and everyone in the course can see it"})
+
+
+def require_points(value):
+    """0 to 999,999,999 points with at most two decimals, sent as a JSON number. Plain ASCII digits
+    only when given as text: float() accepts "1e3", "1_000" and Arabic-Indic digits, and the person
+    would then approve a number nobody typed. Two decimals is what Canvas keeps."""
+    if isinstance(value, bool) or value is None:
+        raise OperationError("points must be a number")
+    if isinstance(value, (int, float)):
+        try:
+            points = float(value)
+        except OverflowError:
+            raise OperationError("points must be between 0 and %d, got %s" % (POINTS_MAX, value))
+        if points != points or points in (float("inf"), float("-inf")):
+            raise OperationError("points must be a finite number, got %r" % value)
+        if round(points, 2) != points:
+            raise OperationError("points may have at most two decimals, got %r" % value)
+    elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}(?:\.[0-9]{1,2})?", value.strip()):
+        points = float(value.strip())
+    else:
+        raise OperationError("points must be a plain number like 20 or 12.5, got %r" % (value,))
+    if not 0 <= points <= POINTS_MAX:
+        raise OperationError("points must be between 0 and %d, got %s" % (POINTS_MAX, value))
+    return int(points) if points == int(points) else points
+
+
+def require_submission(definition):
+    """submission_types (default a file upload) and allowed_extensions, as Canvas will store them."""
+    types = definition.get("submission_types")
+    if types is None:
+        types = ["online_upload"]
+    if not isinstance(types, list) or not types or not all(isinstance(kind, str) for kind in types):
+        raise OperationError("submission_types must be a non-empty list")
+    types = [kind.strip() for kind in types]
+    unknown = [kind for kind in types if kind not in SUBMISSION_TYPES]
+    if unknown:
+        raise OperationError("submission_types may only be %s; got %s"
+                             % (", ".join(SUBMISSION_TYPES), ", ".join(map(repr, unknown))))
+    if len(set(types)) != len(types):
+        raise OperationError("submission_types lists a type twice")
+    if len(types) > 1 and any(kind in OFFLINE_SUBMISSION_TYPES for kind in types):
+        raise OperationError("on_paper and none cannot be combined with other submission types")
+    extensions = definition.get("allowed_extensions")
+    if extensions is None:
+        return types, []
+    if not isinstance(extensions, list) or not extensions:
+        raise OperationError('allowed_extensions must be a non-empty list, e.g. ["pdf"]')
+    if len(extensions) > MAX_EXTENSIONS:
+        raise OperationError("at most %d allowed extensions" % MAX_EXTENSIONS)
+    if "online_upload" not in types:
+        raise OperationError("allowed_extensions only applies to online_upload submissions")
+    clean = []
+    for extension in extensions:
+        if not isinstance(extension, str):
+            raise OperationError('each allowed extension must be text, e.g. "pdf"; got %r' % (extension,))
+        token = extension.strip().lower()
+        token = token[1:] if token.startswith(".") else token
+        if not re.fullmatch(r"[a-z0-9]{1,10}", token):
+            raise OperationError("each allowed extension must be letters or digits only, e.g. pdf; got %r" % extension)
+        if token not in clean:
+            clean.append(token)
+    return types, clean
+
+
+def name_key(value):
+    """What a student would read as the same name: compatibility-normalised, invisible characters
+    dropped, whitespace collapsed, case folded (a zero-width character, "POSTER  CRITIQUE", fullwidth
+    letters). Look-alike letters from other scripts are not caught; this guards re-sends, not
+    deliberate confusion."""
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    text = "".join(" " if unicodedata.category(char) == "Cc" else char for char in text
+                   if unicodedata.category(char) != "Cf")
+    return " ".join(text.split()).casefold()
+
+
+def refuse_duplicate_name(course_id, name):
+    """A create that comes back uncertain, or a request re-sent after one that worked, must not make
+    a second assignment. Runs on both passes; a list that cannot be read refuses."""
+    try:
+        items = all_items("courses/%s/assignments?per_page=100" % course_id)
+    except OperationError as err:
+        raise OperationError("could not list this course's assignments, so a duplicate is not ruled out (%s). "
+                             "Nothing was written - try again." % err)
+    wanted = name_key(name)
+    for item in items:
+        if isinstance(item, dict) and name_key(item.get("name")) == wanted:
+            raise OperationError("ALREADY IN PLACE: this course already has an assignment named %r (id %s). Nothing "
+                                 "was written. If you created it earlier, it is done: do not call this tool again "
+                                 "for it. To make a separate assignment, give it a different name."
+                                 % (name, item.get("id")))
+
+
+def make_assignment(args):
+    """Always unpublished: publishing is a separate write (set-published), and a create is where a
+    wrong date or wrong instructions are cheapest to catch, before any student sees it. There is no
+    `published` key. Every check runs on both passes, so an assignment of the same name appearing
+    between the dry run and the --yes refuses instead of making a second one."""
+    definition = exact_object(definition_file(args.definition), (),
+                              ("name", "points", "due_at", "instructions", "submission_types",
+                               "allowed_extensions", "assignment_group_id"))
+    name = one_line(definition.get("name"), "name")
+    points = require_points(definition.get("points"))
+    due_at = canvas_iso(definition.get("due_at"), "due_at")
+    types, extensions = require_submission(definition)
+    instructions = definition.get("instructions")
+    description = None
+    if instructions is not None and str(instructions).strip():
+        description = instructions_html(instruction_paragraphs(instructions))
+    group_id = definition.get("assignment_group_id")
+    group_id = definition_id(group_id, "assignment_group_id") if group_id is not None and str(group_id).strip() else None
+    group = None
+    if group_id:
+        # Canvas silently ignores a group from another course and files the assignment in the default
+        # group, which the read-back would then report as uncertain AFTER the assignment exists.
+        try:
+            group = guard_get("courses/%s/assignment_groups/%s" % (args.course_id, group_id))["object"]
+        except (OperationError, KeyError):
+            group = None
+        if not isinstance(group, dict) or group.get("id") is None:
+            raise OperationError("assignment group %s could not be read in course %s, so the assignment would not "
+                                 "land where asked. Nothing was written." % (group_id, args.course_id))
+    refuse_duplicate_name(args.course_id, name)
+    body = {"name": name, "points_possible": points, "due_at": due_at, "submission_types": types, "published": False}
+    if extensions:
+        body["allowed_extensions"] = extensions
+    if group_id:
+        body["assignment_group_id"] = int(group_id)
+    if description is not None:
+        body["description"] = description
+    context = {"effect": "created unpublished: students cannot see it; publishing is a separate change",
+               "group": (group.get("name") or "group %s" % group_id) if group_id else "the course's default group",
+               "due_date_passed": due_has_passed(due_at)}
+    return task_plan(args, "create-assignment", [{"method": "post", "path": "courses/%s/assignments" % args.course_id,
+                                                  "body": {"assignment": body}}], context=context)
+
+
+def edit_assignment_instructions(args):
+    """Replace an assignment's whole instructions with plain text. The current text and published
+    state are read on both passes and bound into the plan, so the --yes run refuses if either moved:
+    the person never approves "replace THIS" and gets "replace something else". Text Canvas already
+    holds is refused as ALREADY IN PLACE, by the guard's own rule for "same" (trimmed, case-insensitive)."""
+    definition = exact_object(definition_file(args.definition), (), ("assignment_id", "instructions"))
+    assignment_id, = definition_ids(definition, "assignment_id")
+    description = instructions_html(instruction_paragraphs(definition.get("instructions")))
+    path = "courses/%s/assignments/%s" % (args.course_id, assignment_id)
+    try:
+        current = guard_get(path)["object"]
+    except (OperationError, KeyError):
+        current = None
+    if not isinstance(current, dict) or current.get("name") is None:
+        raise OperationError("could not read assignment %s in course %s, so its current instructions cannot be "
+                             "shown. Nothing was written." % (assignment_id, args.course_id))
+    old = current.get("description") or ""
+    if str(old).strip().lower() == description.strip().lower():
+        raise OperationError("ALREADY IN PLACE: assignment %r already has exactly these instructions. Nothing was "
+                             "written%s. If you made this change earlier, it is done: do not call this tool again "
+                             "for it." % (current["name"], " and no approval card was shown" if args.dry_run
+                                          else " (they were already in place when the approval was run)"))
+    return task_plan(args, "edit-assignment-instructions",
+                     [{"method": "put", "path": path, "body": {"assignment": {"description": description}}}],
+                     bound={"current": {"description": old, "published": current.get("published")}},
+                     context={"name": current["name"], "published": current.get("published"), "description": old})
+
+
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric, "grade-batch": grade_batch,
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
@@ -3085,7 +3281,9 @@ OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-
               "course-check": course_check, "course-copy": course_copy, "course-reschedule": course_reschedule,
               "regrade-quiz-question": regrade_quiz_question, "appointment-group": appointment_group,
               "excuse-absence": excuse_absence, "remove-late-penalty": remove_late_penalty,
-              "change-dates": change_dates, "set-published": set_published}
+              "change-dates": change_dates, "set-published": set_published,
+              "post-announcement": post_announcement, "create-assignment": make_assignment,
+              "edit-assignment-instructions": edit_assignment_instructions}
 
 
 def parser():
@@ -3141,7 +3339,8 @@ def parser():
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     subs.add_parser("appointment-group", parents=[write])
-    for task in ("excuse-absence", "remove-late-penalty", "change-dates", "set-published"):
+    for task in ("excuse-absence", "remove-late-penalty", "change-dates", "set-published", "post-announcement",
+                 "create-assignment", "edit-assignment-instructions"):
         subs.add_parser(task, parents=[write])
     return result
 

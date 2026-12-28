@@ -3324,7 +3324,7 @@ class TestSkillDocuments(unittest.TestCase):
         for gone in ("current-courses", "roster-count", "find-student", "needs-grading",
                      "course-health", "assignment-performance", "student-trajectory",
                      "set-assignment-dates", "excuse-submission", "excuse-attendance",
-                     "create-assignment", "update-assignment", "create-or-update-page",
+                     "update-assignment", "create-or-update-page",
                      "create-announcement"):
             self.assertNotIn(gone, text)
 

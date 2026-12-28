@@ -34,6 +34,9 @@ those, with the Canvas documentation, and does them as well.
 | `remove-late-penalty` | one PUT setting a submission's late_policy_status to none; sets no score |
 | `change-dates` | one PUT of the due, unlock and lock dates given, each an instant with Z or an offset |
 | `set-published` | one PUT of an assignment's published state; publishing reads the assignment first and refuses a past due date |
+| `post-announcement` | one POST of a plain-text announcement, escaped, posted at once to everyone in the course |
+| `create-assignment` | one POST of a new, always unpublished assignment; refuses a name the course already has |
+| `edit-assignment-instructions` | one PUT replacing an assignment's instructions with plain text; binds the current text and published state, so a change since the dry run refuses |
 
 The read operations are open; the two download operations and every write require the same Codex
 prompt, dry-run, explicit approval, and API Only read-back evidence. Every write that takes a

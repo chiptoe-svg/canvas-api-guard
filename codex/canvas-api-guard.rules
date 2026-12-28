@@ -23,7 +23,8 @@ OPERATION_PROMPTS = ["prepare-submission-review", "download-assignment-submissio
                      "create-rubric", "grade-with-rubric", "grade-batch",
                      "regrade-quiz-question", "run-plan", "course-copy", "course-reschedule",
                      "appointment-group", "excuse-absence", "remove-late-penalty", "change-dates",
-                     "set-published"]
+                     "set-published", "post-announcement", "create-assignment",
+                     "edit-assignment-instructions"]
 
 prefix_rule(
     pattern = [GUARD, READS],

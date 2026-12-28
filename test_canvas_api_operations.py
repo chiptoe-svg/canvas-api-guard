@@ -109,7 +109,7 @@ class TestLevel2Operations(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("must be a positive Canvas numeric ID", err.getvalue())
                 checked += 1
-        self.assertEqual(checked, 23)
+        self.assertEqual(checked, 26)
 
     def test_rubric_definition_is_converted_to_the_canvas_indexed_shape(self):
         body = operations.rubric_body({"title": "Lab rubric", "criteria": [{
@@ -352,7 +352,8 @@ class TestLevel2Operations(unittest.TestCase):
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
             "appointment-group", "change-dates", "class-outlook", "course-check", "course-copy", "course-reschedule",
-            "create-rubric", "download-assignment-submissions", "excuse-absence", "grade-batch", "grade-with-rubric",
+            "create-assignment", "create-rubric", "download-assignment-submissions", "edit-assignment-instructions",
+            "excuse-absence", "grade-batch", "grade-with-rubric", "post-announcement",
             "prepare-submission-review", "regrade-quiz-question", "remove-late-penalty", "run-plan", "set-published",
             "student-attention"])
         with open(SOURCE) as handle:
@@ -5816,3 +5817,388 @@ class TestSubmissionAndAssignmentTasks(TaskFixtures, unittest.TestCase):
                 self.go("set-published", definition, yes=True, expect=digest, get=self.assignment(due_at="2026-10-30T23:59:00Z"))
         self.assertIn("already passed", str(caught.exception))
         write.assert_not_called()
+
+
+class TestContentTasks(TaskFixtures, unittest.TestCase):
+    ASSIGNMENTS = "courses/12/assignments"
+    DUE = "2026-10-30T23:59:00-04:00"
+
+    def only_request(self, plan):
+        self.assertEqual(len(plan["requests"]), 1)
+        return plan["requests"][0]
+
+    def site(self, listing=(), group=None, assignment=None):
+        """What Canvas answers: the course's assignment list, one assignment group, one assignment."""
+        def get(path):
+            if path == "courses/12/assignments?per_page=100":
+                return {"items": list(listing), "next": None}
+            if path.startswith("courses/12/assignment_groups/"):
+                return {"object": group}
+            if path.startswith("courses/12/assignments/"):
+                return {"object": assignment}
+            raise AssertionError("unexpected read of " + path)
+        return get
+
+    # ---- post-announcement
+
+    def test_the_announcement_is_posted_now_as_an_announcement_and_reads_nothing(self):
+        _, plan, writes, reads = self.go("post-announcement", {"title": "Exam moved", "message": "Room 3 now."})
+        self.assertEqual(self.only_request(plan), {"method": "post", "path": "courses/12/discussion_topics", "body": {
+            "title": "Exam moved", "message": "<p>Room 3 now.</p>", "is_announcement": True}})
+        self.assertEqual(writes.call_args[0][3], "dry-run")
+        reads.assert_not_called()
+        self.assertIn("everyone in the course", plan["context"]["effect"])
+
+    def test_the_announcement_message_is_plain_text_so_what_is_approved_is_what_students_get(self):
+        _, plan, _, _ = self.go("post-announcement", {"title": "  Exam \n moved ", "message":
+                                                      "Read <b>this</b> & <script>x</script>\nthen that\n\nSecond"})
+        body = self.only_request(plan)["body"]
+        self.assertEqual(body["message"], "<p>Read &lt;b&gt;this&lt;/b&gt; &amp; &lt;script&gt;x&lt;/script&gt;"
+                                          "<br>then that</p><p>Second</p>")
+        self.assertEqual(body["title"], "Exam moved")
+
+    def test_the_announcement_needs_a_title_and_a_message(self):
+        for definition in ({}, {"title": "T"}, {"message": "M"}, {"title": "", "message": "M"},
+                           {"title": "T", "message": "   "}, {"title": None, "message": None},
+                           {"title": 5, "message": "M"}, {"title": "T", "message": ["x"]}):
+            with self.subTest(definition=definition):
+                self.refused("post-announcement", definition, "missing: title, message")
+
+    def test_the_announcement_refuses_invisible_characters_and_a_title_over_255(self):
+        self.refused("post-announcement", {"title": "Hi\u202e", "message": "M"}, "title contains an invisible control")
+        self.refused("post-announcement", {"title": "T", "message": "a\u200bb"}, "message contains an invisible control")
+        self.go("post-announcement", {"title": "t" * 255, "message": "M"})
+        self.refused("post-announcement", {"title": "t" * 256, "message": "M"}, "title is longer than 255 characters")
+
+    def test_an_announcement_too_long_to_read_in_full_is_refused_and_names_its_task(self):
+        error = self.refused("post-announcement", {"title": "T", "message": "x" * 1600},
+                             "message is too long for the approval card")
+        self.assertIn("a second post-announcement call later", str(error))
+        self.go("post-announcement", {"title": "T", "message": "x" * 1499})
+
+    def test_the_announcement_definition_is_exact(self):
+        self.refused("post-announcement", {"title": "T", "message": "M", "delayed_post_at": "2027-01-01T00:00:00Z"},
+                     "unsupported field(s): delayed_post_at")
+
+    def test_the_announcement_yes_run_sends_exactly_what_was_approved(self):
+        definition = {"title": "T", "message": "M"}
+        digest = self.approved("post-announcement", definition)
+        result, _, writes, _ = self.go("post-announcement", definition, yes=True, expect=digest)
+        self.assertEqual(writes.call_args[0], ("post", "courses/12/discussion_topics", {
+            "title": "T", "message": "<p>M</p>", "is_announcement": True}, "yes"))
+        self.assertEqual(result["requests_sent"], 1)
+        with mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError):
+                self.go("post-announcement", {"title": "T", "message": "M2"}, yes=True, expect=digest)
+        write.assert_not_called()
+
+    # ---- create-assignment
+
+    def definition(self, **fields):
+        return dict({"name": "Poster Critique", "points": 20, "due_at": self.DUE}, **fields)
+
+    def create(self, definition=None, **kwargs):
+        kwargs.setdefault("get", self.site())
+        return self.go("create-assignment", definition or self.definition(), **kwargs)
+
+    def test_the_body_uses_canvas_field_names_and_is_always_unpublished(self):
+        _, plan, _, _ = self.create(self.definition(
+            instructions="Upload your poster as a PDF.\n\n1. Print at 11x17\nUse <b>CMYK</b> & bleed",
+            submission_types=["online_upload"], allowed_extensions=["pdf"], assignment_group_id="3"),
+            get=self.site(group={"id": 3, "name": "Projects"}))
+        self.assertEqual(self.only_request(plan), {"method": "post", "path": self.ASSIGNMENTS, "body": {"assignment": {
+            "name": "Poster Critique", "points_possible": 20, "due_at": self.DUE, "submission_types": ["online_upload"],
+            "allowed_extensions": ["pdf"], "assignment_group_id": 3, "published": False,
+            "description": "<p>Upload your poster as a PDF.</p><p>1. Print at 11x17<br>Use &lt;b&gt;CMYK&lt;/b&gt; &amp; bleed</p>"}}})
+        self.assertEqual(plan["context"]["group"], "Projects")
+
+    def test_there_is_no_published_key(self):
+        self.refused("create-assignment", self.definition(published=True), "unsupported field(s): published",
+                     get=self.site())
+
+    def test_defaults_are_a_file_upload_with_no_extensions_group_or_instructions(self):
+        _, plan, _, _ = self.create()
+        self.assertEqual(self.only_request(plan)["body"], {"assignment": {
+            "name": "Poster Critique", "points_possible": 20, "due_at": self.DUE,
+            "submission_types": ["online_upload"], "published": False}})
+        self.assertEqual(plan["context"]["group"], "the course's default group")
+        for blank in (None, "", "   "):
+            _, plan, _, _ = self.create(self.definition(instructions=blank))
+            self.assertNotIn("description", self.only_request(plan)["body"]["assignment"])
+
+    def test_a_dry_run_sends_nothing_and_a_yes_sends_exactly_the_request(self):
+        _, plan, writes, _ = self.create()
+        self.assertEqual([c[0][3] for c in writes.call_args_list], ["dry-run"])
+        result, _, writes, _ = self.create(yes=True, expect=plan["plan_digest"])
+        self.assertEqual(writes.call_args[0], ("post", self.ASSIGNMENTS, plan["requests"][0]["body"], "yes"))
+        self.assertEqual(result["requests_sent"], 1)
+        with mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError):
+                self.create(self.definition(points=21), yes=True, expect=plan["plan_digest"])
+        write.assert_not_called()
+
+    def test_a_past_due_date_is_flagged_in_the_context_not_refused(self):
+        with mock.patch.object(operations, "utcnow",
+                               return_value=datetime.datetime(2026, 11, 1, tzinfo=datetime.timezone.utc)):
+            _, plan, _, _ = self.create()
+            self.assertIs(plan["context"]["due_date_passed"], True)
+        with mock.patch.object(operations, "utcnow",
+                               return_value=datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)):
+            _, plan, _, _ = self.create()
+            self.assertIs(plan["context"]["due_date_passed"], False)
+
+    def test_the_name_is_required_one_line_and_at_most_255(self):
+        for definition in ({"points": 1, "due_at": self.DUE}, self.definition(name=""), self.definition(name="  "),
+                           self.definition(name=None), self.definition(name=5)):
+            self.refused("create-assignment", definition, "missing: name", get=self.site())
+        self.refused("create-assignment", self.definition(name="a" * 256), "name is longer than 255 characters",
+                     get=self.site())
+        _, plan, _, _ = self.create(self.definition(name=" " + "a" * 250 + "  b "))
+        self.assertEqual(self.only_request(plan)["body"]["assignment"]["name"], "a" * 250 + " b")
+        self.create(self.definition(name="a" * 255))
+        self.refused("create-assignment", self.definition(name="Poster\u200bCritique"),
+                     "name contains an invisible control or formatting character (U+200B)", get=self.site())
+
+    def test_points_are_a_plain_number_of_at_most_two_decimals(self):
+        for good, sent in ((20, 20), (20.0, 20), (12.5, 12.5), ("12.5", 12.5), (" 7 ", 7), (0, 0), (999999999, 999999999),
+                           ("0.25", 0.25)):
+            with self.subTest(good=good):
+                _, plan, _, _ = self.create(self.definition(points=good))
+                self.assertEqual(self.only_request(plan)["body"]["assignment"]["points_possible"], sent)
+                self.assertIs(type(self.only_request(plan)["body"]["assignment"]["points_possible"]), type(sent))
+        for bad, message in ((None, "points must be a number"), (True, "points must be a number"),
+                             (float("nan"), "points must be a finite number"), (float("inf"), "points must be a finite number"),
+                             (1.234, "points may have at most two decimals"),
+                             ("1e3", "points must be a plain number like 20 or 12.5"), ("1_000", "points must be a plain number"),
+                             ("\u0661\u0660", "points must be a plain number"), ("-5", "points must be a plain number"),
+                             ("1,5", "points must be a plain number"), ("", "points must be a plain number"),
+                             ([], "points must be a plain number"), ("1.234", "points must be a plain number"),
+                             (-1, "points must be between 0 and 999999999, got -1"),
+                             (1000000000, "points must be between 0 and 999999999, got 1000000000"),
+                             (10 ** 400, "points must be")):
+            with self.subTest(bad=bad):
+                self.refused("create-assignment", self.definition(points=bad), message, get=self.site())
+        definition = self.definition()
+        del definition["points"]
+        self.refused("create-assignment", definition, "points must be a number", get=self.site())
+
+    def test_due_at_is_required_and_names_an_instant(self):
+        definition = self.definition()
+        del definition["due_at"]
+        self.refused("create-assignment", definition, "missing: due_at", get=self.site())
+        for blank in (None, "", "  "):
+            self.refused("create-assignment", self.definition(due_at=blank), "missing: due_at", get=self.site())
+        for bad in ("2026-10-30", "2026-10-30T23:59:00", "2026-10-30T23:59", "tomorrow", 5, "2026-10-30T24:00:00Z",
+                    "2026-02-30T10:00:00Z"):
+            with self.subTest(bad=bad):
+                self.refused("create-assignment", self.definition(due_at=bad), "due_at must be YYYY-MM-DDTHH:MM:SS",
+                             get=self.site())
+        self.refused("create-assignment", self.definition(due_at="1066-10-30T23:59:00Z"), "due_at year 1066 is out of range",
+                     get=self.site())
+        for good in ("2026-10-30T23:59:00Z", "2026-10-30T23:59:00.5-04:00", " 2026-10-30T23:59:00+05:30 "):
+            _, plan, _, _ = self.create(self.definition(due_at=good))
+            self.assertEqual(self.only_request(plan)["body"]["assignment"]["due_at"], good.strip())
+
+    def test_submission_types_are_a_checked_allowlist(self):
+        for bad in ([], "online_upload", [5], [None], ["online_upload", 3]):
+            with self.subTest(bad=bad):
+                self.refused("create-assignment", self.definition(submission_types=bad),
+                             "submission_types must be a non-empty list", get=self.site())
+        self.refused("create-assignment", self.definition(submission_types=["online_upload", "carrier_pigeon"]),
+                     "submission_types may only be online_upload, online_text_entry, online_url, media_recording, "
+                     "on_paper, none; got 'carrier_pigeon'", get=self.site())
+        self.refused("create-assignment", self.definition(submission_types=["online_url", " online_url "]),
+                     "submission_types lists a type twice", get=self.site())
+        for combined in (["on_paper", "online_url"], ["online_text_entry", "none"]):
+            self.refused("create-assignment", self.definition(submission_types=combined),
+                         "on_paper and none cannot be combined with other submission types", get=self.site())
+        for alone in (["on_paper"], ["none"], ["online_text_entry", "online_url"]):
+            _, plan, _, _ = self.create(self.definition(submission_types=alone))
+            self.assertEqual(self.only_request(plan)["body"]["assignment"]["submission_types"], alone)
+        _, plan, _, _ = self.create(self.definition(submission_types=[" online_text_entry "]))
+        self.assertEqual(self.only_request(plan)["body"]["assignment"]["submission_types"], ["online_text_entry"])
+
+    def test_allowed_extensions_are_checked_and_cleaned_in_order(self):
+        for bad in ([], "pdf", {}):
+            self.refused("create-assignment", self.definition(allowed_extensions=bad),
+                         'allowed_extensions must be a non-empty list, e.g. ["pdf"]', get=self.site())
+        self.refused("create-assignment", self.definition(allowed_extensions=["a%d" % n for n in range(11)]),
+                     "at most 10 allowed extensions", get=self.site())
+        self.refused("create-assignment", self.definition(allowed_extensions=["pdf"], submission_types=["online_url"]),
+                     "allowed_extensions only applies to online_upload submissions", get=self.site())
+        self.refused("create-assignment", self.definition(allowed_extensions=["pdf", 5]),
+                     'each allowed extension must be text, e.g. "pdf"; got 5', get=self.site())
+        for bad in ("p/df", "..pdf", "", "a" * 11, "p df", "p\u00e9"):
+            with self.subTest(bad=bad):
+                self.refused("create-assignment", self.definition(allowed_extensions=[bad]),
+                             "each allowed extension must be letters or digits only, e.g. pdf", get=self.site())
+        _, plan, _, _ = self.create(self.definition(allowed_extensions=[" .PDF", "docx", "pdf", "Docx"]))
+        self.assertEqual(self.only_request(plan)["body"]["assignment"]["allowed_extensions"], ["pdf", "docx"])
+
+    def test_instructions_are_plain_text_and_refuse_invisible_characters_and_excess(self):
+        self.refused("create-assignment", self.definition(instructions="a\u202eb"),
+                     "instructions contains an invisible control or formatting character (U+202E)", get=self.site())
+        self.refused("create-assignment", self.definition(instructions="x" * 1600),
+                     "instructions is too long for the approval card", get=self.site())
+        self.refused("create-assignment", self.definition(instructions=5), "instructions must be non-empty plain text",
+                     get=self.site())
+
+    def test_ids_are_ids_and_nothing_else_and_are_canonical(self):
+        for bad in ("5/x", "5?x=1", "../../7", "-5", "0", "\u00b2", "+5", "00", "x"):
+            with self.subTest(bad=bad):
+                self.refused("create-assignment", self.definition(assignment_group_id=bad),
+                             "assignment_group_id must be a positive Canvas numeric ID", get=self.site())
+        reads = []
+        _, plan, _, reads = self.create(self.definition(assignment_group_id="0003"),
+                                        get=self.site(group={"id": 3, "name": "Projects"}))
+        self.assertEqual(self.only_request(plan)["body"]["assignment"]["assignment_group_id"], 3)
+        self.assertIn("courses/12/assignment_groups/3", [c[0][0] for c in reads.call_args_list])
+
+    def test_a_group_that_is_not_in_this_course_is_refused(self):
+        for answer in (None, {}, {"name": "x"}, {"id": None, "name": "x"}, []):
+            with self.subTest(answer=answer):
+                self.refused("create-assignment", self.definition(assignment_group_id="3"),
+                             "assignment group 3 could not be read in course 12, so the assignment would not land "
+                             "where asked. Nothing was written.", get=self.site(group=answer))
+
+        def unreadable(path):
+            if "assignment_groups" in path:
+                raise operations.OperationError("API Only guard failed: HTTP 404")
+            return {"items": [], "next": None}
+        self.refused("create-assignment", self.definition(assignment_group_id="3"),
+                     "assignment group 3 could not be read in course 12", get=unreadable)
+        _, plan, _, _ = self.create(self.definition(assignment_group_id="3"), get=self.site(group={"id": 3}))
+        self.assertEqual(plan["context"]["group"], "group 3")
+
+    def test_a_name_already_in_the_course_is_refused_even_when_it_only_looks_the_same(self):
+        for existing in ("Poster Critique", "POSTER  CRITIQUE", "Poster\u200b Critique", "\uff30oster Critique", "poster\tcritique", "Poster\x01Critique"):
+            with self.subTest(existing=existing):
+                self.refused("create-assignment", self.definition(),
+                             "ALREADY IN PLACE: this course already has an assignment named 'Poster Critique' (id 9). "
+                             "Nothing was written. If you created it earlier, it is done: do not call this tool "
+                             "again for it. To make a separate assignment, give it a different name.",
+                             get=self.site(listing=[{"id": 8, "name": "Other"}, {"id": 9, "name": existing}]))
+        self.create(self.definition(), get=self.site(listing=[{"id": 8, "name": "Poster Critique 2"}, {"id": 9, "name": None}, 7]))
+
+    def test_the_duplicate_check_reads_every_page_and_runs_on_the_yes_pass_too(self):
+        pages = {"courses/12/assignments?per_page=100": {"items": [{"id": 1, "name": "A"}], "next": "page2"},
+                 "page2": {"items": [{"id": 2, "name": "Poster Critique"}], "next": None}}
+        self.refused("create-assignment", self.definition(), "ALREADY IN PLACE", get=lambda path: pages[path])
+        _, plan, _, _ = self.create()
+        with mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError) as caught:
+                self.create(yes=True, expect=plan["plan_digest"],
+                            get=self.site(listing=[{"id": 2, "name": "Poster Critique"}]))
+        self.assertIn("ALREADY IN PLACE", str(caught.exception))
+        write.assert_not_called()
+
+    def test_an_assignment_list_that_cannot_be_read_refuses_rather_than_risk_a_second_assignment(self):
+        def down(path):
+            raise operations.OperationError("API Only guard failed: HTTP 500")
+        self.refused("create-assignment", self.definition(),
+                     "could not list this course's assignments, so a duplicate is not ruled out "
+                     "(API Only guard failed: HTTP 500). Nothing was written - try again.", get=down)
+        for answer in ({"object": {}}, {"items": "none", "next": None}, {}):
+            with self.subTest(answer=answer):
+                self.refused("create-assignment", self.definition(),
+                             "could not list this course's assignments, so a duplicate is not ruled out",
+                             get=lambda path, answer=answer: answer)
+
+    def test_validation_happens_before_any_read(self):
+        with mock.patch.object(operations, "guard_get") as get:
+            with self.assertRaises(operations.OperationError):
+                self.go("create-assignment", self.definition(points="lots", assignment_group_id="3"))
+        get.assert_not_called()
+
+    # ---- edit-assignment-instructions
+
+    PATH = "courses/12/assignments/5"
+
+    def current(self, **fields):
+        return self.site(assignment=dict({"id": 5, "name": "Essay", "description": "<p>Old text</p>", "published": False}, **fields))
+
+    def edit(self, text="Write 750 words.\n\nCite three sources.", **kwargs):
+        kwargs.setdefault("get", self.current())
+        return self.go("edit-assignment-instructions", {"assignment_id": "0005", "instructions": text}, **kwargs)
+
+    def test_it_puts_the_description_and_nothing_else(self):
+        _, plan, writes, reads = self.edit()
+        self.assertEqual(self.only_request(plan), {"method": "put", "path": self.PATH, "body": {"assignment": {
+            "description": "<p>Write 750 words.</p><p>Cite three sources.</p>"}}})
+        self.assertEqual(reads.call_args_list[0][0], (self.PATH,))
+        self.assertEqual(writes.call_args[0][3], "dry-run")
+
+    def test_the_plan_binds_the_current_text_and_the_published_state_and_shows_them(self):
+        _, plan, _, _ = self.edit(get=self.current(published=True))
+        self.assertEqual(plan["bound"], {"current": {"description": "<p>Old text</p>", "published": True}})
+        self.assertEqual(plan["context"], {"name": "Essay", "published": True, "description": "<p>Old text</p>"})
+        _, plan, _, _ = self.edit(get=self.current(description=None))
+        self.assertEqual(plan["bound"]["current"]["description"], "")
+
+    def test_instructions_rewritten_or_publishing_after_the_dry_run_refuse_the_yes(self):
+        digest = self.edit()[1]["plan_digest"]
+        for moved in ({"description": "<p>Someone else's text</p>"}, {"published": True}):
+            with self.subTest(moved=moved), mock.patch.object(operations, "guard_write") as write:
+                with self.assertRaises(operations.OperationError) as caught:
+                    self.edit(yes=True, expect=digest, get=self.current(**moved))
+                self.assertIn("this is not the plan that was approved", str(caught.exception))
+            write.assert_not_called()
+        result, _, writes, _ = self.edit(yes=True, expect=digest)
+        self.assertEqual(writes.call_args[0], ("put", self.PATH, {"assignment": {
+            "description": "<p>Write 750 words.</p><p>Cite three sources.</p>"}}, "yes"))
+        self.assertEqual(result["requests_sent"], 1)
+
+    def test_instructions_already_in_place_are_refused_by_the_guards_own_rule_for_same(self):
+        same = "<P>Write 750 words.</P><p>cite three sources.</p>"
+        error = self.refused("edit-assignment-instructions", {"assignment_id": "5", "instructions":
+                             "Write 750 words.\n\nCite three sources."}, "ALREADY IN PLACE: assignment 'Essay' already "
+                             "has exactly these instructions. Nothing was written and no approval card was shown. "
+                             "If you made this change earlier, it is done: do not call this tool again for it.",
+                             get=self.current(description="  " + same + " "))
+        digest = self.edit()[1]["plan_digest"]
+        error = self.refused("edit-assignment-instructions", {"assignment_id": "5", "instructions":
+                             "Write 750 words.\n\nCite three sources."}, "Nothing was written (they were already in "
+                             "place when the approval was run). If you made this change earlier",
+                             get=self.current(description=same), yes=True, expect=digest)
+
+    def test_an_unreadable_assignment_is_refused(self):
+        def down(path):
+            raise operations.OperationError("API Only guard failed: HTTP 404")
+        for get in (down, self.site(assignment=None), self.site(assignment={"id": 5}), self.site(assignment=[]),
+                    lambda path: {}):
+            self.refused("edit-assignment-instructions", {"assignment_id": "5", "instructions": "x"},
+                         "could not read assignment 5 in course 12, so its current instructions cannot be shown. "
+                         "Nothing was written.", get=get)
+
+    def test_ids_and_instructions_are_validated_before_any_request(self):
+        with mock.patch.object(operations, "guard_get") as get:
+            for bad in ("5/x", "0", "\u00b2", "-5", "+5"):
+                with self.assertRaises(operations.OperationError) as caught:
+                    self.go("edit-assignment-instructions", {"assignment_id": bad, "instructions": "x"})
+                self.assertIn("assignment_id must be a positive Canvas numeric ID", str(caught.exception))
+            for bad in ("", "   ", None, 7, "a\u200bb"):
+                with self.assertRaises(operations.OperationError):
+                    self.go("edit-assignment-instructions", {"assignment_id": "5", "instructions": bad})
+            with self.assertRaises(operations.OperationError) as caught:
+                self.go("edit-assignment-instructions", {"assignment_id": "5", "instructions": "x" * 1600})
+            self.assertIn("instructions is too long for the approval card", str(caught.exception))
+            with self.assertRaises(operations.OperationError) as caught:
+                self.go("edit-assignment-instructions", {"instructions": "x"})
+            self.assertEqual(str(caught.exception), "missing: assignment_id")
+        get.assert_not_called()
+
+    def test_the_definition_is_exact(self):
+        self.refused("edit-assignment-instructions", {"assignment_id": "5", "instructions": "x", "published": True},
+                     "unsupported field(s): published", get=self.current())
+
+    def test_yes_with_a_malformed_or_foreign_expect_plan_sends_nothing_on_each_content_task(self):
+        definitions = (("post-announcement", {"title": "T", "message": "M"}, None),
+                       ("create-assignment", self.definition(), self.site()),
+                       ("edit-assignment-instructions", {"assignment_id": "5", "instructions": "New"}, self.current()))
+        for operation, definition, get in definitions:
+            foreign = self.approved("excuse-absence", {"assignment_id": "5", "user_id": "3"})
+            for expect in ("not-a-digest", "0" * 64, foreign, "", None):
+                with self.subTest(operation=operation, expect=expect), mock.patch.object(operations, "guard_write") as write:
+                    with self.assertRaises(operations.OperationError):
+                        self.go(operation, definition, yes=True, expect=expect, get=get)
+                write.assert_not_called()

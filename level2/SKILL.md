@@ -45,7 +45,7 @@ browser automation, Python HTTP code, or a source-tree copy.
 
 Sections: **Reads** (class-outlook, course-check, student-attention) · **Reading student work**
 (prepare-submission-review, download-assignment-submissions) · **Writes** (run-plan, create-rubric,
-grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group, excuse-absence, remove-late-penalty, change-dates, set-published) ·
+grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group, excuse-absence, remove-late-penalty, change-dates, set-published, post-announcement, create-assignment, edit-assignment-instructions) ·
 **Not here** (plain guard calls).
 
 ## Reads
@@ -156,6 +156,9 @@ otherwise render each page with `pdftoppm -png -scale-to 2048`. Go larger only i
 /usr/local/libexec/canvas_api_operations.py remove-late-penalty --course-id 123 --definition task.json --dry-run
 /usr/local/libexec/canvas_api_operations.py change-dates --course-id 123 --definition task.json --dry-run
 /usr/local/libexec/canvas_api_operations.py set-published --course-id 123 --definition task.json --dry-run
+/usr/local/libexec/canvas_api_operations.py post-announcement --course-id 123 --definition task.json --dry-run
+/usr/local/libexec/canvas_api_operations.py create-assignment --course-id 123 --definition task.json --dry-run
+/usr/local/libexec/canvas_api_operations.py edit-assignment-instructions --course-id 123 --definition task.json --dry-run
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --expect-plan DIGEST --yes
 ```
 
@@ -263,6 +266,10 @@ nothing: fix the request and propose a new dry run.
   write to one assignment (`{"assignment_id", "user_id"}`, `{"assignment_id", "due_at", ...}` with
   dates that carry Z or an offset, `{"assignment_id", "published": true}`); the dry run prints the
   requests and `plan_digest`. `set-published` refuses to publish a past-due assignment.
+- `post-announcement` (`{"title", "message"}`, plain text), `create-assignment` (`{"name", "points", "due_at"}`
+  and optional `instructions`, `submission_types`, `allowed_extensions`, `assignment_group_id`) and
+  `edit-assignment-instructions` (`{"assignment_id", "instructions"}`) each make one reviewed write. An
+  announcement posts at once to everyone; an assignment is always created unpublished.
 - `appointment-group` creates, duplicates or edits a Scheduler group (office hours, presentation
   slots) on ONE course's calendar. **Ask the instructor every time, and never fill in a default:
   which course and who can sign up (everyone in it, named sections, or a group set, where groups
