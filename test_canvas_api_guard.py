@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import shutil
+import ssl
 import tempfile
 import unittest
 import urllib.error
@@ -2125,6 +2126,30 @@ class TestGatewayMode(GuardTestCase):
                         FakeResponse(payload={"id": 1})):
             guard.send_request(cfg, "GET", "courses/1")
         self.assertEqual(sent[0].get_header("Authorization"), "Bearer " + TOKEN)
+
+    def test_the_guards_own_refusals_and_certificate_errors_stay_readable(self):
+        """Only the gateway's text is hidden; a redirect refusal or a certificate verdict
+        cannot carry the identity, and hiding them would only cost diagnosis."""
+        self.gateway_config()
+        mismatch = ssl.SSLCertVerificationError("certificate verify failed")
+        mismatch.verify_message = "Hostname mismatch, certificate is not valid for 'x'."
+        for failure, expected in ((guard.GuardError("refusing to follow a redirect (302)"),
+                                   "refusing to follow a redirect"),
+                                  (urllib.error.URLError(mismatch), "Hostname mismatch")):
+            with self.subTest(expected=expected), self.env(), \
+                    mock.patch("urllib.request.urlopen", side_effect=failure), \
+                    mock.patch("ssl.create_default_context"):
+                code, _ = self.run_main(["get", "courses/1"], stdout_is_tty=False)
+            self.assertEqual(code, 2)
+            self.assertIn(expected, self.last_stderr)
+
+    def test_a_plain_http_request_is_refused_not_sent_direct(self):
+        with mock.patch("ssl.create_default_context"):
+            opener = guard.gateway_opener({"address": "127.0.0.1:10255", "ca_bundle": self.bundle},
+                                          self.IDENTITY)
+        with mock.patch("http.client.HTTPConnection", side_effect=AssertionError("sent")):
+            with self.assertRaises(guard.GuardError):
+                opener.open(urllib.request.Request("http://%s/api/v1/courses" % HOST))
 
     def test_a_401_names_the_gateway_not_set_token(self):
         self.gateway_config()

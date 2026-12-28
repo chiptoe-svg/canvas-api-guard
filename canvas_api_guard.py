@@ -489,6 +489,9 @@ class GatewayProxy(urllib.request.BaseHandler):
         self.address = address
         self.authorization = "Basic " + base64.b64encode(identity.encode("ascii")).decode("ascii")
 
+    def http_open(self, req):
+        raise GuardError("refusing a plain-HTTP request in gateway mode: %s" % req.host)
+
     def https_open(self, req):
         req.add_header("Proxy-authorization", self.authorization)   # sent on CONNECT only
         req.set_proxy(self.address, "http")
@@ -690,9 +693,13 @@ def send_request(cfg, method, path, body=None, graphql=False):
                                      "settings, then run in Terminal: /usr/local/libexec/"
                                      "canvas_api_guard.py --set-token" % (method, url, cfg.host),
                                      status=status)
-            if gateway and status is None:   # a gateway's own error text may echo the identity
-                raise RequestFailure("%s %s failed: %s (the credential gateway's message is not "
-                                     "shown)" % (method, url, type(err).__name__), status=status)
+            if gateway and status is None and not isinstance(err, GuardError):
+                # A gateway's own error text may echo the identity; a certificate verdict cannot.
+                verdict = getattr(getattr(err, "reason", err), "verify_message", None)
+                raise RequestFailure("%s %s failed: %s%s (the credential gateway's message is not "
+                                     "shown)" % (method, url, type(err).__name__,
+                                                 ": certificate: %s" % verdict if verdict else ""),
+                                     status=status)
             raise RequestFailure("%s %s failed: %s: %s"
                                  % (method, url, type(err).__name__, err), status=status)
     if len(text) > MAX_RESPONSE_BYTES:
