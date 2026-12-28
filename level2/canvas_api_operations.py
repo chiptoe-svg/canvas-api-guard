@@ -42,7 +42,8 @@ class GuardUncertain(OperationError):
 
 
 def canvas_id(value, label):
-    if not value.isdigit() or int(value) < 1:
+    # ASCII only ("\u00b2" is a digit to isdigit and not to int), and 19 digits is Canvas's 64-bit ceiling
+    if not value.isascii() or not value.isdigit() or not 1 <= int(value) < 10 ** 19:
         raise OperationError("%s must be a positive Canvas numeric ID" % label)
     return value
 
@@ -2851,7 +2852,7 @@ def definition_ids(definition, *names):
     """The canonical form of each named id in a definition, in the order given. A missing or blank
     id is named first; then each must be ASCII digits, >= 1, no leading zeros, so "5/sections/2"
     or "../../7" can never change the path a write goes to."""
-    missing = [name for name in names if str(definition.get(name) if definition.get(name) is not None else "").strip() == ""]
+    missing = [name for name in names if definition.get(name) is None or str(definition[name]).strip() == ""]
     if missing:
         raise OperationError("missing: " + ", ".join(missing))
     return [definition_id(definition[name], name) for name in names]
@@ -2861,7 +2862,7 @@ def definition_id(value, name):
     """One id inside a definition. isascii() first: str.isdigit() is true for "\u00b2" and "\u0663",
     which int() then rejects or reads as another number. A JSON number works (5 is "5")."""
     value = str(value).strip()
-    if not value.isascii() or not value.isdigit() or int(value) < 1:
+    if not value.isascii() or not value.isdigit() or not 1 <= int(value) < 10 ** 19:   # Canvas ids are 64-bit
         raise OperationError("%s must be a positive Canvas numeric ID" % name)
     return str(int(value))
 
@@ -2875,6 +2876,14 @@ def refuse_invisible(value, label):
                                  "send plain text without it" % (label, ord(char)))
 
 
+def iso_instant(raw):
+    """An ISO 8601 string as a datetime. Python 3.9's fromisoformat reads only 3- or 6-digit
+    fractions, so any other length is padded; ValueError if it is not a time."""
+    fraction = re.search(r"\.([0-9]+)", raw)
+    padded = raw.replace(fraction.group(0), "." + fraction.group(1).ljust(6, "0")) if fraction else raw
+    return datetime.datetime.fromisoformat(padded.replace("Z", "+00:00"))
+
+
 def canvas_iso(value, label):
     """A Canvas date: ISO 8601 with Z or an offset, a real time, a year from 2000 to 2100. Without
     an offset the string names no instant (Canvas would pick the zone), and the read-back could not
@@ -2886,10 +2895,8 @@ def canvas_iso(value, label):
     if not isinstance(value, str) or not CANVAS_ISO.fullmatch(value.strip()):
         raise OperationError(shape)
     raw = value.strip()
-    fraction = re.search(r"\.([0-9]+)", raw)
-    padded = raw.replace(fraction.group(0), "." + fraction.group(1).ljust(6, "0")) if fraction else raw
-    try:       # Python 3.9's fromisoformat reads only 3- or 6-digit fractions, hence the padding
-        moment = datetime.datetime.fromisoformat(padded.replace("Z", "+00:00"))
+    try:
+        moment = iso_instant(raw)
     except ValueError:
         raise OperationError(shape)
     if int(raw[11:13]) > 23:    # newer Pythons read T24:00 as the next midnight, a day the person never wrote
@@ -2907,7 +2914,7 @@ def due_has_passed(value):
     if not isinstance(value, str) or not value.strip():
         return False
     try:
-        moment = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        moment = iso_instant(value.strip())
         if moment.tzinfo is None:
             moment = moment.replace(tzinfo=datetime.timezone.utc)
         return moment < utcnow()
@@ -2919,7 +2926,7 @@ def due_text(value):
     """A due date for a refusal, with its year (a 2020 deadline must not read like this week); the
     raw string when it cannot be shown."""
     try:
-        return datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00")).astimezone().strftime(
+        return iso_instant(value.strip()).astimezone().strftime(
             "%a %-d %b %Y, %-I:%M %p")
     except (ValueError, OverflowError, OSError):
         return value
@@ -2996,7 +3003,7 @@ def task_plan(args, operation, requests, bound=None, context=None):
                                  "the audit log rather than running this again: %s" % (sent, len(requests), err))
         if phase != "dry-run":
             evidence.append({"method": request["method"], "path": request["path"],
-                             "verification": (response or {}).get("verification")})
+                             "verification": response.get("verification")})
     if phase != "dry-run":
         return {"operation": operation, "requests_sent": len(requests), "evidence": evidence}
 
@@ -3054,8 +3061,8 @@ def set_published(args):
     context = {"note": "Canvas refuses to unpublish an assignment with submissions (an HTTP 400 from API Only, exit 2)"}
     if published:
         try:
-            current = guard_get(path).get("object")
-        except OperationError:
+            current = guard_get(path)["object"]
+        except (OperationError, KeyError):     # no answer, or one with no object: nothing was read
             raise OperationError("could not read the assignment, so its due date is not proved current - try again")
         # published is a boolean on every real assignment; anything else is not the object this gate
         # checks, and its null due_at must not read as "no due date, go ahead". isinstance, not
@@ -3065,7 +3072,7 @@ def set_published(args):
                                  "state), so its due date is not proved current")
         if due_has_passed(current.get("due_at")):
             raise OperationError("won't publish: the due date (%s) has already passed - change the date first"
-                                 % (due_text(current["due_at"]) or current["due_at"]))
+                                 % due_text(current["due_at"]))
         context.update(name=current.get("name"), due_at=current.get("due_at"), published=current["published"])
     return task_plan(args, "set-published", [{"method": "put", "path": path,
                                               "body": {"assignment": {"published": published}}}], context=context)

@@ -82,6 +82,15 @@ class TestLevel2Operations(unittest.TestCase):
             with self.assertRaises(operations.OperationError):
                 operations.canvas_id(invalid, "course ID")
 
+    def test_a_cli_id_is_ascii_and_fits_canvas_64_bit_ids(self):
+        self.assertEqual(operations.canvas_id("9" * 19, "course ID"), "9" * 19)
+        for invalid in ("9" * 20, "\u00b2", "\u0663"):
+            with self.subTest(invalid=invalid), self.assertRaises(operations.OperationError) as caught:
+                operations.canvas_id(invalid, "course ID")
+            self.assertEqual(str(caught.exception), "course ID must be a positive Canvas numeric ID")
+        with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            operations.parser().parse_args(["excuse-absence", "--course-id", "9" * 20, "--definition", "d", "--dry-run"])
+
     def test_a_non_numeric_id_is_a_usage_error_on_every_operation(self):
         """argparse reports only an ArgumentTypeError (or ValueError) from a type= as a usage
         error; an OperationError there escapes as a traceback. Every *-id option of every
@@ -5429,8 +5438,10 @@ class TestTaskHelpers(unittest.TestCase):
     def test_definition_ids_are_ascii_positive_and_canonical(self):
         self.assertEqual([operations.definition_id(v, "x") for v in ("5", "0001", 5, " 7 ")],
                          ["5", "1", "5", "7"])
+        self.assertEqual(operations.definition_id("9" * 19, "x"), "9" * 19)
+        self.assertEqual(operations.definition_id("0" * 5 + "7", "x"), "7")      # the cap is on the canonical id
         for bad in ("5/sections/2/foo", "5?x=1", "../../7", "-5", "0", "\u00b2", "+5", "00", "", None,
-                    True, 5.0, "\u0663"):
+                    True, 5.0, "\u0663", "9" * 20, 10 ** 19):
             with self.subTest(bad=bad), self.assertRaises(operations.OperationError) as caught:
                 operations.definition_id(bad, "user_id")
             self.assertEqual(str(caught.exception), "user_id must be a positive Canvas numeric ID")
@@ -5474,6 +5485,10 @@ class TestTaskHelpers(unittest.TestCase):
                 self.assertFalse(operations.due_has_passed(unread), unread)
             self.assertTrue(operations.due_has_passed("0001-01-01T00:00:00+05:00"))   # no OverflowError
             self.assertFalse(operations.due_has_passed("9999-12-31T23:59:59-05:00"))
+            # Python 3.9's fromisoformat reads only 3- or 6-digit fractions: the gate must pad, as canvas_iso does
+            for fraction in (".5", ".12", ".1234", ".12345"):
+                self.assertTrue(operations.due_has_passed("2020-01-01T00:00:00%sZ" % fraction), fraction)
+                self.assertFalse(operations.due_has_passed("2099-01-01T00:00:00%s-04:00" % fraction), fraction)
 
     def test_instructions_are_escaped_plain_text_in_paragraphs(self):
         paragraphs = operations.instruction_paragraphs("Print at 11x17\r\nUse <b>CMYK</b> &  bleed\n \n\n  Done\t.")
@@ -5755,6 +5770,19 @@ class TestSubmissionAndAssignmentTasks(TaskFixtures, unittest.TestCase):
         for due in (None, "", "   ", "soon", "2026-13-45T00:00:00Z"):
             with self.subTest(due=due):
                 self.go("set-published", {"assignment_id": "5", "published": True}, get=self.assignment(due_at=due))
+
+    def test_an_answer_with_no_object_is_unreadable_not_a_non_assignment(self):
+        for answer in ({}, {"items": []}):
+            with self.subTest(answer=answer):
+                self.refused("set-published", {"assignment_id": "5", "published": True},
+                             "could not read the assignment, so its due date is not proved current - try again",
+                             get=lambda path, answer=answer: answer)
+
+    def test_a_present_object_that_is_not_an_assignment_is_named_as_such(self):
+        for body in (None, {}, []):
+            error = self.refused("set-published", {"assignment_id": "5", "published": True},
+                                 "was not an assignment", get=lambda path, body=body: {"object": body})
+            self.assertNotIn("try again", str(error))
 
     def test_an_unreadable_assignment_or_one_that_is_not_an_assignment_is_not_proved_current(self):
         def unreadable(path):
