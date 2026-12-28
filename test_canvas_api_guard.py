@@ -2257,6 +2257,48 @@ class TestThreeProofsCanvasOffersElsewhere(GuardTestCase):
         self.assertEqual(code, 0, output)
         self.assertTrue(urls[3][1].startswith("https://%s/api/v1/courses/1/quizzes?" % HOST), urls)
 
+    def test_a_quiz_id_written_another_way_is_still_checked_against_the_list(self):
+        """Canvas's find accepts 09 and the global form for quiz 9, and the list says 9."""
+        for path in ("courses/1/quizzes/09", "courses/1/quizzes/10000000000009"):
+            with self.subTest(path=path):
+                urls, urlopen = self.recording([FakeResponse(payload={"id": 9, "title": "W"}),
+                                                FakeResponse(payload={"id": 9}),
+                                                FakeResponse(payload={"id": 9, "title": "W"}),
+                                                FakeResponse(payload=[{"id": 9}])])
+                with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+                    code, output = self.run_main(["delete", path, "--yes"])
+                self.assertEqual(code, 3, output)
+
+    def test_a_read_back_of_another_quiz_proves_nothing(self):
+        urls, urlopen = self.recording([FakeResponse(payload={"id": 9, "title": "W"}),
+                                        FakeResponse(payload={"id": 9}),
+                                        FakeResponse(payload={"id": 8, "title": "Other"}),
+                                        FakeResponse(payload=[{"id": 9}])])
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            code, output = self.run_main(["delete", "courses/1/quizzes/9", "--yes"])
+        self.assertEqual(code, 3, output)
+
+    def test_a_quiz_read_back_that_is_not_one_object_proves_nothing(self):
+        urls, urlopen = self.recording([FakeResponse(payload={"id": 9, "title": "W"}),
+                                        FakeResponse(payload={"id": 9}),
+                                        FakeResponse(payload=[{"id": 9}]),
+                                        FakeResponse(payload=[{"id": 8}])])
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            code, output = self.run_main(["delete", "courses/1/quizzes/9", "--yes"])
+        self.assertEqual(code, 3, output)
+
+    def test_a_booking_names_its_participant_in_the_body_or_query_too(self):
+        for path, body in (("calendar_events/55/reservations", '{"participant_id": 77}'),
+                           ("calendar_events/55/reservations?participant_id=77", "{}")):
+            for context, expected in (("user_77", 0), ("user_3", 3)):
+                with self.subTest(path=path, context=context):
+                    urls, urlopen = self.recording([FakeResponse(payload={"id": 901}),
+                                                    FakeResponse(payload={"id": 901, "parent_event_id": 55,
+                                                                          "context_code": context})])
+                    with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+                        code, output = self.run_main(["post", path, "-d", body, "--yes"])
+                    self.assertEqual(code, expected, output)
+
     def test_a_quiz_still_in_the_list_or_an_unreadable_list_is_uncertain(self):
         for listing in ([FakeResponse(payload=[{"id": 8}, {"id": 9}])], [self.http_error(400)],
                         [FakeResponse(payload={"id": 9})]):

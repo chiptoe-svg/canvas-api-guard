@@ -321,6 +321,11 @@ it from the assignment and quote what comes back:
 /usr/local/libexec/canvas_api_guard.py get courses/123/assignments/789 --fields rubric_settings.id,use_rubric_for_grading
 ```
 
+If a booking, an appointment-group delete or a quiz delete still ends exit 3, confirm with one
+read: the slot's `child_events` (`get calendar_events/<slot>`), the group's absence from
+`get "appointment_groups?scope=manageable&context_codes[]=course_<N>&include_past_appointments=true"`,
+or the quiz's absence from `get courses/<N>/quizzes --all-pages --fields id`.
+
 Rich text (descriptions, page bodies, messages, question text) is sent as real HTML: never escape
 `<`, `>` or `&`, because Canvas stores exactly what it is sent and students would see the tags.
 

@@ -1459,12 +1459,19 @@ READ_ELSEWHERE = (
 # context_code).
 RESERVATION = re.compile(r"^/api/v1/calendar_events/([0-9]+)/reservations(?:/([0-9]+))?$")
 
-def reservation_proof(path, obj):
-    """Evidence rows for a booking's read-back; none for any other create."""
-    match = RESERVATION.match(normalise_path(path).split("?")[0])
+def reservation_proof(path, body, obj):
+    """Evidence rows for a booking's read-back; none for any other create. The participant
+    may be named in the path, the body or the query (calendar_events_api_controller.rb
+    reads params[:participant_id])."""
+    posted, _, query = normalise_path(path).partition("?")
+    match = RESERVATION.match(posted)
     if not match or not isinstance(obj, dict):
         return []
     slot, participant = match.groups()
+    if participant is None and isinstance(body, dict) and body.get("participant_id") is not None:
+        participant = str(body["participant_id"])
+    if participant is None:
+        participant = (urllib.parse.parse_qs(query).get("participant_id") or [None])[0]
     live = obj.get("workflow_state") != "deleted"
     rows = [{"field": "parent_event_id", "before": None, "after": obj.get("parent_event_id"),
              "requested": int(slot), "match": live and str(obj.get("parent_event_id")) == slot}]
@@ -1552,7 +1559,7 @@ def do_post(cfg, path, body):
         created = back["data"]
     evidence.update({"object": created, "target": target_identity(resp["data"], back["data"]),
                      "changes": compare_fields(body, None, back["data"])
-                                + reservation_proof(path, back["data"])})
+                                + reservation_proof(path, body, back["data"])})
     mismatches = dict.fromkeys(row["field"] for row in evidence["changes"]
                                if row["match"] is False)
     if mismatches:
@@ -1623,13 +1630,16 @@ def do_delete(cfg, path, body):
         emit(cfg, evidence)
         return
     quiz = DELETED_QUIZ.match(normalise_path(path).split("?")[0])
-    if quiz and "workflow_state" not in after_obj and "deleted_at" not in after_obj:
+    shown = after_obj.get("id")
+    if (quiz and "workflow_state" not in after_obj and "deleted_at" not in after_obj
+            and shown is not None and str(shown) == str(int(quiz.group(2)))):
+        # the list is compared with the id Canvas showed, not the path's spelling of it
         try:
             listed, _, _ = read_all_pages(cfg, "courses/%s/quizzes?per_page=100" % quiz.group(1))
         except GuardError as err:
             uncertain(cfg, evidence, "the quiz still answers show, and the course's quiz list "
                                      "could not be read to confirm it is gone: %s" % err)
-        if not any(isinstance(item, dict) and str(item.get("id")) == quiz.group(2)
+        if not any(isinstance(item, dict) and str(item.get("id")) == str(shown)
                    for item in listed):
             evidence.update({"verification": "passed", "note": "read-back after delete: the "
                              "quiz still answers show, but is gone from the course's quiz list"})
