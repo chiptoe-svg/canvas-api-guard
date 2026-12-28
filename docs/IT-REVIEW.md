@@ -347,8 +347,8 @@ stock audit format.
 
 ### Gateway mode
 
-Gateway mode is for a host service that runs the installed guard for agents, which never run it
-themselves. It is off unless the root-owned configuration holds
+Gateway mode keeps the token in a local credential gateway instead of the keychain, for a machine
+where such a gateway already holds credentials. It is off unless the root-owned configuration holds
 `"gateway": {"address": "127.0.0.1:PORT", "ca_bundle": "/absolute/path"}`. The installed
 configuration holds the bundle to the same root-owned bar as the guard and its configuration.
 
@@ -359,7 +359,7 @@ When it is on:
 - Redirects are still refused.
 - Attachment downloads stay direct and carry no credential.
 
-Two environment variables choose the caller:
+Two environment variables choose whose credential is used:
 - `CANVAS_GUARD_IDENTITY`: the gateway's `user:token`.
 - `CANVAS_GUARD_GROUP`: which per-group log and review folder under the user's
   `~/.canvas-api-guard/groups/` is used. The base folder and `groups/` must be private
@@ -370,7 +370,7 @@ flags on the bootstrap. It copies the CA to `/usr/local/etc/canvas-api-guard/gat
 and mode `0644`, writes the `gateway` object, and skips the token step. An update run without the flags
 keeps an installed gateway, and refuses to run if its CA has gone.
 
-Outside gateway mode, either variable is refused, so a service whose configuration lost its
+Outside gateway mode, either variable is refused, so a caller whose configuration lost its
 gateway object cannot fall back to the account's own keychain token. The tunnel to the gateway
 is made by the guard itself, not by urllib's proxy handler, so `no_proxy` and the system's proxy
 exceptions cannot route around it. A transport error in this mode shows its type, not the

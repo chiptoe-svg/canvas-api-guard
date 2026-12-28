@@ -8,17 +8,18 @@ The review surface is deliberately small: one Python 3.9+ standard-library progr
 one Codex rules file, two Codex skills, the optional Specialized Functions program in
 `level2/`, and two stdlib test suites - the offline test suite, all run by `python3 -m unittest`.
 
-The guard is also importable. A host-side agent service replaces seven module names, listed under "EDGE SEAM" in the file header, and nothing else: the credential
+The guard is also importable. Another program can replace seven module names, listed under "EDGE SEAM" in the file header, and nothing else: the credential
 read, the transport opener, the write confirmation, the provenance check, and two paths.
 `tools/replay-probe.py main` shows that a stock installation's audit records, output, exit codes
 and help are byte-identical before and after a change; it runs on every change to the guard.
 
-A host service can instead run the installed guard itself, in gateway mode. A `gateway` object in
-the fixed configuration names a loopback credential gateway and the one CA bundle to trust. The
-guard then reads no token: the gateway adds it as each pinned request leaves. The service picks
-whose credential and which per-group log with two environment variables, and neither can name a
-host. Without that object nothing changes, and either variable is refused, so a service whose
-configuration lost its gateway cannot fall back to the account's own token.
+Instead of the keychain, the token can live in a local credential gateway (gateway mode), for a
+machine where such a gateway already holds credentials. A `gateway` object in the fixed
+configuration names the loopback gateway and the one CA bundle to trust. The guard then reads no
+token: the gateway adds it as each pinned request leaves. Two environment variables pick whose
+credential and which per-group log, and neither can name a host. Without that object nothing
+changes, and either variable is refused, so a caller whose configuration lost its gateway cannot
+fall back to the account's own token.
 
 ## Why this design
 
