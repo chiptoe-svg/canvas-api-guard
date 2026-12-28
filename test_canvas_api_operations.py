@@ -835,14 +835,17 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertEqual((code, len(sent)), (3, 1))
         self.assertIn("the write was sent", err)
 
-    def test_a_sent_write_into_a_closed_real_pipe_exits_3_not_120(self):
-        """A real process: what stays buffered after the broken flush would fail again at
-        interpreter exit, and Python would then exit 120 whatever main returned."""
+    def closed_pipe_run(self, write_exit=0, dry_run=False):
+        """A real process whose stdout is a pipe nobody reads, against a fake guard whose writes
+        exit write_exit; returns (exit code, what the fake guard was asked to send on --yes)."""
         with tempfile.TemporaryDirectory() as tmp:
-            guard = os.path.join(tmp, "guard.py")
+            guard, log = os.path.join(tmp, "guard.py"), os.path.join(tmp, "sent.log")
             with open(guard, "w") as handle:
-                handle.write("#!%s\nimport sys, json\nprint(" % sys.executable + "json.dumps({'object': {'id': 12}}) if sys.argv[1] == 'get'"
-                             " else json.dumps({'verification': 'passed', 'id': 1}))\n")
+                handle.write("#!%s\nimport sys, json\n"
+                             "if sys.argv[1] == 'get':\n    print(json.dumps({'object': {'id': 12}})); sys.exit(0)\n"
+                             "if sys.argv[-1] == '--yes':\n    open(%r, 'a').write(sys.argv[1] + '\\n')\n"
+                             "print(json.dumps({'verification': 'passed', 'id': 1})); sys.exit(%d if sys.argv[-1] == '--yes' else 0)\n"
+                             % (sys.executable, log, write_exit))
             os.chmod(guard, 0o755)
             definition = os.path.join(tmp, "definition.json")
             with open(definition, "w") as handle:
@@ -851,17 +854,34 @@ class TestLevel2Operations(unittest.TestCase):
                    "ops.GUARD = %r; sys.exit(ops.main(sys.argv[1:]))"
                    % (os.path.join(os.path.dirname(os.path.abspath(__file__)), "level2"), guard))
             argv = [sys.executable, "-c", run, "post-announcement", "--course-id", "12", "--definition", definition]
-            dry = subprocess.run(argv + ["--dry-run"], capture_output=True, text=True)
-            self.assertEqual(dry.returncode, 0, dry.stderr)
-            digest = next(json.loads(line)["plan_digest"] for line in dry.stdout.splitlines() if "plan_digest" in line)
+            if dry_run:
+                argv.append("--dry-run")
+            else:
+                dry = subprocess.run(argv + ["--dry-run"], capture_output=True, text=True)
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                digest = next(json.loads(line)["plan_digest"] for line in dry.stdout.splitlines()
+                              if "plan_digest" in line)
+                argv += ["--yes", "--expect-plan", digest]
             read, write = os.pipe()
             os.close(read)                         # nobody will ever read what it prints
             try:
-                code = subprocess.run(argv + ["--yes", "--expect-plan", digest], stdout=write,
-                                      stderr=subprocess.PIPE).returncode
+                code = subprocess.run(argv, stdout=write, stderr=subprocess.PIPE).returncode
             finally:
                 os.close(write)
-        self.assertEqual(code, 3)
+            with open(log, "a+") as handle:
+                handle.seek(0)
+                return code, handle.read().split()
+
+    def test_a_sent_write_into_a_closed_real_pipe_exits_3_not_120(self):
+        """What stays buffered would fail again at interpreter exit, and Python would then exit
+        120 whatever main returned."""
+        self.assertEqual(self.closed_pipe_run(), (3, ["post"]))
+
+    def test_an_uncertain_write_into_a_closed_real_pipe_stays_3(self):
+        self.assertEqual(self.closed_pipe_run(write_exit=3), (3, ["post"]))
+
+    def test_a_dry_run_into_a_closed_real_pipe_is_2_and_sends_nothing(self):
+        self.assertEqual(self.closed_pipe_run(dry_run=True), (2, []))
 
     def test_a_guard_that_cannot_be_started_is_still_exit_2_on_a_yes_run(self):
         def guard(command):

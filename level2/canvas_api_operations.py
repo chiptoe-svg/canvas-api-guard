@@ -3567,7 +3567,7 @@ def parser():
     return result
 
 
-def main(argv=None):
+def run(argv):
     global WRITE_STARTED
     args = parser().parse_args(argv)
     WRITE_STARTED = False
@@ -3579,7 +3579,6 @@ def main(argv=None):
         result = OPERATIONS[args.operation](args)
         if result is not None:        # a grading operation prints its own evidence as it goes
             print(json.dumps(result, separators=(",", ":"), sort_keys=True))
-        sys.stdout.flush()            # a pipe breaks at the flush, which must land here, not at exit
         return 0
     except GuardUncertain as err:      # the write was sent; only a person resolves this
         sys.stderr.write("canvas-api-operations: %s\n" % err)
@@ -3591,19 +3590,32 @@ def main(argv=None):
         if WRITE_STARTED:              # e.g. stdout closed after the guard posted: exit 2 would be retried and send it twice
             sys.stderr.write("canvas-api-operations: the write was sent and something failed afterwards (%s); "
                              "inspect Canvas and the audit log rather than running this again\n" % err)
-            if isinstance(err, BrokenPipeError):
-                # what is still buffered would fail again at exit and turn this 3 into 120 (the
-                # remedy the Python signal docs give for a closed pipe)
-                try:
-                    os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-                except (OSError, ValueError):   # no real stdout to redirect
-                    pass
             return 3
         if isinstance(err, OSError):   # the guard is not installed, or the filesystem refused
             sys.stderr.write("canvas-api-operations: cannot run %s: %s\n" % (GUARD, err))
             return 2
         raise
 
+
+def main(argv=None):
+    """run(), then the flush every exit goes through. Through a pipe stdout is block-buffered, so a
+    closed pipe shows only here; left to interpreter exit it would turn any code into 120. After a
+    broken pipe stdout points at /dev/null (the remedy the Python signal docs give), and a run that
+    would have been 0 becomes 3 when a write was sent, else 2: the person saw none of the output."""
+    code = run(argv)
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):  # no real stdout to redirect
+            pass
+        if code == 0:
+            code = 3 if WRITE_STARTED else 2
+            sys.stderr.write("canvas-api-operations: the output could not be delivered (a closed pipe)%s\n"
+                             % ("; the write was sent: inspect Canvas and the audit log rather than running "
+                                "this again" if WRITE_STARTED else "; nothing was sent"))
+    return code
 
 if __name__ == "__main__":
     sys.exit(main())
