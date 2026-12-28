@@ -11,7 +11,10 @@ import io
 import json
 import os
 import re
+import subprocess
+import sys
 import sysconfig
+import tempfile
 import time
 import unittest
 import urllib.error
@@ -815,6 +818,50 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertEqual((code, len(sent)), (3, 1))
         self.assertIn("the write was sent", err)
         self.assertNotIn("cannot run", err)
+
+    def test_a_sent_write_whose_buffered_output_cannot_be_flushed_is_exit_3(self):
+        """Through a pipe, stdout is block-buffered: the writes succeed and the broken pipe only
+        shows at the flush, which must happen before main returns, not at interpreter exit."""
+        class ClosedAtFlush(io.StringIO):
+            def flush(self):
+                raise BrokenPipeError(32, "Broken pipe")
+
+        def guard(command):
+            if command[1] == "get":
+                return mock.Mock(returncode=0, stdout='{"object": {"id": 12}}', stderr="")
+            return mock.Mock(returncode=0, stdout='{"verification": "passed"}\n', stderr="")
+
+        code, err, sent = self.announce(guard, ClosedAtFlush())
+        self.assertEqual((code, len(sent)), (3, 1))
+        self.assertIn("the write was sent", err)
+
+    def test_a_sent_write_into_a_closed_real_pipe_exits_3_not_120(self):
+        """A real process: what stays buffered after the broken flush would fail again at
+        interpreter exit, and Python would then exit 120 whatever main returned."""
+        with tempfile.TemporaryDirectory() as tmp:
+            guard = os.path.join(tmp, "guard.py")
+            with open(guard, "w") as handle:
+                handle.write("#!%s\nimport sys, json\nprint(" % sys.executable + "json.dumps({'object': {'id': 12}}) if sys.argv[1] == 'get'"
+                             " else json.dumps({'verification': 'passed', 'id': 1}))\n")
+            os.chmod(guard, 0o755)
+            definition = os.path.join(tmp, "definition.json")
+            with open(definition, "w") as handle:
+                handle.write('{"title": "T", "message": "M"}')
+            run = ("import sys; sys.path.insert(0, %r); import canvas_api_operations as ops; "
+                   "ops.GUARD = %r; sys.exit(ops.main(sys.argv[1:]))"
+                   % (os.path.join(os.path.dirname(os.path.abspath(__file__)), "level2"), guard))
+            argv = [sys.executable, "-c", run, "post-announcement", "--course-id", "12", "--definition", definition]
+            dry = subprocess.run(argv + ["--dry-run"], capture_output=True, text=True)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            digest = next(json.loads(line)["plan_digest"] for line in dry.stdout.splitlines() if "plan_digest" in line)
+            read, write = os.pipe()
+            os.close(read)                         # nobody will ever read what it prints
+            try:
+                code = subprocess.run(argv + ["--yes", "--expect-plan", digest], stdout=write,
+                                      stderr=subprocess.PIPE).returncode
+            finally:
+                os.close(write)
+        self.assertEqual(code, 3)
 
     def test_a_guard_that_cannot_be_started_is_still_exit_2_on_a_yes_run(self):
         def guard(command):
@@ -5509,13 +5556,15 @@ class TestTaskHelpers(unittest.TestCase):
             self.assertEqual(str(caught.exception), "title contains an invisible control or formatting "
                              "character (%s); send plain text without it" % code)
 
-    def test_private_use_unassigned_surrogate_and_blank_rendering_characters_are_refused_too(self):
-        for char in ("\ue000", "\U000f0000", "\u0378", "\U0010ffff", "\ud800", "\udfff",
+    def test_private_use_surrogate_and_blank_rendering_characters_are_refused_too(self):
+        for char in ("\ue000", "\U000f0000", "\ud800", "\udfff",
                      "\u034f", "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800"):
             with self.subTest(code="U+%04X" % ord(char)), self.assertRaises(operations.OperationError) as caught:
                 operations.refuse_invisible("a%sb" % char, "title")
             self.assertIn("(U+%04X)" % ord(char), str(caught.exception))
         operations.refuse_invisible("caf\u00e9 \u2603 \U0001f600 \u2764\ufe0f \u0915\u094d\u0937 \n\t", "title")   # emoji selectors stay
+        # newer than this Python's Unicode tables, so "unassigned" here: a visible emoji, not refused
+        operations.refuse_invisible("\U0001fae0 \U0001fa75", "title")
 
     def test_canvas_iso_takes_an_instant_and_names_the_field_in_its_refusals(self):
         for good in ("2026-10-30T23:59:00-04:00", "2026-10-30T23:59:00Z", "2026-10-30T23:59:00.5-04:00",
