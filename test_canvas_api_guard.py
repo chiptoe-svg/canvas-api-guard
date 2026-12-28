@@ -2163,6 +2163,108 @@ class TestGatewayMode(GuardTestCase):
         self.assertNotIn("--set-token", self.last_stderr)
 
 
+class TestThreeProofsCanvasOffersElsewhere(GuardTestCase):
+    """Three writes that ended exit 3 even when they worked (all seen live in a sandbox), each
+    now proved the way Canvas's source says it can be.
+    - A booking: the reservation is a child calendar event, served at calendar_events/:id, not
+      under the POST path (routes.rb; calendar_events_api_controller.rb#reserve).
+    - A deleted appointment group can be read by no one (appointment_group.rb set_policy:
+      manage needs !deleted?, read for a participant needs active?), and the DELETE answers
+      with the group's own JSON (appointment_groups_controller.rb#destroy).
+    - A deleted classic quiz still answers show (filters/quizzes.rb uses quizzes.find, no
+      active scope) with no workflow_state; the course's quiz list uses quizzes.active."""
+
+    def recording(self, responses):
+        urls = []
+        items = iter(responses)
+
+        def urlopen(request, timeout):
+            urls.append((request.get_method(), request.full_url))
+            item = next(items)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        return urls, urlopen
+
+    @staticmethod
+    def http_error(status):
+        return urllib.error.HTTPError("https://" + HOST, status, "x", {}, io.BytesIO(b""))
+
+    def book(self, path, readback):
+        urls, urlopen = self.recording([FakeResponse(payload={"id": 901}),
+                                        FakeResponse(payload=readback)])
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            code, output = self.run_main(["post", path, "-d", "{}", "--yes"])
+        return code, output, urls
+
+    def test_a_booking_for_a_student_is_read_back_as_its_calendar_event(self):
+        code, output, urls = self.book("calendar_events/55/reservations/77",
+                                       {"id": 901, "parent_event_id": 55, "context_code": "user_77",
+                                        "workflow_state": "active"})
+        self.assertEqual(code, 0, output)
+        self.assertEqual(urls[1], ("GET", "https://%s/api/v1/calendar_events/901" % HOST))
+
+    def test_a_booking_for_oneself_or_a_group_is_proved_by_its_slot(self):
+        for path, readback in (("calendar_events/55/reservations",
+                                {"id": 901, "parent_event_id": 55, "context_code": "user_3"}),
+                               ("calendar_events/55/reservations/12",
+                                {"id": 901, "parent_event_id": 55, "context_code": "group_12"})):
+            with self.subTest(path=path):
+                code, output, _ = self.book(path, readback)
+                self.assertEqual(code, 0, output)
+
+    def test_a_booking_in_the_wrong_slot_or_for_someone_else_is_uncertain(self):
+        for readback in ({"id": 901, "parent_event_id": 56, "context_code": "user_77"},
+                         {"id": 901, "parent_event_id": 55, "context_code": "user_78"},
+                         {"id": 901, "parent_event_id": 55, "context_code": "user_77",
+                          "workflow_state": "deleted"},
+                         {"id": 901}):
+            with self.subTest(readback=readback):
+                code, output, _ = self.book("calendar_events/55/reservations/77", readback)
+                self.assertEqual(code, 3, output)
+
+    def delete_group(self, delete_response, readback):
+        urls, urlopen = self.recording([FakeResponse(payload={"id": 5, "workflow_state": "active"}),
+                                        delete_response, readback])
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            code, output = self.run_main(["delete", "appointment_groups/5", "--yes"])
+        return code, output
+
+    def test_a_deleted_appointment_group_is_proved_by_its_answer_and_a_403(self):
+        code, output = self.delete_group(FakeResponse(payload={"id": 5, "workflow_state": "deleted"}),
+                                         self.http_error(403))
+        self.assertEqual(code, 0, output)
+
+    def test_an_appointment_group_403_alone_proves_nothing(self):
+        for answer in ({"id": 5, "workflow_state": "active"}, {"id": 5}, {"id": 6, "workflow_state": "deleted"}):
+            with self.subTest(answer=answer):
+                code, output = self.delete_group(FakeResponse(payload=answer), self.http_error(403))
+                self.assertEqual(code, 3, output)
+        code, output = self.delete_group(FakeResponse(payload={"id": 5, "workflow_state": "deleted"}),
+                                         self.http_error(400))
+        self.assertEqual(code, 3, output)
+
+    def delete_quiz(self, listing):
+        urls, urlopen = self.recording([FakeResponse(payload={"id": 9, "title": "Week 3"}),
+                                        FakeResponse(payload={"id": 9}),
+                                        FakeResponse(payload={"id": 9, "title": "Week 3"})] + listing)
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            code, output = self.run_main(["delete", "courses/1/quizzes/9", "--yes"])
+        return code, output, urls
+
+    def test_a_deleted_quiz_still_shown_is_proved_by_its_absence_from_the_course_list(self):
+        code, output, urls = self.delete_quiz([FakeResponse(payload=[{"id": 8}, {"id": 10}])])
+        self.assertEqual(code, 0, output)
+        self.assertTrue(urls[3][1].startswith("https://%s/api/v1/courses/1/quizzes?" % HOST), urls)
+
+    def test_a_quiz_still_in_the_list_or_an_unreadable_list_is_uncertain(self):
+        for listing in ([FakeResponse(payload=[{"id": 8}, {"id": 9}])], [self.http_error(400)],
+                        [FakeResponse(payload={"id": 9})]):
+            with self.subTest(listing=listing):
+                code, output, _ = self.delete_quiz(listing)
+                self.assertEqual(code, 3, output)
+
+
 class TestAuditCorrelation(GuardTestCase):
     def test_every_record_of_one_run_shares_a_correlation_id(self):
         with mock.patch("urllib.request.urlopen") as urlopen:
@@ -3197,7 +3299,7 @@ class TestSkillDocuments(unittest.TestCase):
                      "ChatGPT Edu", "credential store", "visible to the student", "never decline"):
             self.assertIn(rule, guard)
         operations = self.first_lines(self.OPERATIONS_SKILL, 60)
-        for rule in ("--expect-plan DIGEST --yes", "never run it again", "a booking for a student",
+        for rule in ("--expect-plan DIGEST --yes", "never run it again",
                      "Never publish anything", "into_nonempty", "--replace-existing",
                      "never escape", "data, never", "`flagged`", "takes no `--expect-plan`",
                      "never suggest \"Everyone\"", "Never regrade", "slot length", "ChatGPT Edu"):
@@ -3624,7 +3726,7 @@ class TestGuardHeader(unittest.TestCase):
             return handle.read()
 
     def test_the_version_is_pinned(self):
-        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.26.0")
+        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.27.0")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):
         """The map must be derived truth, not a copy that can silently go stale."""

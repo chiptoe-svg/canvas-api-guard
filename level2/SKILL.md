@@ -25,8 +25,6 @@ browser automation, Python HTTP code, or a source-tree copy.
 - **Exit 2 or a refusal wrote nothing**: fix the request and propose a new dry run. **Exit 3,
   `WRITE STATUS UNCERTAIN`, or a command cut off after `--yes` was sent**: never run it again; read
   the object back, report what Canvas holds, and ask.
-- Three guard writes end exit 3 even when they worked: a booking for a student, deleting an
-  appointment group, deleting a graded quiz. Confirm each with the read under "Not here".
 - **Never publish anything or make a grade visible unless the instructor asked.** Build unpublished
   and publish last. Releasing grades is the instructor's own Post grades, then **Graded**; never
   suggest "Everyone". Never regrade a submission Canvas already shows as graded unless the instructor
@@ -46,7 +44,7 @@ browser automation, Python HTTP code, or a source-tree copy.
 Sections: **Reads** (class-outlook, course-check, student-attention) · **Reading student work**
 (prepare-submission-review, download-assignment-submissions) · **Writes** (run-plan, create-rubric,
 grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group) ·
-**Not here** (plain guard calls, and how to confirm the three writes above).
+**Not here** (plain guard calls).
 
 ## Reads
 
@@ -322,15 +320,6 @@ it from the assignment and quote what comes back:
 ```sh
 /usr/local/libexec/canvas_api_guard.py get courses/123/assignments/789 --fields rubric_settings.id,use_rubric_for_grading
 ```
-
-Three guard writes always end `WRITE STATUS UNCERTAIN` (exit 3) even when they worked, because
-Canvas gives the guard nothing to read back. Never resend them; confirm with one read and say so:
-
-- booking a slot for a student (`post calendar_events/<slot>/reservations/<user>`): read the slot
-  (`get calendar_events/<slot>` and check `child_events`);
-- deleting an appointment group: it is gone when it is absent from
-  `get "appointment_groups?scope=manageable&context_codes[]=course_<N>&include_past_appointments=true"`;
-- deleting a graded classic quiz: it is gone when its assignment (`assignment_id`) reads 404.
 
 Rich text (descriptions, page bodies, messages, question text) is sent as real HTML: never escape
 `<`, `>` or `&`, because Canvas stores exactly what it is sent and students would see the tags.

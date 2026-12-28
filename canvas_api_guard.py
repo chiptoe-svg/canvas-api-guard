@@ -64,7 +64,7 @@ import argparse, base64, datetime, getpass, hashlib, json, os, pwd, re, ssl, sta
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.26.0"
+USER_AGENT = "canvas-api-guard/1.27.0"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -1245,6 +1245,16 @@ def do_get_all_pages(cfg, path):
 
     Two things bound the walk: a page it has already read is a loop, and PAGE_CAP pages is as
     far as it goes. (canvas-cli's GetAllPages makes the same two checks.)"""
+    first = normalise_path(path)
+    items, pages, status = read_all_pages(cfg, path)
+    emit(cfg, {"verb": "GET", "path": first, "url": canvas_url(cfg.host, path),
+               "status": status, "count": len(items), "pages": pages,
+               "note": "%d item%s from %d page%s" % (len(items), "" if len(items) == 1 else "s",
+                                                     pages, "" if pages == 1 else "s"),
+               "items": project(items, cfg.fields)})
+
+def read_all_pages(cfg, path):
+    """The pages behind do_get_all_pages: (items, pages, last status), bounded the same way."""
     first, current = normalise_path(path), path
     seen, items, pages, status = set(), [], 0, None
     while current:
@@ -1262,11 +1272,7 @@ def do_get_all_pages(cfg, path):
         items.extend(resp["data"])
         pages, status = pages + 1, resp["status"]
         current = next_link(resp["headers"], cfg.host)
-    emit(cfg, {"verb": "GET", "path": first, "url": canvas_url(cfg.host, path),
-               "status": status, "count": len(items), "pages": pages,
-               "note": "%d item%s from %d page%s" % (len(items), "" if len(items) == 1 else "s",
-                                                     pages, "" if pages == 1 else "s"),
-               "items": project(items, cfg.fields)})
+    return items, pages, status
 
 def secure_review_dir(directory=None):
     """Return the user-private persistent review directory without following a link."""
@@ -1437,13 +1443,36 @@ def created_object_id(data, dotted):
 
 # Creates Canvas serves somewhere other than "<POST path>/<id>" (config/routes.rb in
 # instructure/canvas-lms): `resources :group_categories, except: [:index, :create]`,
-# `resources :groups`, and the singular `get/post/patch "courses/:id/late_policy"`.
+# `resources :groups`, the singular `get/post/patch "courses/:id/late_policy"`, and a booking,
+# whose reservation is a calendar event of its own (`get "calendar_events/:id"`).
 # (POST path, anchored) -> where the created object is read; None means the POST path itself.
 READ_ELSEWHERE = (
+    (re.compile(r"^/api/v1/calendar_events/[0-9]+/reservations(?:/[0-9]+)?$"), "/api/v1/calendar_events/"),
     (re.compile(r"^/api/v1/courses/[^/]+/group_categories$"), "/api/v1/group_categories/"),
     (re.compile(r"^/api/v1/group_categories/[^/]+/groups$"), "/api/v1/groups/"),
     (re.compile(r"^/api/v1/courses/[^/]+/late_policy$"), None),
 )
+
+# A booking takes no fields to compare, so what proves it is the reservation itself: a child
+# event of the slot, owned by the participant named in the path, and not deleted
+# (calendar_events_api_controller.rb#reserve; lib/api/v1/calendar_event.rb: parent_event_id,
+# context_code).
+RESERVATION = re.compile(r"^/api/v1/calendar_events/([0-9]+)/reservations(?:/([0-9]+))?$")
+
+def reservation_proof(path, obj):
+    """Evidence rows for a booking's read-back; none for any other create."""
+    match = RESERVATION.match(normalise_path(path).split("?")[0])
+    if not match or not isinstance(obj, dict):
+        return []
+    slot, participant = match.groups()
+    live = obj.get("workflow_state") != "deleted"
+    rows = [{"field": "parent_event_id", "before": None, "after": obj.get("parent_event_id"),
+             "requested": int(slot), "match": live and str(obj.get("parent_event_id")) == slot}]
+    if participant:
+        owners = ("user_" + participant, "group_" + participant)
+        rows.append({"field": "context_code", "before": None, "after": obj.get("context_code"),
+                     "requested": " or ".join(owners), "match": obj.get("context_code") in owners})
+    return rows
 
 # POST courses/:id/pages returns page_id and url but no id; the pages API documents the
 # explicit form GET courses/:id/pages/page_id:7 (wiki_pages_api_controller.rb).
@@ -1522,7 +1551,8 @@ def do_post(cfg, path, body):
     if cfg.out == "json":       # complete, as GET is: the caller needs fields such as the new id
         created = back["data"]
     evidence.update({"object": created, "target": target_identity(resp["data"], back["data"]),
-                     "changes": compare_fields(body, None, back["data"])})
+                     "changes": compare_fields(body, None, back["data"])
+                                + reservation_proof(path, back["data"])})
     mismatches = dict.fromkeys(row["field"] for row in evidence["changes"]
                                if row["match"] is False)
     if mismatches:
@@ -1532,6 +1562,24 @@ def do_post(cfg, path, body):
         uncertain(cfg, evidence, UNVERIFIABLE)
     evidence["verification"] = "passed"
     emit(cfg, evidence)
+
+# Two deletes Canvas proves another way (instructure/canvas-lms, source):
+#   * A deleted appointment group can be read by no one: manage needs !deleted?, and a
+#     participant's read needs active? (app/models/appointment_group.rb set_policy), so its
+#     read-back is a 403. A 403 alone could be lost access, so it passes only beside the
+#     DELETE's own answer, the group's JSON marked deleted (appointment_groups_controller.rb).
+#   * A deleted classic quiz still answers show (filters/quizzes.rb#require_quiz uses
+#     quizzes.find, no active scope) with no workflow_state; the course's quiz list uses
+#     quizzes.active (quizzes_api_controller.rb#index), so absence there is the proof.
+APPOINTMENT_GROUP = re.compile(r"^/api/v1/appointment_groups/([0-9]+)$")
+DELETED_QUIZ = re.compile(r"^/api/v1/courses/([0-9]+)/quizzes/([0-9]+)$")
+
+def deleted_appointment_group(path, resp):
+    """The DELETE answered with this very group, marked deleted."""
+    match = APPOINTMENT_GROUP.match(normalise_path(path).split("?")[0])
+    data = resp.get("data") if isinstance(resp, dict) else None
+    return bool(match and isinstance(data, dict) and data.get("workflow_state") == "deleted"
+                and str(data.get("id")) == match.group(1))
 
 def do_delete(cfg, path, body):
     """DELETE: read first, so the confirmation shows what is about to be destroyed."""
@@ -1559,6 +1607,12 @@ def do_delete(cfg, path, body):
             evidence.update({"verification": "passed", "note": "read-back after delete: 404 gone"})
             emit(cfg, evidence)
             return
+        if getattr(err, "status", None) == 403 and deleted_appointment_group(path, resp):
+            evidence.update({"verification": "passed", "note": "read-back after delete: the "
+                             "appointment group answered as deleted, and a deleted group can be "
+                             "read by no one (403)"})
+            emit(cfg, evidence)
+            return
         uncertain(cfg, evidence, "the delete returned, but read-back failed with %s" % err)
     # Canvas soft-deletes quizzes, assignments, pages and more: the object still reads back,
     # marked deleted. That is the deletion, proved; only a live object is uncertain.
@@ -1568,6 +1622,19 @@ def do_delete(cfg, path, body):
                          "note": "read-back after delete: object marked deleted"})
         emit(cfg, evidence)
         return
+    quiz = DELETED_QUIZ.match(normalise_path(path).split("?")[0])
+    if quiz and "workflow_state" not in after_obj and "deleted_at" not in after_obj:
+        try:
+            listed, _, _ = read_all_pages(cfg, "courses/%s/quizzes?per_page=100" % quiz.group(1))
+        except GuardError as err:
+            uncertain(cfg, evidence, "the quiz still answers show, and the course's quiz list "
+                                     "could not be read to confirm it is gone: %s" % err)
+        if not any(isinstance(item, dict) and str(item.get("id")) == quiz.group(2)
+                   for item in listed):
+            evidence.update({"verification": "passed", "note": "read-back after delete: the "
+                             "quiz still answers show, but is gone from the course's quiz list"})
+            emit(cfg, evidence)
+            return
     uncertain(cfg, evidence, "read-back after delete still returned the object, not marked "
                              "deleted (workflow_state %r)" % after_obj.get("workflow_state"))
 
