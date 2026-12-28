@@ -89,7 +89,7 @@ class TestLevel2Operations(unittest.TestCase):
                 operations.canvas_id(invalid, "course ID")
             self.assertEqual(str(caught.exception), "course ID must be a positive Canvas numeric ID")
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
-            operations.parser().parse_args(["excuse-absence", "--course-id", "9" * 20, "--definition", "d", "--dry-run"])
+            operations.parser().parse_args(["set-published", "--course-id", "9" * 20, "--definition", "d", "--dry-run"])
 
     def test_a_non_numeric_id_is_a_usage_error_on_every_operation(self):
         """argparse reports only an ArgumentTypeError (or ValueError) from a type= as a usage
@@ -109,7 +109,7 @@ class TestLevel2Operations(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("must be a positive Canvas numeric ID", err.getvalue())
                 checked += 1
-        self.assertEqual(checked, 26)
+        self.assertEqual(checked, 23)
 
     def test_rubric_definition_is_converted_to_the_canvas_indexed_shape(self):
         body = operations.rubric_body({"title": "Lab rubric", "criteria": [{
@@ -351,10 +351,10 @@ class TestLevel2Operations(unittest.TestCase):
 
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
-            "appointment-group", "change-dates", "class-outlook", "course-check", "course-copy", "course-reschedule",
+            "appointment-group", "class-outlook", "course-check", "course-copy", "course-reschedule",
             "create-assignment", "create-rubric", "download-assignment-submissions", "edit-assignment-instructions",
-            "excuse-absence", "grade-batch", "grade-with-rubric", "post-announcement",
-            "prepare-submission-review", "regrade-quiz-question", "remove-late-penalty", "run-plan", "set-published",
+            "grade-batch", "grade-with-rubric", "post-announcement",
+            "prepare-submission-review", "regrade-quiz-question", "run-plan", "set-published",
             "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
@@ -5611,104 +5611,43 @@ class TestSubmissionAndAssignmentTasks(TaskFixtures, unittest.TestCase):
         self.assertEqual(len(plan["requests"]), 1)
         return plan["requests"][0]
 
-    def test_excuse_absence_puts_the_excuse_on_the_submission_and_reads_nothing(self):
-        result, plan, writes, reads = self.go("excuse-absence", {"assignment_id": "0005", "user_id": 34})
-        self.assertEqual(self.only_request(plan), {"method": "put", "path": "courses/12/assignments/5/submissions/34",
-                                                   "body": {"submission": {"excuse": True}}})
-        self.assertEqual(writes.call_args[0], ("put", "courses/12/assignments/5/submissions/34",
-                                               {"submission": {"excuse": True}}, "dry-run"))
-        reads.assert_not_called()
-
-    def test_remove_late_penalty_clears_the_status_and_sets_no_score(self):
-        _, plan, _, reads = self.go("remove-late-penalty", {"assignment_id": "5", "user_id": "34"})
-        self.assertEqual(self.only_request(plan), {"method": "put", "path": "courses/12/assignments/5/submissions/34",
-                                                   "body": {"submission": {"late_policy_status": "none"}}})
-        reads.assert_not_called()
-
-    def test_both_submission_tasks_refuse_ids_that_would_change_the_path(self):
-        for operation in ("excuse-absence", "remove-late-penalty"):
-            for field in ("assignment_id", "user_id"):
-                for bad in self.SMUGGLED:
-                    with self.subTest(operation=operation, field=field, bad=bad):
-                        definition = {"assignment_id": "5", "user_id": "34", field: bad}
-                        self.refused(operation, definition, "%s must be a positive Canvas numeric ID" % field)
+    def test_a_set_published_id_that_would_change_the_path_is_refused(self):
+        for bad in self.SMUGGLED:
+            self.refused("set-published", {"assignment_id": bad, "published": False},
+                         "assignment_id must be a positive Canvas numeric ID")
 
     def test_definitions_are_exact(self):
-        self.refused("excuse-absence", {"assignment_id": "5"}, "missing: user_id")
-        self.refused("remove-late-penalty", {"assignment_id": "5", "user_id": "3", "score": 9},
-                     "unsupported field(s): score")
-        self.refused("change-dates", {"due_at": "2026-10-30T23:59:00Z"}, "missing: assignment_id")
         self.refused("set-published", {"assignment_id": "5", "published": True, "name": "x"}, "unsupported field(s): name")
 
-    def test_a_missing_or_blank_id_is_named_in_schema_order(self):
-        for operation, ids in (("excuse-absence", ("assignment_id", "user_id")),
-                               ("remove-late-penalty", ("assignment_id", "user_id")),
-                               ("change-dates", ("assignment_id",)), ("set-published", ("assignment_id",))):
-            for given in ({}, {n: "" for n in ids}, {n: None for n in ids}, {n: "  " for n in ids}):
-                with self.subTest(operation=operation, given=given):
-                    definition = dict(given, published=False, due_at="2026-10-30T23:59:00Z")
-                    if operation != "change-dates":
-                        del definition["due_at"]
-                    if operation != "set-published":
-                        del definition["published"]
-                    self.refused(operation, definition, "missing: " + ", ".join(ids))
-        self.refused("excuse-absence", {"user_id": "3", "assignment_id": ""}, "missing: assignment_id")
+    def test_a_missing_or_blank_id_is_named(self):
+        for given in ({}, {"assignment_id": ""}, {"assignment_id": None}, {"assignment_id": "  "}):
+            with self.subTest(given=given):
+                self.refused("set-published", dict(given, published=False), "missing: assignment_id")
 
     def test_yes_with_a_malformed_or_foreign_expect_plan_sends_nothing(self):
-        definition = {"assignment_id": "5", "user_id": "34"}
-        foreign = self.approved("remove-late-penalty", definition)
+        definition = {"assignment_id": "5", "published": False}
+        foreign = self.approved("set-published", {"assignment_id": "6", "published": False})
         for expect in ("not-a-digest", "0" * 64, foreign, "", None):
             with self.subTest(expect=expect), mock.patch.object(operations, "guard_write") as write:
                 with self.assertRaises(operations.OperationError):
-                    self.go("excuse-absence", definition, yes=True, expect=expect)
+                    self.go("set-published", definition, yes=True, expect=expect)
             write.assert_not_called()
 
-    def test_a_dry_run_writes_nothing_but_the_guard_sees_every_request_as_a_dry_run(self):
-        for operation, definition in (("excuse-absence", {"assignment_id": "5", "user_id": "3"}),
-                                      ("change-dates", {"assignment_id": "5", "due_at": "2026-10-30T23:59:00Z"})):
-            with self.subTest(operation=operation):
-                _, plan, writes, _ = self.go(operation, definition)
-                self.assertEqual([c[0][3] for c in writes.call_args_list], ["dry-run"])
-                self.assertEqual(plan["phase"], "dry-run")
+    def test_a_dry_run_shows_the_guard_a_dry_run(self):
+        _, plan, writes, _ = self.go("set-published", {"assignment_id": "5", "published": False})
+        self.assertEqual([c[0][3] for c in writes.call_args_list], ["dry-run"])
+        self.assertEqual(plan["phase"], "dry-run")
 
     def test_yes_with_the_digest_sends_exactly_the_request_and_another_digest_sends_nothing(self):
-        definition = {"assignment_id": "5", "user_id": "34"}
-        digest = self.approved("excuse-absence", definition)
-        result, _, writes, _ = self.go("excuse-absence", definition, yes=True, expect=digest)
-        self.assertEqual(writes.call_args_list[0][0], ("put", "courses/12/assignments/5/submissions/34",
-                                                       {"submission": {"excuse": True}}, "yes"))
-        self.assertEqual((result["operation"], result["requests_sent"]), ("excuse-absence", 1))
-        other = dict(definition, user_id="35")
+        definition = {"assignment_id": "5", "published": False}
+        digest = self.approved("set-published", definition)
+        result, _, writes, _ = self.go("set-published", definition, yes=True, expect=digest)
+        self.assertEqual(writes.call_args_list[0][0], ("put", "courses/12/assignments/5",
+                                                       {"assignment": {"published": False}}, "yes"))
+        self.assertEqual((result["operation"], result["requests_sent"]), ("set-published", 1))
         with self.assertRaises(operations.OperationError) as caught:
-            self.go("excuse-absence", other, yes=True, expect=digest)
+            self.go("set-published", dict(definition, assignment_id="6"), yes=True, expect=digest)
         self.assertIn("this is not the plan that was approved", str(caught.exception))
-
-    def test_change_dates_sends_only_the_dates_given_exactly_as_given_after_trimming(self):
-        _, plan, _, reads = self.go("change-dates", {
-            "assignment_id": "5", "due_at": " 2026-10-30T23:59:00-04:00 ", "lock_at": "2026-11-02T00:00:00Z",
-            "unlock_at": None})
-        self.assertEqual(self.only_request(plan), {"method": "put", "path": self.PUBLISHED_AT, "body": {"assignment": {
-            "due_at": "2026-10-30T23:59:00-04:00", "lock_at": "2026-11-02T00:00:00Z"}}})
-        reads.assert_not_called()
-        _, plan, _, _ = self.go("change-dates", {"assignment_id": "5", "unlock_at": "2026-10-01T08:00:00Z"})
-        self.assertEqual(self.only_request(plan)["body"], {"assignment": {"unlock_at": "2026-10-01T08:00:00Z"}})
-
-    def test_change_dates_needs_one_date_and_a_blank_date_does_not_count(self):
-        for definition in ({"assignment_id": "5"}, {"assignment_id": "5", "due_at": "", "lock_at": "  ", "unlock_at": None}):
-            self.refused("change-dates", definition, "give at least one of due_at, unlock_at, lock_at")
-
-    def test_change_dates_refuses_a_date_that_names_no_instant(self):
-        for field in ("due_at", "unlock_at", "lock_at"):
-            for bad in ("2026-10-30", "2026-10-30T23:59:00", "next friday", 5, "1999-12-31T23:59:00Z"):
-                with self.subTest(field=field, bad=bad):
-                    definition = {"assignment_id": "5", "due_at": "2026-10-30T23:59:00Z"}
-                    definition[field] = bad
-                    self.refused("change-dates", definition, field)
-
-    def test_change_dates_refuses_an_assignment_id_that_would_change_the_path(self):
-        for bad in self.SMUGGLED:
-            self.refused("change-dates", {"assignment_id": bad, "due_at": "2026-10-30T23:59:00Z"},
-                         "assignment_id must be a positive Canvas numeric ID")
 
     def assignment(self, **fields):
         return lambda path: {"object": dict({"id": 5, "name": "Essay", "due_at": "2099-01-01T00:00:00Z",
@@ -6080,6 +6019,12 @@ class TestContentTasks(TaskFixtures, unittest.TestCase):
                              get=self.site(listing=[{"id": 8, "name": "Other"}, {"id": 9, "name": existing}]))
         self.create(self.definition(), get=self.site(listing=[{"id": 8, "name": "Poster Critique 2"}, {"id": 9, "name": None}, 7]))
 
+    def test_a_name_that_only_case_folding_equates_is_a_duplicate(self):
+        """"ß" lowers to itself and casefolds to "ss": .lower() would let "Straße" and "STRASSE" through."""
+        self.assertEqual(operations.name_key("Stra\u00dfe"), operations.name_key("STRASSE"))
+        self.refused("create-assignment", self.definition(name="Stra\u00dfe Poster"), "ALREADY IN PLACE",
+                     get=self.site(listing=[{"id": 9, "name": "STRASSE POSTER"}]))
+
     def test_the_duplicate_check_reads_every_page_and_runs_on_the_yes_pass_too(self):
         pages = {"courses/12/assignments?per_page=100": {"items": [{"id": 1, "name": "A"}], "next": "page2"},
                  "page2": {"items": [{"id": 2, "name": "Poster Critique"}], "next": None}}
@@ -6196,7 +6141,7 @@ class TestContentTasks(TaskFixtures, unittest.TestCase):
                        ("create-assignment", self.definition(), self.site()),
                        ("edit-assignment-instructions", {"assignment_id": "5", "instructions": "New"}, self.current()))
         for operation, definition, get in definitions:
-            foreign = self.approved("excuse-absence", {"assignment_id": "5", "user_id": "3"})
+            foreign = self.approved("set-published", {"assignment_id": "5", "published": False})
             for expect in ("not-a-digest", "0" * 64, foreign, "", None):
                 with self.subTest(operation=operation, expect=expect), mock.patch.object(operations, "guard_write") as write:
                     with self.assertRaises(operations.OperationError):

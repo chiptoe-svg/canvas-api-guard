@@ -3008,45 +3008,6 @@ def task_plan(args, operation, requests, bound=None, context=None):
         return {"operation": operation, "requests_sent": len(requests), "evidence": evidence}
 
 
-def submission_task(args, operation, body, effect):
-    """One PUT to a student's submission: excuse-absence and remove-late-penalty."""
-    definition = exact_object(definition_file(args.definition), (), ("assignment_id", "user_id"))
-    assignment_id, user_id = definition_ids(definition, "assignment_id", "user_id")
-    path = "courses/%s/assignments/%s/submissions/%s" % (args.course_id, assignment_id, user_id)
-    return task_plan(args, operation, [{"method": "put", "path": path, "body": {"submission": body}}],
-                     context={"effect": effect})
-
-
-def excuse_absence(args):
-    """Excuse one student from one assignment. No pre-read: the write's own read-back proves it."""
-    return submission_task(args, "excuse-absence", {"excuse": True},
-                           "an excused assignment is not counted in the grade")
-
-
-def remove_late_penalty(args):
-    """A late deduction is not part of the score: Canvas keeps the entered score, the penalty and
-    the result, and late_policy_status decides whether the policy applies. "none" restores the
-    entered score and leaves the submission graded and counted. It sets no score of its own, so it
-    cannot give a student marks they were not given."""
-    return submission_task(args, "remove-late-penalty", {"late_policy_status": "none"},
-                           "the submission stays graded and still counts toward the grade; no score is set")
-
-
-def change_dates(args):
-    """Set one or more of an assignment's due, unlock and lock dates. A date cannot be cleared
-    here, and a blank one is ignored; each must name an instant, so the read-back can prove it."""
-    definition = exact_object(definition_file(args.definition), (),
-                              ("assignment_id", "due_at", "unlock_at", "lock_at"))
-    assignment_id, = definition_ids(definition, "assignment_id")
-    dates = {key: canvas_iso(definition[key], key) for key in ("due_at", "unlock_at", "lock_at")
-             if definition.get(key) is not None and str(definition[key]).strip()}
-    if not dates:
-        raise OperationError("give at least one of due_at, unlock_at, lock_at")
-    path = "courses/%s/assignments/%s" % (args.course_id, assignment_id)
-    return task_plan(args, "change-dates", [{"method": "put", "path": path, "body": {"assignment": dates}}],
-                     context={"effect": "nothing else about the assignment changes; a date cannot be cleared"})
-
-
 def set_published(args):
     """`published` must be a real boolean: a toggle that infers its direction from a missing or
     stringy value eventually publishes something nobody asked for, and students see it at once.
@@ -3280,8 +3241,7 @@ OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-
               "student-attention": student_attention, "class-outlook": class_outlook,
               "course-check": course_check, "course-copy": course_copy, "course-reschedule": course_reschedule,
               "regrade-quiz-question": regrade_quiz_question, "appointment-group": appointment_group,
-              "excuse-absence": excuse_absence, "remove-late-penalty": remove_late_penalty,
-              "change-dates": change_dates, "set-published": set_published,
+              "set-published": set_published,
               "post-announcement": post_announcement, "create-assignment": make_assignment,
               "edit-assignment-instructions": edit_assignment_instructions}
 
@@ -3339,8 +3299,7 @@ def parser():
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     subs.add_parser("appointment-group", parents=[write])
-    for task in ("excuse-absence", "remove-late-penalty", "change-dates", "set-published", "post-announcement",
-                 "create-assignment", "edit-assignment-instructions"):
+    for task in ("set-published", "post-announcement", "create-assignment", "edit-assignment-instructions"):
         subs.add_parser(task, parents=[write])
     return result
 
