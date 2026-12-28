@@ -353,16 +353,23 @@ themselves. It is off unless the root-owned configuration holds
 configuration holds the bundle to the same root-owned bar as the guard and its configuration.
 
 When it is on:
-- No token is read and `--set-token` is refused.
+- No token is read and `--set-token` is refused, also when the gateway configuration is broken.
 - Pinned API requests go through the gateway, which adds the person's token at the TLS boundary.
 - TLS trusts only the configured bundle.
 - Redirects are still refused.
 - Attachment downloads stay direct and carry no credential.
 
-Two environment variables, read only in this mode, choose the caller:
+Two environment variables choose the caller:
 - `CANVAS_GUARD_IDENTITY`: the gateway's `user:token`.
 - `CANVAS_GUARD_GROUP`: which per-group log and review folder under the user's
-  `~/.canvas-api-guard/` is used.
+  `~/.canvas-api-guard/groups/` is used. The base folder and `groups/` must be private
+  (owned by the user, mode `0700`, not links) before a group folder is made.
+
+Outside gateway mode, either variable is refused, so a service whose configuration lost its
+gateway object cannot fall back to the account's own keychain token. The tunnel to the gateway
+is made by the guard itself, not by urllib's proxy handler, so `no_proxy` and the system's proxy
+exceptions cannot route around it. A transport error in this mode shows its type, not the
+gateway's message, which could echo the identity.
 
 Both must be plain tokens of unreserved characters, so neither can name or change a host. A
 missing or malformed one is refused before anything is sent. The identity is never logged or

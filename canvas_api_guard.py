@@ -60,7 +60,7 @@
 # pinning, refusal before credential, the audit lines, evidence read-back - is shared and must
 # not diverge. tools/replay-probe.py proves the host is unchanged.
 
-import argparse, datetime, getpass, hashlib, json, os, pwd, re, ssl, stat, subprocess, sys, tempfile, time
+import argparse, base64, datetime, getpass, hashlib, json, os, pwd, re, ssl, stat, subprocess, sys, tempfile, time
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
@@ -287,24 +287,27 @@ def user_private(info, kind):
     return (kind(info.st_mode) and not stat.S_ISLNK(info.st_mode)
             and info.st_uid == os.getuid() and not info.st_mode & 0o077)
 
+def private_dir(directory):
+    """Create (one level) or accept a real directory owned by the current user, mode 0700."""
+    try:
+        dinfo = os.lstat(directory)
+    except FileNotFoundError:
+        try:
+            os.mkdir(directory, 0o700)
+            dinfo = os.lstat(directory)
+        except OSError as err:
+            raise GuardError("cannot securely create audit directory %s: %s" % (directory, err))
+    except OSError as err:
+        raise GuardError("cannot inspect audit directory %s: %s" % (directory, err))
+    if not user_private(dinfo, stat.S_ISDIR):
+        raise GuardError("audit directory must be a real directory owned by the current "
+                         "user and mode 0700: %s" % directory)
+
 def secure_log_fd(log_path):
     """Open the fixed audit log without following a link; refuse weak ownership or modes."""
     directory = os.path.dirname(log_path)
     if directory:
-        try:
-            dinfo = os.lstat(directory)
-        except FileNotFoundError:
-            try:
-                os.makedirs(directory, 0o700)
-                dinfo = os.lstat(directory)
-            except OSError as err:
-                raise GuardError("cannot securely create audit directory %s: %s"
-                                 % (directory, err))
-        except OSError as err:
-            raise GuardError("cannot inspect audit directory %s: %s" % (directory, err))
-        if not user_private(dinfo, stat.S_ISDIR):
-            raise GuardError("audit directory must be a real directory owned by the current "
-                             "user and mode 0700: %s" % directory)
+        private_dir(directory)
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -451,7 +454,8 @@ urllib.request.install_opener(build_opener())
 # config fixes where traffic goes (the loopback address and the one CA bundle trusted); the
 # environment only chooses whose credential, and CANVAS_GUARD_GROUP which per-group log and
 # review folder under the guard's own directory. Both are refused unless they are plain
-# tokens, so neither can name a host. Outside gateway mode neither variable is read.
+# tokens, so neither can name a host. Outside gateway mode either one is refused, so a host
+# service whose config lost its gateway object cannot fall back to a keychain token.
 def gateway_settings(value):
     """Validate the config's gateway object: a loopback address and an absolute CA bundle."""
     if not isinstance(value, dict) or set(value) != {"address", "ca_bundle"}:
@@ -476,12 +480,26 @@ def gateway_caller():
         raise GuardError("gateway mode needs %s set to a group name (a-z, 0-9, -)" % GATEWAY_GROUP_ENV)
     return identity, group
 
+class GatewayProxy(urllib.request.BaseHandler):
+    """Tunnel every HTTPS request through the gateway. urllib's own ProxyHandler is not used:
+    it consults no_proxy and the system's proxy exceptions, which could skip the gateway."""
+    handler_order = 100                      # before HTTPSHandler opens the connection
+
+    def __init__(self, address, identity):
+        self.address = address
+        self.authorization = "Basic " + base64.b64encode(identity.encode("ascii")).decode("ascii")
+
+    def https_open(self, req):
+        req.add_header("Proxy-authorization", self.authorization)   # sent on CONNECT only
+        req.set_proxy(self.address, "http")
+        return None                          # HTTPSHandler now opens the tunnel
+
 def gateway_opener(gateway, identity):
     """The pinned opener through the gateway: its CA bundle only, and no redirect."""
     context = ssl.create_default_context(cafile=gateway["ca_bundle"])
-    return urllib.request.build_opener(
-        urllib.request.ProxyHandler({"https": "http://%s@%s" % (identity, gateway["address"])}),
-        RefuseRedirects, urllib.request.HTTPSHandler(context=context))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                       GatewayProxy(gateway["address"], identity),
+                                       RefuseRedirects, urllib.request.HTTPSHandler(context=context))
 
 class AttachmentRedirects(urllib.request.HTTPRedirectHandler):
     """Follow a Canvas attachment redirect over HTTPS only, carrying no credential.
@@ -623,7 +641,8 @@ def send_request(cfg, method, path, body=None, graphql=False):
         os.close(secure_log_fd(cfg.log_path))  # a read logs nothing yet, but must still be
                                                 # gated on a secure log before the network call
     check_provenance()                       # before the keychain, before the network
-    token = None if cfg.gateway else read_token()   # the only credential read; None = the
+    gateway = getattr(cfg, "gateway", None)  # an edge may build its own cfg without it
+    token = None if gateway else read_token()   # the only credential read; None = the
     if token is not None:                    # gateway or an edge's transport carries it instead
         headers["Authorization"] = "Bearer " + token                       # the only use
     request = urllib.request.Request(url, data=payload, headers=headers, method=method)
@@ -658,6 +677,11 @@ def send_request(cfg, method, path, body=None, graphql=False):
                 raise RequestFailure("%s %s failed: %s: %s%s"
                                      % (method, url, type(err).__name__, err, canvas_explanation(err)),
                                      status=status)
+            if status == 401 and gateway:
+                raise RequestFailure("%s %s failed: Canvas refused the token the credential "
+                                     "gateway added (401): it has expired or been revoked. Store a "
+                                     "new token for this person in the gateway; this install keeps "
+                                     "no token of its own" % (method, url), status=status)
             if status == 401:
                 # The token, not the request: expired, revoked, or deleted from Approved
                 # Integrations. Name the one fix, or the agent rewrites the request instead.
@@ -666,6 +690,9 @@ def send_request(cfg, method, path, body=None, graphql=False):
                                      "settings, then run in Terminal: /usr/local/libexec/"
                                      "canvas_api_guard.py --set-token" % (method, url, cfg.host),
                                      status=status)
+            if gateway and status is None:   # a gateway's own error text may echo the identity
+                raise RequestFailure("%s %s failed: %s (the credential gateway's message is not "
+                                     "shown)" % (method, url, type(err).__name__), status=status)
             raise RequestFailure("%s %s failed: %s: %s"
                                  % (method, url, type(err).__name__, err), status=status)
     if len(text) > MAX_RESPONSE_BYTES:
@@ -1278,7 +1305,7 @@ def do_download_submission_file(cfg, course_id, file_id, submission_id, suffix):
     # First match canvas-cli: resolve File.url through Canvas's pinned API, then make a separate
     # bearer-free GET. Only after that delivery chain returns a 5xx twice, try Canvas's
     # submission-authorized public_url once. URLs are never printed or logged.
-    directory = secure_review_dir(cfg.review_dir)
+    directory = secure_review_dir(getattr(cfg, "review_dir", None))
     file_path = "files/%s" % file_id
     public_path = "files/%s/public_url?submission_id=%s" % (file_id, submission_id)
     attempts = (("file-url", lambda: submission_download_url(cfg, file_path, "url", "download"), 1),
@@ -1781,10 +1808,17 @@ def make_config(args):
     log_path, review_dir = DEFAULT_LOG, REVIEW_DIR
     if configured["gateway"]:
         identity, group = gateway_caller()
-        group_dir = os.path.join(os.path.dirname(DEFAULT_LOG), group)
+        groups = os.path.join(os.path.dirname(DEFAULT_LOG), "groups")
+        private_dir(os.path.dirname(groups))
+        private_dir(groups)
+        group_dir = os.path.join(groups, group)
         log_path, review_dir = os.path.join(group_dir, "audit.jsonl"), os.path.join(group_dir, "review")
         os.close(secure_log_fd(log_path))   # the group's folder exists, private, before anything
         urllib.request.install_opener(gateway_opener(configured["gateway"], identity))
+    elif GATEWAY_IDENTITY_ENV in os.environ or GATEWAY_GROUP_ENV in os.environ:
+        raise GuardError("%s or %s is set but gateway mode is off in %s; refusing rather than "
+                         "use this account's own token" % (GATEWAY_IDENTITY_ENV, GATEWAY_GROUP_ENV,
+                                                          CONFIG_PATH))
     return argparse.Namespace(host=configured["host"], profile=configured["profile"],
                               gateway=configured["gateway"], review_dir=review_dir,
                               out=args.output or default_output(), log_path=log_path,
@@ -1932,11 +1966,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.set_token:
-            try:
-                gateway = read_config()["gateway"]
-            except GuardError:
-                gateway = None              # no usable config: the keychain is the only store
-            if gateway:
+            # A config that exists must read cleanly here too: a broken gateway config refuses.
+            if os.path.lexists(CONFIG_PATH) and read_config()["gateway"]:
                 raise GuardError("this install uses a credential gateway; it stores no token")
             set_token()
             return 0

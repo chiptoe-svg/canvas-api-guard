@@ -17,7 +17,8 @@ A host service can instead run the installed guard itself, in gateway mode. A `g
 the fixed configuration names a loopback credential gateway and the one CA bundle to trust. The
 guard then reads no token: the gateway adds it as each pinned request leaves. The service picks
 whose credential and which per-group log with two environment variables, and neither can name a
-host. Without that object, nothing changes and neither variable is read.
+host. Without that object nothing changes, and either variable is refused, so a service whose
+configuration lost its gateway cannot fall back to the account's own token.
 
 ## Why this design
 

@@ -6,6 +6,7 @@ never reaches the network. Two tests prove that directly.
 """
 
 import argparse
+import base64
 import importlib.util
 import io
 import json
@@ -1902,14 +1903,23 @@ class TestGatewayMode(GuardTestCase):
             code, out = self.run_main(["get", "courses/1"], stdout_is_tty=False)
         return code, out, context
 
-    def test_off_by_default_the_environment_changes_nothing(self):
+    def test_off_by_default_and_a_caller_identity_without_gateway_mode_is_refused(self):
+        """Otherwise a host service whose config lost its gateway object would run every group
+        as whoever's token is in the host user's keychain."""
         sent = []
-        with self.env():
-            code, _, _ = self.run_get(sent)
+        code, _, _ = self.run_get(sent)                      # no variables: stock, unchanged
         self.assertEqual(code, 0)
         self.assertEqual(sent[0].get_header("Authorization"), "Bearer " + TOKEN)
-        self.assertTrue(self.log_lines())                      # the default log, not a group's
-        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "linda")))
+        for identity, group in ((self.IDENTITY, "linda"), (self.IDENTITY, None), (None, "linda")):
+            with self.subTest(identity=identity, group=group):
+                sent = []
+                with self.env(identity, group), mock.patch.object(
+                        guard, "read_token", side_effect=AssertionError("token read")):
+                    code, out, _ = self.run_get(sent)
+                self.assertEqual(code, 2)
+                self.assertEqual(sent, [])
+                self.assertIn("gateway mode is off", self.last_stderr)
+                self.assertNotIn(self.IDENTITY.split(":", 1)[1], self.last_stderr + out)
 
     def test_no_token_is_read_and_the_log_is_the_groups_own(self):
         self.gateway_config()
@@ -1919,7 +1929,7 @@ class TestGatewayMode(GuardTestCase):
             code, out, _ = self.run_get(sent)
         self.assertEqual(code, 0, self.last_stderr)
         self.assertIsNone(sent[0].get_header("Authorization"))
-        group_log = os.path.join(self.state_dir, "linda", "audit.jsonl")
+        group_log = os.path.join(self.state_dir, "groups", "linda", "audit.jsonl")
         with open(group_log) as handle:
             self.assertIn('"read"', handle.read())
         self.assertEqual(self.log_text(), "")                  # the default log is untouched
@@ -1938,7 +1948,9 @@ class TestGatewayMode(GuardTestCase):
                                  self.IDENTITY)
         args = build.call_args[0]
         proxy = next(h for h in args if isinstance(h, urllib.request.ProxyHandler))
-        self.assertEqual(proxy.proxies, {"https": "http://%s@127.0.0.1:10255" % self.IDENTITY})
+        self.assertEqual(proxy.proxies, {})                  # urllib's own proxy logic is off
+        tunnel = next(h for h in args if isinstance(h, guard.GatewayProxy))
+        self.assertEqual(tunnel.address, "127.0.0.1:10255")
         self.assertTrue(any(h is guard.RefuseRedirects or isinstance(h, guard.RefuseRedirects)
                             for h in args))
         self.assertTrue(any(isinstance(h, urllib.request.HTTPSHandler) for h in args))
@@ -1997,7 +2009,7 @@ class TestGatewayMode(GuardTestCase):
                                        '{"assignment": {"name": "new"}}', "--yes"],
                                       stdout_is_tty=False)
         self.assertEqual(code, 0, self.last_stderr)
-        with open(os.path.join(self.state_dir, "linda", "audit.jsonl")) as handle:
+        with open(os.path.join(self.state_dir, "groups", "linda", "audit.jsonl")) as handle:
             logged = handle.read()
         secret = self.IDENTITY.split(":", 1)[1]
         for text in (logged, out, self.last_stderr):
@@ -2025,6 +2037,105 @@ class TestGatewayMode(GuardTestCase):
                 urllib.request.Request("https://%s/files/9/download" % HOST), HOST, [])
         proxy = next(h for h in build.call_args[0] if isinstance(h, urllib.request.ProxyHandler))
         self.assertEqual(proxy.proxies, {})
+
+    def test_no_proxy_in_the_environment_cannot_bypass_the_gateway(self):
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        class Connection(object):
+            def __init__(self, host, **kwargs):
+                seen["connect"] = host
+            def set_debuglevel(self, level):
+                pass
+            def set_tunnel(self, host, headers=None):
+                seen["tunnel"], seen["headers"] = host, dict(headers or {})
+            def request(self, *args, **kwargs):
+                raise Stop()
+            def close(self):
+                pass
+
+        with mock.patch("ssl.create_default_context"):
+            opener = guard.gateway_opener({"address": "127.0.0.1:10255", "ca_bundle": self.bundle},
+                                          self.IDENTITY)
+        for name in ("NO_PROXY", "no_proxy"):
+            with self.subTest(variable=name), mock.patch.dict(os.environ, {name: "*"}), \
+                    mock.patch("http.client.HTTPSConnection", Connection):
+                seen.clear()
+                with self.assertRaises(Exception):
+                    opener.open(urllib.request.Request("https://%s/api/v1/courses" % HOST))
+                self.assertEqual(seen.get("connect"), "127.0.0.1:10255")
+                self.assertEqual(seen.get("tunnel"), HOST)
+                self.assertEqual(seen["headers"].get("Proxy-Authorization"),
+                                 "Basic " + base64.b64encode(self.IDENTITY.encode()).decode())
+
+    def test_the_base_folder_must_be_private_before_a_group_folder_is_made(self):
+        loose = os.path.join(self.state_dir, "loose")
+        os.mkdir(loose)
+        os.chmod(loose, 0o777)
+        link = os.path.join(self.state_dir, "link")
+        os.symlink(loose, link)
+        self.gateway_config()
+        for base in (loose, link):
+            with self.subTest(base=base), \
+                    mock.patch.object(guard, "DEFAULT_LOG", os.path.join(base, "audit.jsonl")):
+                sent = []
+                with self.env():
+                    code, _, _ = self.run_get(sent)
+                self.assertEqual(code, 2)
+                self.assertEqual(sent, [])
+                self.assertFalse(os.path.exists(os.path.join(loose, "groups")))
+
+    def test_a_group_name_cannot_land_in_the_stock_folders(self):
+        self.gateway_config()
+        with self.env(group="submission-reviews"):
+            code, _, _ = self.run_get([])
+        self.assertEqual(code, 0, self.last_stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.state_dir, "groups", "submission-reviews",
+                                                    "audit.jsonl")))
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "submission-reviews")))
+
+    def test_set_token_is_refused_even_when_the_gateway_config_is_broken(self):
+        self.gateway_config({"address": "127.0.0.1:10255", "ca_bundle": self.bundle + ".missing"})
+        with mock.patch.object(guard, "credential_command",
+                               side_effect=AssertionError("keychain touched")):
+            code, _ = self.run_main(["--set-token"], stdin_is_tty=True)
+        self.assertEqual(code, 2)
+
+    def test_a_gateway_failure_never_echoes_the_identity(self):
+        self.gateway_config()
+        failure = OSError("Tunnel connection failed: 502 Bad Gateway " + self.IDENTITY)
+        with self.env(), mock.patch("urllib.request.urlopen", side_effect=failure), \
+                mock.patch("ssl.create_default_context"):
+            code, out = self.run_main(["get", "courses/1"], stdout_is_tty=False)
+        self.assertEqual(code, 2)
+        self.assertIn("OSError", self.last_stderr)
+        self.assertNotIn(self.IDENTITY.split(":", 1)[1], self.last_stderr + out)
+
+    def test_an_edge_config_built_without_the_new_fields_still_sends(self):
+        """An importing edge builds its own config; gateway and review_dir are optional on it."""
+        cfg = argparse.Namespace(host=HOST, profile="level-1", out="json", log_path=self.log_path,
+                                 dry_run=False, all_pages=False, fields=None, yes=False,
+                                 confirmation=None, created_id=None, dry_run_request=None,
+                                 draft=False)
+        sent = []
+        with mock.patch("urllib.request.urlopen",
+                        side_effect=lambda request, timeout: sent.append(request) or
+                        FakeResponse(payload={"id": 1})):
+            guard.send_request(cfg, "GET", "courses/1")
+        self.assertEqual(sent[0].get_header("Authorization"), "Bearer " + TOKEN)
+
+    def test_a_401_names_the_gateway_not_set_token(self):
+        self.gateway_config()
+        refused = urllib.error.HTTPError("https://%s/api/v1/courses/1" % HOST, 401, "Unauthorized",
+                                         {}, io.BytesIO(b"{}"))
+        with self.env(), mock.patch("urllib.request.urlopen", side_effect=refused), \
+                mock.patch("ssl.create_default_context"):
+            code, _ = self.run_main(["get", "courses/1"], stdout_is_tty=False)
+        self.assertEqual(code, 2)
+        self.assertIn("gateway", self.last_stderr)
+        self.assertNotIn("--set-token", self.last_stderr)
 
 
 class TestAuditCorrelation(GuardTestCase):
@@ -2285,7 +2396,7 @@ class TestAttachmentDownload(GuardTestCase):
         self.assertEqual(captured["timeout"], guard.TIMEOUT)
 
     def test_download_uses_file_url_without_a_token(self):
-        cfg = type("Config", (), {"log_path": self.log_path, "review_dir": None, "gateway": None, "out": "json", "host": HOST,
+        cfg = type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
                             "dry_run": False, "dry_run_request": None})()
         file_url = "https://%s/files/9/download?verifier=not-for-output" % HOST
         with mock.patch.object(guard, "send_request", return_value={"data": {"url": file_url}}) as send, \
@@ -2302,7 +2413,7 @@ class TestAttachmentDownload(GuardTestCase):
         self.assertEqual((logged["file_id"], logged["ok"]), ("9", True))
 
     def download_cfg(self):
-        return type("Config", (), {"log_path": self.log_path, "review_dir": None, "gateway": None, "out": "json", "host": HOST,
+        return type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
                                    "dry_run": False, "dry_run_request": None})()
 
     def test_a_file_canvas_reports_over_the_limit_is_refused_before_any_download(self):
@@ -2355,7 +2466,7 @@ class TestAttachmentDownload(GuardTestCase):
         self.assertEqual([f for f in os.listdir(self.state_dir) if f.startswith("canvas-submission-")], [])
 
     def test_download_retries_one_transient_server_error_with_a_fresh_file_url(self):
-        cfg = type("Config", (), {"log_path": self.log_path, "review_dir": None, "gateway": None, "out": "json", "host": HOST,
+        cfg = type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
                             "dry_run": False, "dry_run_request": None})()
         file_url = "https://%s/files/9/download?verifier=not-for-output" % HOST
         transient = urllib.error.HTTPError(file_url, 500, "Server Error", {}, io.BytesIO(b""))
@@ -2374,7 +2485,7 @@ class TestAttachmentDownload(GuardTestCase):
         self.assertTrue(responses[-1]["ok"])
 
     def test_download_uses_submission_public_url_only_after_two_file_url_5xx_failures(self):
-        cfg = type("Config", (), {"log_path": self.log_path, "review_dir": None, "gateway": None, "out": "json", "host": HOST,
+        cfg = type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
                             "dry_run": False, "dry_run_request": None})()
         file_url = "https://%s/files/9/download?verifier=not-for-output" % HOST
         public_url = "https://cdn.example.edu/submission-file?signature=not-for-output"
@@ -2396,7 +2507,7 @@ class TestAttachmentDownload(GuardTestCase):
         self.assertEqual(logged[-1]["download_route"], "submission-public-url")
 
     def test_a_download_failure_names_the_reason_and_never_a_signed_url(self):
-        cfg = type("Config", (), {"log_path": self.log_path, "review_dir": None, "gateway": None, "out": "json", "host": HOST,
+        cfg = type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
                             "dry_run": False, "dry_run_request": None})()
         refusal = "Canvas did not return a usable HTTPS submission download URL"
         with mock.patch.object(guard, "send_request", side_effect=guard.GuardError(refusal)), \
@@ -2424,7 +2535,7 @@ class TestAttachmentDownload(GuardTestCase):
         self.assertIn("canvas-api-guard:", self.last_stderr)
 
     def test_every_download_attempt_closes_its_response(self):
-        cfg = type("Config", (), {"log_path": self.log_path, "review_dir": None, "gateway": None, "out": "json", "host": HOST,
+        cfg = type("Config", (), {"log_path": self.log_path, "out": "json", "host": HOST,
                             "dry_run": False, "dry_run_request": None})()
         file_url = "https://%s/files/9/download?verifier=not-for-output" % HOST
         closed = []
