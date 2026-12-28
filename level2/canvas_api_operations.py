@@ -19,6 +19,7 @@ import statistics
 import subprocess
 import sys
 import time
+import unicodedata
 import zoneinfo
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
@@ -2840,12 +2841,244 @@ def course_reschedule(args):
             "steps_total": len(document["steps"]), "course_check": check}
 
 
+# The named tasks: one reviewed definition becomes a literal list of requests, digested whole, so
+# the --yes run sends exactly what the dry run showed and API Only reads each write back.
+INSTRUCTIONS_MAX_CHARS = 1500      # what a person is shown before approving must be all of it
+CANVAS_ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+
+
+def definition_ids(definition, *names):
+    """The canonical form of each named id in a definition, in the order given. A missing or blank
+    id is named first; then each must be ASCII digits, >= 1, no leading zeros, so "5/sections/2"
+    or "../../7" can never change the path a write goes to."""
+    missing = [name for name in names if str(definition.get(name) if definition.get(name) is not None else "").strip() == ""]
+    if missing:
+        raise OperationError("missing: " + ", ".join(missing))
+    return [definition_id(definition[name], name) for name in names]
+
+
+def definition_id(value, name):
+    """One id inside a definition. isascii() first: str.isdigit() is true for "\u00b2" and "\u0663",
+    which int() then rejects or reads as another number. A JSON number works (5 is "5")."""
+    value = str(value).strip()
+    if not value.isascii() or not value.isdigit() or int(value) < 1:
+        raise OperationError("%s must be a positive Canvas numeric ID" % name)
+    return str(int(value))
+
+
+def refuse_invisible(value, label):
+    """Control and format characters (bidi overrides, zero-widths) are refused, not stripped: an
+    approval would show text without them, and the students would get text with them."""
+    for char in value:
+        if unicodedata.category(char) in ("Cc", "Cf") and char not in "\n\t":
+            raise OperationError("%s contains an invisible control or formatting character (U+%04X); "
+                                 "send plain text without it" % (label, ord(char)))
+
+
+def canvas_iso(value, label):
+    """A Canvas date: ISO 8601 with Z or an offset, a real time, a year from 2000 to 2100. Without
+    an offset the string names no instant (Canvas would pick the zone), and the read-back could not
+    prove it. Returned trimmed, sent exactly as given."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise OperationError("missing: %s" % label)
+    shape = ("%s must be YYYY-MM-DDTHH:MM:SS with Z or an offset like -04:00, e.g. "
+             "2026-10-30T23:59:00-04:00; got %r" % (label, value))
+    if not isinstance(value, str) or not CANVAS_ISO.fullmatch(value.strip()):
+        raise OperationError(shape)
+    raw = value.strip()
+    fraction = re.search(r"\.([0-9]+)", raw)
+    padded = raw.replace(fraction.group(0), "." + fraction.group(1).ljust(6, "0")) if fraction else raw
+    try:       # Python 3.9's fromisoformat reads only 3- or 6-digit fractions, hence the padding
+        moment = datetime.datetime.fromisoformat(padded.replace("Z", "+00:00"))
+    except ValueError:
+        raise OperationError(shape)
+    if int(raw[11:13]) > 23:    # newer Pythons read T24:00 as the next midnight, a day the person never wrote
+        raise OperationError(shape)
+    if not 2000 <= moment.year <= 2100:
+        raise OperationError("%s year %d is out of range" % (label, moment.year))
+    return raw
+
+
+def due_has_passed(value):
+    """True only if the value parses and is strictly before now. Blank or unparseable is False:
+    this gate refuses a publish, and a gate must not refuse on a value it failed to understand.
+    Instants are compared, never strings (a string compare put WRITE STATUS UNCERTAIN on a correct
+    date change); a date with no zone is read as UTC, as Canvas's are."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        moment = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)
+        return moment < utcnow()
+    except (ValueError, OverflowError):
+        return False
+
+
+def due_text(value):
+    """A due date for a refusal, with its year (a 2020 deadline must not read like this week); the
+    raw string when it cannot be shown."""
+    try:
+        return datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00")).astimezone().strftime(
+            "%a %-d %b %Y, %-I:%M %p")
+    except (ValueError, OverflowError, OSError):
+        return value
+
+
+def card_body(paragraphs):
+    """The lines a person reads: each paragraph's lines, with an empty line between paragraphs."""
+    lines = []
+    for index, paragraph in enumerate(paragraphs):
+        lines += ([""] if index else []) + paragraph
+    return lines
+
+
+def card_cost(lines):
+    """What the lines cost on an approval card: a backslash, a backtick or a character beyond U+FFFF
+    counts twice (the chat adapter escapes or splits them), and each line costs one more."""
+    return sum(2 if char in "\\`" or ord(char) > 0xFFFF else 1 for line in lines for char in line) + len(lines)
+
+
+def instruction_paragraphs(text, label="instructions", task="edit-assignment-instructions"):
+    """Plain text only, so what a person approves is what Canvas stores: a blank line starts a
+    paragraph and a single newline is a line break. Invisible characters are refused, and so is
+    text too long for the approver to read in full."""
+    if not isinstance(text, str) or not text.strip():
+        raise OperationError("%s must be non-empty plain text" % label)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ").strip()
+    refuse_invisible(normalized, label)
+    paragraphs = []
+    for block in re.split(r"\n[ ]*\n", normalized):
+        lines = [" ".join(line.split()) for line in block.split("\n")]
+        lines = [line for line in lines if line]
+        if lines:
+            paragraphs.append(lines)
+    cost = card_cost(card_body(paragraphs))
+    if cost > INSTRUCTIONS_MAX_CHARS:
+        raise OperationError("%s is too long for the approval card: %d characters where the limit is %d (a "
+                             "backslash or backtick counts twice), and the person must be able to read all "
+                             "of it before approving. Shorten it, or split it into a shorter text now and a "
+                             "second %s call later." % (label, cost, INSTRUCTIONS_MAX_CHARS, task))
+    return paragraphs
+
+
+def instructions_html(paragraphs):
+    """Only & < > are escaped, which is what Canvas's own HTML writes back, so the read-back
+    compares like with like."""
+    return "".join("<p>%s</p>" % "<br>".join(html.escape(line, quote=False) for line in lines)
+                   for lines in paragraphs)
+
+
+def task_plan(args, operation, requests, bound=None, context=None):
+    """The literal plan: the ordered requests (and only what `bound` names) are digested, so the
+    --yes run sends exactly what was approved; `context` is what a person needs to judge it and
+    is shown, never bound. Prints the plan; on --yes sends each request through API Only."""
+    digested = {"operation": operation, "requests": requests}
+    document = {"operation": operation, "phase": operation_phase(args), "requests": requests}
+    if bound is not None:
+        digested["bound"] = document["bound"] = bound
+    if context is not None:
+        document["context"] = context
+    document["plan_digest"] = plan_digest(digested)
+    bind(args, document["plan_digest"])
+    print(json.dumps(document, separators=(",", ":"), sort_keys=True))
+    phase = operation_phase(args)
+    evidence = []
+    for number, request in enumerate(requests):
+        try:
+            response = guard_write(request["method"], request["path"], request["body"], phase)
+        except OperationError as err:
+            # a dry run, or nothing sent yet, is a refusal; an unproved write was sent, as was any before it
+            sent = number + isinstance(err, GuardUncertain)
+            if phase == "dry-run" or not sent:
+                raise
+            raise GuardUncertain("WRITE STATUS UNCERTAIN: %d of %d requests were sent; inspect Canvas and "
+                                 "the audit log rather than running this again: %s" % (sent, len(requests), err))
+        if phase != "dry-run":
+            evidence.append({"method": request["method"], "path": request["path"],
+                             "verification": (response or {}).get("verification")})
+    if phase != "dry-run":
+        return {"operation": operation, "requests_sent": len(requests), "evidence": evidence}
+
+
+def submission_task(args, operation, body, effect):
+    """One PUT to a student's submission: excuse-absence and remove-late-penalty."""
+    definition = exact_object(definition_file(args.definition), (), ("assignment_id", "user_id"))
+    assignment_id, user_id = definition_ids(definition, "assignment_id", "user_id")
+    path = "courses/%s/assignments/%s/submissions/%s" % (args.course_id, assignment_id, user_id)
+    return task_plan(args, operation, [{"method": "put", "path": path, "body": {"submission": body}}],
+                     context={"effect": effect})
+
+
+def excuse_absence(args):
+    """Excuse one student from one assignment. No pre-read: the write's own read-back proves it."""
+    return submission_task(args, "excuse-absence", {"excuse": True},
+                           "an excused assignment is not counted in the grade")
+
+
+def remove_late_penalty(args):
+    """A late deduction is not part of the score: Canvas keeps the entered score, the penalty and
+    the result, and late_policy_status decides whether the policy applies. "none" restores the
+    entered score and leaves the submission graded and counted. It sets no score of its own, so it
+    cannot give a student marks they were not given."""
+    return submission_task(args, "remove-late-penalty", {"late_policy_status": "none"},
+                           "the submission stays graded and still counts toward the grade; no score is set")
+
+
+def change_dates(args):
+    """Set one or more of an assignment's due, unlock and lock dates. A date cannot be cleared
+    here, and a blank one is ignored; each must name an instant, so the read-back can prove it."""
+    definition = exact_object(definition_file(args.definition), (),
+                              ("assignment_id", "due_at", "unlock_at", "lock_at"))
+    assignment_id, = definition_ids(definition, "assignment_id")
+    dates = {key: canvas_iso(definition[key], key) for key in ("due_at", "unlock_at", "lock_at")
+             if definition.get(key) is not None and str(definition[key]).strip()}
+    if not dates:
+        raise OperationError("give at least one of due_at, unlock_at, lock_at")
+    path = "courses/%s/assignments/%s" % (args.course_id, assignment_id)
+    return task_plan(args, "change-dates", [{"method": "put", "path": path, "body": {"assignment": dates}}],
+                     context={"effect": "nothing else about the assignment changes; a date cannot be cleared"})
+
+
+def set_published(args):
+    """`published` must be a real boolean: a toggle that infers its direction from a missing or
+    stringy value eventually publishes something nobody asked for, and students see it at once.
+    Publishing something already past due is refused, on both passes, so a plan approved before
+    midnight refuses after it. Unpublishing reads nothing."""
+    definition = exact_object(definition_file(args.definition), (), ("assignment_id", "published"))
+    assignment_id, = definition_ids(definition, "assignment_id")
+    published = definition.get("published")
+    if not isinstance(published, bool):
+        raise OperationError("published must be true or false")
+    path = "courses/%s/assignments/%s" % (args.course_id, assignment_id)
+    context = {"note": "Canvas refuses to unpublish an assignment with submissions (an HTTP 400 from API Only, exit 2)"}
+    if published:
+        try:
+            current = guard_get(path).get("object")
+        except OperationError:
+            raise OperationError("could not read the assignment, so its due date is not proved current - try again")
+        # published is a boolean on every real assignment; anything else is not the object this gate
+        # checks, and its null due_at must not read as "no due date, go ahead". isinstance, not
+        # `in (True, False)`: 1 == True would wave an integer through.
+        if not isinstance(current, dict) or not isinstance(current.get("published"), bool):
+            raise OperationError("the response for this assignment was not an assignment (no published "
+                                 "state), so its due date is not proved current")
+        if due_has_passed(current.get("due_at")):
+            raise OperationError("won't publish: the due date (%s) has already passed - change the date first"
+                                 % (due_text(current["due_at"]) or current["due_at"]))
+        context.update(name=current.get("name"), due_at=current.get("due_at"), published=current["published"])
+    return task_plan(args, "set-published", [{"method": "put", "path": path,
+                                              "body": {"assignment": {"published": published}}}], context=context)
+
+
 OPERATIONS = {"run-plan": run_plan, "create-rubric": create_rubric, "grade-with-rubric": grade_with_rubric, "grade-batch": grade_batch,
               "prepare-submission-review": prepare_submission_review,
               "download-assignment-submissions": download_assignment_submissions,
               "student-attention": student_attention, "class-outlook": class_outlook,
               "course-check": course_check, "course-copy": course_copy, "course-reschedule": course_reschedule,
-              "regrade-quiz-question": regrade_quiz_question, "appointment-group": appointment_group}
+              "regrade-quiz-question": regrade_quiz_question, "appointment-group": appointment_group,
+              "excuse-absence": excuse_absence, "remove-late-penalty": remove_late_penalty,
+              "change-dates": change_dates, "set-published": set_published}
 
 
 def parser():
@@ -2901,6 +3134,8 @@ def parser():
     subs.add_parser("run-plan", parents=[write])
     subs.add_parser("regrade-quiz-question", parents=[write])
     subs.add_parser("appointment-group", parents=[write])
+    for task in ("excuse-absence", "remove-late-penalty", "change-dates", "set-published"):
+        subs.add_parser(task, parents=[write])
     return result
 
 

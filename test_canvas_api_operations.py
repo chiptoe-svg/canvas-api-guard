@@ -100,7 +100,7 @@ class TestLevel2Operations(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("must be a positive Canvas numeric ID", err.getvalue())
                 checked += 1
-        self.assertEqual(checked, 19)
+        self.assertEqual(checked, 23)
 
     def test_rubric_definition_is_converted_to_the_canvas_indexed_shape(self):
         body = operations.rubric_body({"title": "Lab rubric", "criteria": [{
@@ -342,9 +342,10 @@ class TestLevel2Operations(unittest.TestCase):
 
     def test_only_the_known_operations_remain(self):
         self.assertEqual(sorted(operations.OPERATIONS), [
-            "appointment-group", "class-outlook", "course-check", "course-copy", "course-reschedule", "create-rubric",
-            "download-assignment-submissions", "grade-batch", "grade-with-rubric",
-            "prepare-submission-review", "regrade-quiz-question", "run-plan", "student-attention"])
+            "appointment-group", "change-dates", "class-outlook", "course-check", "course-copy", "course-reschedule",
+            "create-rubric", "download-assignment-submissions", "excuse-absence", "grade-batch", "grade-with-rubric",
+            "prepare-submission-review", "regrade-quiz-question", "remove-late-penalty", "run-plan", "set-published",
+            "student-attention"])
         with open(SOURCE) as handle:
             source = handle.read()
         for gone in ("def attach_rubric", "def current_courses", "def roster_count", "def find_student",
@@ -5388,3 +5389,402 @@ class TestRunPlanThroughTheRealGuard(GuardTestCase):
         self.assertEqual((done, captured), ([1, 2], {"quiz": 5501}))
         self.assertEqual(urlopen.call_args_list[2][0][0].full_url,
                          "https://" + HOST + "/api/v1/courses/12/quizzes/5501")
+
+
+class TaskFixtures(object):
+    """Run a named task the way a person does: a dry run prints the plan and its digest, and the
+    --yes run names that digest. Nothing here reaches Canvas; the guard calls are mocks."""
+    COURSE = "12"
+
+    def args(self, yes=False, expect=None):
+        args = Args()
+        args.definition, args.dry_run, args.yes, args.expect_plan = "unused", not yes, yes, expect
+        return args
+
+    def go(self, operation, definition, yes=False, expect=None, get=None, write=None):
+        """Returns (result, printed plan or None, writes, reads)."""
+        with mock.patch.object(operations, "definition_file", return_value=definition), \
+                mock.patch.object(operations, "guard_get", side_effect=get or (lambda path: {"object": {}})) as reads, \
+                mock.patch.object(operations, "guard_write",
+                                  side_effect=write or (lambda *a, **k: {"verification": "passed"} if a[3] == "yes" else None)) as writes, \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            try:
+                result = operations.OPERATIONS[operation](self.args(yes, expect))
+            finally:
+                lines = out.getvalue().splitlines()
+        return result, (json.loads(lines[0]) if lines else None), writes, reads
+
+    def approved(self, operation, definition, **kwargs):
+        plan = self.go(operation, definition, **kwargs)[1]
+        return plan["plan_digest"]
+
+    def refused(self, operation, definition, message, **kwargs):
+        with self.assertRaises(operations.OperationError) as caught:
+            self.go(operation, definition, **kwargs)
+        self.assertIn(message, str(caught.exception))
+        return caught.exception
+
+
+class TestTaskHelpers(unittest.TestCase):
+    def test_definition_ids_are_ascii_positive_and_canonical(self):
+        self.assertEqual([operations.definition_id(v, "x") for v in ("5", "0001", 5, " 7 ")],
+                         ["5", "1", "5", "7"])
+        for bad in ("5/sections/2/foo", "5?x=1", "../../7", "-5", "0", "\u00b2", "+5", "00", "", None,
+                    True, 5.0, "\u0663"):
+            with self.subTest(bad=bad), self.assertRaises(operations.OperationError) as caught:
+                operations.definition_id(bad, "user_id")
+            self.assertEqual(str(caught.exception), "user_id must be a positive Canvas numeric ID")
+
+    def test_invisible_characters_are_refused_but_newline_and_tab_are_not(self):
+        operations.refuse_invisible("a\nb\tc", "title")
+        for bad, code in (("a\u200bb", "U+200B"), ("a\u202eb", "U+202E"), ("a\x07b", "U+0007")):
+            with self.subTest(code=code), self.assertRaises(operations.OperationError) as caught:
+                operations.refuse_invisible(bad, "title")
+            self.assertEqual(str(caught.exception), "title contains an invisible control or formatting "
+                             "character (%s); send plain text without it" % code)
+
+    def test_canvas_iso_takes_an_instant_and_names_the_field_in_its_refusals(self):
+        for good in ("2026-10-30T23:59:00-04:00", "2026-10-30T23:59:00Z", "2026-10-30T23:59:00.5-04:00",
+                     "  2026-10-30T23:59:00+05:30  "):
+            self.assertEqual(operations.canvas_iso(good, "lock_at"), good.strip())
+        for bad in ("2026-10-30", "2026-10-30T23:59", "2026-10-30T23:59:00", "2026-10-30 23:59:00Z",
+                    "2026-13-30T23:59:00Z", "2026-10-30T24:00:00Z", "2026-10-30T23:59:00+99:99", 5,
+                    "\u0662026-10-30T23:59:00Z"):
+            with self.subTest(bad=bad), self.assertRaises(operations.OperationError) as caught:
+                operations.canvas_iso(bad, "lock_at")
+            self.assertIn("lock_at must be YYYY-MM-DDTHH:MM:SS with Z or an offset like -04:00", str(caught.exception))
+        for blank in (None, "", "   "):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.canvas_iso(blank, "lock_at")
+            self.assertEqual(str(caught.exception), "missing: lock_at")
+        for year in ("1066", "2101"):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.canvas_iso(year + "-10-30T23:59:00Z", "lock_at")
+            self.assertEqual(str(caught.exception), "lock_at year %s is out of range" % year)
+
+    def test_due_has_passed_compares_instants_and_is_false_for_what_it_cannot_read(self):
+        now = datetime.datetime(2026, 10, 30, 12, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(operations, "utcnow", return_value=now):
+            # the same instant written in two zones: 11:59 UTC-4 is 15:59 UTC, still ahead of 12:00 UTC
+            self.assertFalse(operations.due_has_passed("2026-10-30T11:59:00-04:00"))
+            self.assertTrue(operations.due_has_passed("2026-10-30T07:59:00-04:00"))
+            self.assertTrue(operations.due_has_passed("2026-10-30T11:59:59Z"))
+            self.assertTrue(operations.due_has_passed("2026-10-30T11:59:59"))        # no zone: Canvas's is UTC
+            for unread in (None, "", "   ", "soon", 5, "2026-13-45T00:00:00Z"):
+                self.assertFalse(operations.due_has_passed(unread), unread)
+            self.assertTrue(operations.due_has_passed("0001-01-01T00:00:00+05:00"))   # no OverflowError
+            self.assertFalse(operations.due_has_passed("9999-12-31T23:59:59-05:00"))
+
+    def test_instructions_are_escaped_plain_text_in_paragraphs(self):
+        paragraphs = operations.instruction_paragraphs("Print at 11x17\r\nUse <b>CMYK</b> &  bleed\n \n\n  Done\t.")
+        self.assertEqual(paragraphs, [["Print at 11x17", "Use <b>CMYK</b> & bleed"], ["Done ."]])
+        self.assertEqual(operations.instructions_html(paragraphs),
+                         "<p>Print at 11x17<br>Use &lt;b&gt;CMYK&lt;/b&gt; &amp; bleed</p><p>Done .</p>")
+
+    def test_instruction_refusals_name_the_text_and_the_task(self):
+        for bad in (None, "", "  \n ", 5):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.instruction_paragraphs(bad, "message", "post-announcement")
+            self.assertEqual(str(caught.exception), "message must be non-empty plain text")
+        with self.assertRaises(operations.OperationError) as caught:
+            operations.instruction_paragraphs("ok\u200bno")
+        self.assertIn("instructions contains an invisible control or formatting character (U+200B)",
+                      str(caught.exception))
+        with self.assertRaises(operations.OperationError) as caught:
+            operations.instruction_paragraphs("x" * 1501, "description", "edit-calendar-event")
+        self.assertEqual(str(caught.exception),
+                         "description is too long for the approval card: 1502 characters where the limit is 1500 "
+                         "(a backslash or backtick counts twice), and the person must be able to read all of it "
+                         "before approving. Shorten it, or split it into a shorter text now and a second "
+                         "edit-calendar-event call later.")
+        operations.instruction_paragraphs("x" * 1499)                     # 1499 + 1 line = exactly 1500
+
+    def test_card_cost_counts_backslash_backtick_and_astral_twice_and_each_line_once(self):
+        self.assertEqual(operations.card_cost(["ab", "c"]), 3 + 2)
+        self.assertEqual(operations.card_cost(["\\`\U0001F600"]), 6 + 1)
+        self.assertEqual(operations.card_body([["a", "b"], ["c"]]), ["a", "b", "", "c"])
+
+
+class TestTaskPlan(TaskFixtures, unittest.TestCase):
+    REQUESTS = [{"method": "put", "path": "courses/12/assignments/5", "body": {"assignment": {"a": 1}}},
+                {"method": "delete", "path": "courses/12/assignments/6", "body": None}]
+
+    def plan(self, args, requests=None, **kwargs):
+        with mock.patch.object(operations, "guard_write",
+                               return_value={"verification": "passed"} if args.yes else None) as write, \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            result = operations.task_plan(args, "demo", requests or self.REQUESTS, **kwargs)
+        return result, (json.loads(out.getvalue()) if out.getvalue() else None), write
+
+    def test_a_dry_run_prints_the_plan_and_sends_each_request_to_the_guard_as_a_dry_run(self):
+        result, plan, write = self.plan(self.args())
+        self.assertIsNone(result)
+        self.assertEqual(plan["operation"], "demo")
+        self.assertEqual(plan["phase"], "dry-run")
+        self.assertEqual(plan["requests"], self.REQUESTS)
+        self.assertNotIn("bound", plan)
+        self.assertNotIn("context", plan)
+        self.assertEqual([c[0] for c in write.call_args_list],
+                         [("put", "courses/12/assignments/5", {"assignment": {"a": 1}}, "dry-run"),
+                          ("delete", "courses/12/assignments/6", None, "dry-run")])
+
+    def test_the_digest_is_the_operation_and_requests_plus_bound_and_never_context_or_phase(self):
+        _, plan, _ = self.plan(self.args(), context={"name": "Essay"}, bound={"due": "x"})
+        self.assertEqual(plan["context"], {"name": "Essay"})
+        self.assertEqual(plan["bound"], {"due": "x"})
+        self.assertEqual(plan["plan_digest"], operations.plan_digest(
+            {"operation": "demo", "requests": self.REQUESTS, "bound": {"due": "x"}}))
+        plain = self.plan(self.args())[1]["plan_digest"]
+        self.assertEqual(plain, operations.plan_digest({"operation": "demo", "requests": self.REQUESTS}))
+        self.assertEqual(self.plan(self.args(), context={"name": "Other"})[1]["plan_digest"], plain)
+        self.assertNotEqual(self.plan(self.args(), bound={"due": "y"})[1]["plan_digest"], plain)
+        self.assertNotEqual(self.plan(self.args(), requests=self.REQUESTS[:1])[1]["plan_digest"], plain)
+        self.assertEqual(self.plan(self.args(yes=True, expect=plain))[1]["plan_digest"], plain)   # phase is not in it
+
+    def test_yes_sends_exactly_the_approved_requests_in_order_and_returns_the_evidence(self):
+        digest = self.plan(self.args())[1]["plan_digest"]
+        result, _, write = self.plan(self.args(yes=True, expect=digest))
+        self.assertEqual([c[0][:2] + (c[0][3],) for c in write.call_args_list],
+                         [("put", "courses/12/assignments/5", "yes"), ("delete", "courses/12/assignments/6", "yes")])
+        self.assertEqual(result["requests_sent"], 2)
+        self.assertEqual(result["operation"], "demo")
+        self.assertEqual([e["verification"] for e in result["evidence"]], ["passed", "passed"])
+
+    def test_yes_with_another_digest_or_none_sends_nothing(self):
+        for expect, message in (("0" * 64, "this is not the plan that was approved"), (None, "--yes is refused without it")):
+            with self.subTest(expect=expect), mock.patch.object(operations, "guard_write") as write, \
+                    mock.patch("sys.stdout", io.StringIO()), self.assertRaises(operations.OperationError) as caught:
+                operations.task_plan(self.args(yes=True, expect=expect), "demo", self.REQUESTS)
+            self.assertIn(message, str(caught.exception))
+            write.assert_not_called()
+
+    def test_a_refusal_before_the_first_send_is_exit_2_and_after_it_is_uncertain_with_a_count(self):
+        digest = self.plan(self.args())[1]["plan_digest"]
+        args = self.args(yes=True, expect=digest)
+        with mock.patch.object(operations, "guard_write", side_effect=operations.OperationError("HTTP 400")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(operations.OperationError) as first:
+                operations.task_plan(args, "demo", self.REQUESTS)
+        self.assertNotIsInstance(first.exception, operations.GuardUncertain)
+        for second_failure in (operations.OperationError("HTTP 400"), operations.GuardUncertain("not proved")):
+            with mock.patch.object(operations, "guard_write",
+                                   side_effect=[{"verification": "passed"}, second_failure]) as write, \
+                    mock.patch("sys.stdout", io.StringIO()), self.assertRaises(operations.GuardUncertain) as caught:
+                operations.task_plan(args, "demo", self.REQUESTS)
+            self.assertEqual(write.call_count, 2)
+            self.assertIn("2 of 2 requests were sent" if isinstance(second_failure, operations.GuardUncertain)
+                          else "1 of 2 requests were sent", str(caught.exception))
+        with mock.patch.object(operations, "guard_write", side_effect=operations.GuardUncertain("not proved")), \
+                mock.patch("sys.stdout", io.StringIO()), self.assertRaises(operations.GuardUncertain) as caught:
+            operations.task_plan(args, "demo", self.REQUESTS)
+        self.assertIn("1 of 2 requests were sent", str(caught.exception))
+
+    def test_a_delete_goes_to_the_guard_with_a_null_body(self):
+        with mock.patch.object(operations.subprocess, "run", return_value=mock.Mock(
+                returncode=0, stdout='{"verification": "not-run"}\n', stderr="")) as run, \
+                mock.patch("sys.stdout", io.StringIO()):
+            operations.task_plan(self.args(), "demo", self.REQUESTS[1:])
+        self.assertEqual(run.call_args[0][0][:5], [operations.GUARD, "delete", "courses/12/assignments/6", "-d", "null"])
+
+
+class TestSubmissionAndAssignmentTasks(TaskFixtures, unittest.TestCase):
+    PUBLISHED_AT = "courses/12/assignments/5"
+    SMUGGLED = ("5/sections/2/foo", "5?x=1", "../../7", "-5", "0", "\u00b2", "+5", "00")
+
+    def only_request(self, plan):
+        self.assertEqual(len(plan["requests"]), 1)
+        return plan["requests"][0]
+
+    def test_excuse_absence_puts_the_excuse_on_the_submission_and_reads_nothing(self):
+        result, plan, writes, reads = self.go("excuse-absence", {"assignment_id": "0005", "user_id": 34})
+        self.assertEqual(self.only_request(plan), {"method": "put", "path": "courses/12/assignments/5/submissions/34",
+                                                   "body": {"submission": {"excuse": True}}})
+        self.assertEqual(writes.call_args[0], ("put", "courses/12/assignments/5/submissions/34",
+                                               {"submission": {"excuse": True}}, "dry-run"))
+        reads.assert_not_called()
+
+    def test_remove_late_penalty_clears_the_status_and_sets_no_score(self):
+        _, plan, _, reads = self.go("remove-late-penalty", {"assignment_id": "5", "user_id": "34"})
+        self.assertEqual(self.only_request(plan), {"method": "put", "path": "courses/12/assignments/5/submissions/34",
+                                                   "body": {"submission": {"late_policy_status": "none"}}})
+        reads.assert_not_called()
+
+    def test_both_submission_tasks_refuse_ids_that_would_change_the_path(self):
+        for operation in ("excuse-absence", "remove-late-penalty"):
+            for field in ("assignment_id", "user_id"):
+                for bad in self.SMUGGLED:
+                    with self.subTest(operation=operation, field=field, bad=bad):
+                        definition = {"assignment_id": "5", "user_id": "34", field: bad}
+                        self.refused(operation, definition, "%s must be a positive Canvas numeric ID" % field)
+
+    def test_definitions_are_exact(self):
+        self.refused("excuse-absence", {"assignment_id": "5"}, "missing: user_id")
+        self.refused("remove-late-penalty", {"assignment_id": "5", "user_id": "3", "score": 9},
+                     "unsupported field(s): score")
+        self.refused("change-dates", {"due_at": "2026-10-30T23:59:00Z"}, "missing: assignment_id")
+        self.refused("set-published", {"assignment_id": "5", "published": True, "name": "x"}, "unsupported field(s): name")
+
+    def test_a_missing_or_blank_id_is_named_in_schema_order(self):
+        for operation, ids in (("excuse-absence", ("assignment_id", "user_id")),
+                               ("remove-late-penalty", ("assignment_id", "user_id")),
+                               ("change-dates", ("assignment_id",)), ("set-published", ("assignment_id",))):
+            for given in ({}, {n: "" for n in ids}, {n: None for n in ids}, {n: "  " for n in ids}):
+                with self.subTest(operation=operation, given=given):
+                    definition = dict(given, published=False, due_at="2026-10-30T23:59:00Z")
+                    if operation != "change-dates":
+                        del definition["due_at"]
+                    if operation != "set-published":
+                        del definition["published"]
+                    self.refused(operation, definition, "missing: " + ", ".join(ids))
+        self.refused("excuse-absence", {"user_id": "3", "assignment_id": ""}, "missing: assignment_id")
+
+    def test_yes_with_a_malformed_or_foreign_expect_plan_sends_nothing(self):
+        definition = {"assignment_id": "5", "user_id": "34"}
+        foreign = self.approved("remove-late-penalty", definition)
+        for expect in ("not-a-digest", "0" * 64, foreign, "", None):
+            with self.subTest(expect=expect), mock.patch.object(operations, "guard_write") as write:
+                with self.assertRaises(operations.OperationError):
+                    self.go("excuse-absence", definition, yes=True, expect=expect)
+            write.assert_not_called()
+
+    def test_a_dry_run_writes_nothing_but_the_guard_sees_every_request_as_a_dry_run(self):
+        for operation, definition in (("excuse-absence", {"assignment_id": "5", "user_id": "3"}),
+                                      ("change-dates", {"assignment_id": "5", "due_at": "2026-10-30T23:59:00Z"})):
+            with self.subTest(operation=operation):
+                _, plan, writes, _ = self.go(operation, definition)
+                self.assertEqual([c[0][3] for c in writes.call_args_list], ["dry-run"])
+                self.assertEqual(plan["phase"], "dry-run")
+
+    def test_yes_with_the_digest_sends_exactly_the_request_and_another_digest_sends_nothing(self):
+        definition = {"assignment_id": "5", "user_id": "34"}
+        digest = self.approved("excuse-absence", definition)
+        result, _, writes, _ = self.go("excuse-absence", definition, yes=True, expect=digest)
+        self.assertEqual(writes.call_args_list[0][0], ("put", "courses/12/assignments/5/submissions/34",
+                                                       {"submission": {"excuse": True}}, "yes"))
+        self.assertEqual((result["operation"], result["requests_sent"]), ("excuse-absence", 1))
+        other = dict(definition, user_id="35")
+        with self.assertRaises(operations.OperationError) as caught:
+            self.go("excuse-absence", other, yes=True, expect=digest)
+        self.assertIn("this is not the plan that was approved", str(caught.exception))
+
+    def test_change_dates_sends_only_the_dates_given_exactly_as_given_after_trimming(self):
+        _, plan, _, reads = self.go("change-dates", {
+            "assignment_id": "5", "due_at": " 2026-10-30T23:59:00-04:00 ", "lock_at": "2026-11-02T00:00:00Z",
+            "unlock_at": None})
+        self.assertEqual(self.only_request(plan), {"method": "put", "path": self.PUBLISHED_AT, "body": {"assignment": {
+            "due_at": "2026-10-30T23:59:00-04:00", "lock_at": "2026-11-02T00:00:00Z"}}})
+        reads.assert_not_called()
+        _, plan, _, _ = self.go("change-dates", {"assignment_id": "5", "unlock_at": "2026-10-01T08:00:00Z"})
+        self.assertEqual(self.only_request(plan)["body"], {"assignment": {"unlock_at": "2026-10-01T08:00:00Z"}})
+
+    def test_change_dates_needs_one_date_and_a_blank_date_does_not_count(self):
+        for definition in ({"assignment_id": "5"}, {"assignment_id": "5", "due_at": "", "lock_at": "  ", "unlock_at": None}):
+            self.refused("change-dates", definition, "give at least one of due_at, unlock_at, lock_at")
+
+    def test_change_dates_refuses_a_date_that_names_no_instant(self):
+        for field in ("due_at", "unlock_at", "lock_at"):
+            for bad in ("2026-10-30", "2026-10-30T23:59:00", "next friday", 5, "1999-12-31T23:59:00Z"):
+                with self.subTest(field=field, bad=bad):
+                    definition = {"assignment_id": "5", "due_at": "2026-10-30T23:59:00Z"}
+                    definition[field] = bad
+                    self.refused("change-dates", definition, field)
+
+    def test_change_dates_refuses_an_assignment_id_that_would_change_the_path(self):
+        for bad in self.SMUGGLED:
+            self.refused("change-dates", {"assignment_id": bad, "due_at": "2026-10-30T23:59:00Z"},
+                         "assignment_id must be a positive Canvas numeric ID")
+
+    def assignment(self, **fields):
+        return lambda path: {"object": dict({"id": 5, "name": "Essay", "due_at": "2099-01-01T00:00:00Z",
+                                             "published": False}, **fields)}
+
+    def test_publishing_reads_the_assignment_and_puts_only_the_published_field(self):
+        _, plan, _, reads = self.go("set-published", {"assignment_id": "5", "published": True},
+                                     get=self.assignment())
+        self.assertEqual(self.only_request(plan), {"method": "put", "path": self.PUBLISHED_AT,
+                                                   "body": {"assignment": {"published": True}}})
+        self.assertEqual(reads.call_args_list[0][0], (self.PUBLISHED_AT,))
+        self.assertEqual(plan["context"]["name"], "Essay")
+        self.assertEqual(plan["context"]["due_at"], "2099-01-01T00:00:00Z")
+        self.assertIs(plan["context"]["published"], False)
+        self.assertIn("submissions", plan["context"]["note"])
+
+    def test_unpublishing_reads_nothing_and_says_canvas_may_refuse(self):
+        _, plan, _, reads = self.go("set-published", {"assignment_id": "5", "published": False})
+        self.assertEqual(self.only_request(plan)["body"], {"assignment": {"published": False}})
+        reads.assert_not_called()
+        self.assertIn("refuses to unpublish an assignment with submissions", plan["context"]["note"])
+
+    def test_published_must_be_a_real_boolean(self):
+        for bad in ("true", "false", 1, 0, None, [], {}):
+            with self.subTest(bad=bad):
+                self.refused("set-published", {"assignment_id": "5", "published": bad}, "published must be true or false")
+
+    def test_set_published_checks_the_ids_before_the_boolean_and_before_any_read(self):
+        with mock.patch.object(operations, "guard_get") as get:
+            with self.assertRaises(operations.OperationError) as caught:
+                self.go("set-published", {"assignment_id": "5/x", "published": "yes"})
+        self.assertIn("assignment_id must be a positive Canvas numeric ID", str(caught.exception))
+        get.assert_not_called()
+        for bad in self.SMUGGLED:
+            self.refused("set-published", {"assignment_id": bad, "published": False},
+                         "assignment_id must be a positive Canvas numeric ID")
+
+    def test_publishing_something_already_past_due_is_refused_before_any_write(self):
+        with mock.patch.object(operations, "utcnow", return_value=datetime.datetime(2026, 10, 30, 12, tzinfo=datetime.timezone.utc)):
+            error = self.refused("set-published", {"assignment_id": "5", "published": True},
+                                 "won't publish: the due date (", get=self.assignment(due_at="2020-01-15T12:00:00Z"))
+        self.assertIn("Jan 2020", str(error))
+        self.assertIn(") has already passed - change the date first", str(error))
+        with mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError):
+                self.go("set-published", {"assignment_id": "5", "published": True}, get=self.assignment(due_at="2020-01-15T12:00:00Z"))
+        write.assert_not_called()
+
+    def test_the_past_due_gate_compares_instants_not_strings(self):
+        # Canvas answers in UTC: the string "2026-10-31T01:00:00Z" sorts after "2026-10-30T23:59:00-04:00",
+        # but it is 21:00 UTC-4 on the 30th, ahead of an 22:00 UTC "now", so the gate must see the instant
+        now = datetime.datetime(2026, 10, 31, 0, 0, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(operations, "utcnow", return_value=now):
+            self.go("set-published", {"assignment_id": "5", "published": True},
+                     get=self.assignment(due_at="2026-10-31T00:30:00Z"))
+            self.refused("set-published", {"assignment_id": "5", "published": True}, "already passed",
+                         get=self.assignment(due_at="2026-10-30T23:30:00Z"))
+
+    def test_no_due_date_and_an_unreadable_one_do_not_refuse_a_publish(self):
+        for due in (None, "", "   ", "soon", "2026-13-45T00:00:00Z"):
+            with self.subTest(due=due):
+                self.go("set-published", {"assignment_id": "5", "published": True}, get=self.assignment(due_at=due))
+
+    def test_an_unreadable_assignment_or_one_that_is_not_an_assignment_is_not_proved_current(self):
+        def unreadable(path):
+            raise operations.OperationError("API Only guard failed: HTTP 500")
+        self.refused("set-published", {"assignment_id": "5", "published": True},
+                     "could not read the assignment, so its due date is not proved current - try again", get=unreadable)
+        for body in ({}, {"published": None, "due_at": None}, {"published": "true"}, {"published": 1}, None, []):
+            with self.subTest(body=body):
+                self.refused("set-published", {"assignment_id": "5", "published": True},
+                             "the response for this assignment was not an assignment (no published state), "
+                             "so its due date is not proved current", get=lambda path, body=body: {"object": body})
+
+    def test_an_out_of_range_due_date_still_refuses_or_passes_cleanly(self):
+        self.refused("set-published", {"assignment_id": "5", "published": True}, "already passed",
+                     get=self.assignment(due_at="0001-01-01T00:00:00+05:00"))
+        self.go("set-published", {"assignment_id": "5", "published": True}, get=self.assignment(due_at="9999-12-31T23:59:59-05:00"))
+
+    def test_an_already_published_assignment_is_not_refused(self):
+        _, plan, _, _ = self.go("set-published", {"assignment_id": "5", "published": True},
+                                 get=self.assignment(published=True))
+        self.assertIs(plan["context"]["published"], True)
+
+    def test_yes_reruns_the_publish_gate_so_a_deadline_that_passed_since_the_dry_run_refuses(self):
+        definition = {"assignment_id": "5", "published": True}
+        before = datetime.datetime(2026, 10, 30, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(operations, "utcnow", return_value=before):
+            digest = self.approved("set-published", definition, get=self.assignment(due_at="2026-10-30T23:59:00Z"))
+        now = datetime.datetime(2026, 10, 31, tzinfo=datetime.timezone.utc)
+        with mock.patch.object(operations, "utcnow", return_value=now), mock.patch.object(operations, "guard_write") as write:
+            with self.assertRaises(operations.OperationError) as caught:
+                self.go("set-published", definition, yes=True, expect=digest, get=self.assignment(due_at="2026-10-30T23:59:00Z"))
+        self.assertIn("already passed", str(caught.exception))
+        write.assert_not_called()

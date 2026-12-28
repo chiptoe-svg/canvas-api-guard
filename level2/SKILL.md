@@ -45,7 +45,7 @@ browser automation, Python HTTP code, or a source-tree copy.
 
 Sections: **Reads** (class-outlook, course-check, student-attention) · **Reading student work**
 (prepare-submission-review, download-assignment-submissions) · **Writes** (run-plan, create-rubric,
-grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group) ·
+grade-with-rubric, grade-batch, regrade-quiz-question, course-copy, course-reschedule, appointment-group, excuse-absence, remove-late-penalty, change-dates, set-published) ·
 **Not here** (plain guard calls).
 
 ## Reads
@@ -152,6 +152,10 @@ otherwise render each page with `pdftoppm -png -scale-to 2048`. Go larger only i
 /usr/local/libexec/canvas_api_operations.py course-copy --course-id 124 --definition copy.json --dry-run
 /usr/local/libexec/canvas_api_operations.py course-reschedule --course-id 124 --definition schedule.json --dry-run
 /usr/local/libexec/canvas_api_operations.py appointment-group --course-id 123 --definition group.json --dry-run
+/usr/local/libexec/canvas_api_operations.py excuse-absence --course-id 123 --definition task.json --dry-run
+/usr/local/libexec/canvas_api_operations.py remove-late-penalty --course-id 123 --definition task.json --dry-run
+/usr/local/libexec/canvas_api_operations.py change-dates --course-id 123 --definition task.json --dry-run
+/usr/local/libexec/canvas_api_operations.py set-published --course-id 123 --definition task.json --dry-run
 /usr/local/libexec/canvas_api_operations.py regrade-quiz-question --course-id 123 --definition regrade.json --expect-plan DIGEST --yes
 ```
 
@@ -255,6 +259,10 @@ nothing: fix the request and propose a new dry run.
   `--term-start` and `--term-end`. A course with course pacing is refused. At most 200 objects a run; split by holidays. After `--yes` read
   `course_check` ("check not run" is not a failed reschedule). Exit 3 means some PUTs were sent:
   read the objects back and ask; never run it again.
+- `excuse-absence`, `remove-late-penalty`, `change-dates`, `set-published` each make one reviewed
+  write to one assignment (`{"assignment_id", "user_id"}`, `{"assignment_id", "due_at", ...}` with
+  dates that carry Z or an offset, `{"assignment_id", "published": true}`); the dry run prints the
+  requests and `plan_digest`. `set-published` refuses to publish a past-due assignment.
 - `appointment-group` creates, duplicates or edits a Scheduler group (office hours, presentation
   slots) on ONE course's calendar. **Ask the instructor every time, and never fill in a default:
   which course and who can sign up (everyone in it, named sections, or a group set, where groups

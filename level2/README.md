@@ -30,6 +30,10 @@ those, with the Canvas documentation, and does them as well.
 | `course-reschedule` | moves dates for holidays and a new class meeting time: reads every assignment, quiz, ungraded discussion and module, leaves past dates alone, moves each item whole or not at all, lists what it will not touch and who Canvas will email, then one PUT per object bound to the dry run and a `course-check` |
 | `regrade-quiz-question` | rewrites a classic quiz question's answer key and rescores every completed attempt of that question: one write for the key, then one audited, individually read-back write per attempt, with the attempt's score read at ?attempt=N because the assignment submission's history lags it; the digest also covers the answer key as written |
 | `appointment-group` | creates, duplicates or edits a Scheduler group of one course: expands blocks of time into slots in the instructor's zone, refuses overlaps, past slots and daylight-saving guesses, shows who can sign up, the limits in words and who is notified, and proves the slots, the limits and the publish with its own read after the writes, because the guard's read-back cannot see them |
+| `excuse-absence` | one PUT excusing a student from an assignment, shown in a dry run and read back by the guard |
+| `remove-late-penalty` | one PUT setting a submission's late_policy_status to none; sets no score |
+| `change-dates` | one PUT of the due, unlock and lock dates given, each an instant with Z or an offset |
+| `set-published` | one PUT of an assignment's published state; publishing reads the assignment first and refuses a past due date |
 
 The read operations are open; the two download operations and every write require the same Codex
 prompt, dry-run, explicit approval, and API Only read-back evidence. Every write that takes a

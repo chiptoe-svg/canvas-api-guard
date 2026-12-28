@@ -22,7 +22,8 @@ OPERATION_READS = ["student-attention", "class-outlook", "course-check"]
 OPERATION_PROMPTS = ["prepare-submission-review", "download-assignment-submissions",
                      "create-rubric", "grade-with-rubric", "grade-batch",
                      "regrade-quiz-question", "run-plan", "course-copy", "course-reschedule",
-                     "appointment-group"]
+                     "appointment-group", "excuse-absence", "remove-late-penalty", "change-dates",
+                     "set-published"]
 
 prefix_rule(
     pattern = [GUARD, READS],
