@@ -586,6 +586,30 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertIn('"steps_written":3', out.getvalue())
         self.assertIn('"quiz":77', out.getvalue())
 
+    def test_a_captured_value_that_is_not_an_id_fills_no_later_step(self):
+        """The approved plan showed {quiz}; only an id may fill it, so a value Canvas returned
+        cannot change where or what a later step writes."""
+        for created in ("77/../../users/self", "77?x=1", True, None, 0, -3, "", 7.5):
+            with self.subTest(created=created):
+                def write(verb, path, body, phase, extra=None):
+                    return {"verification": "passed", "object": {"id": created}}
+                with mock.patch.object(operations, "definition_file", return_value=self.SURVEY_PLAN), \
+                        mock.patch.object(operations, "guard_write", side_effect=write) as written, \
+                        mock.patch("sys.stdout", io.StringIO()):
+                    with self.assertRaises(operations.GuardUncertain) as caught:
+                        operations.run_plan(self.plan_args(dry_run=False))
+                self.assertIn("stopped after 1 of 3 steps", str(caught.exception))
+                self.assertEqual(len(written.call_args_list), 1)
+
+    def test_a_captured_id_given_as_digits_fills_the_slot(self):
+        def write(verb, path, body, phase, extra=None):
+            return {"verification": "passed", "object": {"id": "77"} if verb == "post" else {}}
+        with mock.patch.object(operations, "definition_file", return_value=self.SURVEY_PLAN), \
+                mock.patch.object(operations, "guard_write", side_effect=write) as written, \
+                mock.patch("sys.stdout", io.StringIO()):
+            operations.run_plan(self.plan_args(dry_run=False))
+        self.assertEqual(written.call_args_list[2][0][1], "courses/12/quizzes/77")
+
     def test_a_plan_stops_at_the_first_uncertain_step_and_says_which_ran(self):
         def write(verb, path, body, phase, extra=None):
             if path.endswith("/questions"):
@@ -1818,6 +1842,14 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
         self.assertNotIsInstance(caught.exception, operations.GuardUncertain)
         self.assertIn("not the plan that was approved", str(caught.exception))
         self.assertEqual(self.out, "")
+
+    def test_the_digest_names_the_quiz_both_writes_go_to(self):
+        documents = []
+        real = operations.plan_digest
+        with mock.patch.object(operations, "plan_digest",
+                               side_effect=lambda document: documents.append(document) or real(document)):
+            self.run_regrade(dry_run=True)
+        self.assertEqual(str(documents[0]["quiz_id"]), "5")
 
     def test_the_digest_covers_the_answer_key_as_written_not_only_the_rows(self):
         self.run_regrade(dry_run=True)

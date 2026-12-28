@@ -1135,7 +1135,7 @@ def regrade_quiz_question(args):
     # the rows, and the answer key as it will be written: an edited key can change what is
     # written without changing any row
     digest = plan_digest({"operation": "regrade-quiz-question", "course_id": args.course_id,
-                          "key": {"question_id": question_id, "correct_answer_ids": sorted(answer_ids),
+                          "quiz_id": quiz_id, "key": {"question_id": question_id, "correct_answer_ids": sorted(answer_ids),
                                   "body": body},
                           "rows": sorted((str(row["submission_id"]), int(row["attempt"]),
                                           float(number(row["old_points"])),
@@ -1847,10 +1847,12 @@ def run_steps(steps, phase):
             done.append(step["index"])
             created = (evidence or {}).get("object") or {}
             for name, field in step["capture"].items():
-                if created.get(field) is None:
-                    raise GuardUncertain("step %d created the object but it did not read back %r, "
-                                         "which later steps need" % (step["index"], field))
-                captured[name] = created[field]
+                value = created.get(field)
+                # only an id may fill a slot the approver saw, so it cannot change a later path
+                if isinstance(value, bool) or not re.fullmatch(r"[1-9][0-9]*", str(value)):
+                    raise GuardUncertain("step %d created the object but it did not read back %r "
+                                         "as an id, which later steps need" % (step["index"], field))
+                captured[name] = value
     except GuardUncertain as err:
         raise GuardUncertain("plan stopped after %d of %d steps; the writes already made stand: %s"
                              % (len(done), len(steps), err))
