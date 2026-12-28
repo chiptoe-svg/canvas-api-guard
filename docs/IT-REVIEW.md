@@ -365,6 +365,11 @@ Two environment variables choose the caller:
   `~/.canvas-api-guard/groups/` is used. The base folder and `groups/` must be private
   (owned by the user, mode `0700`, not links) before a group folder is made.
 
+The installer sets it up: `install.sh --gateway 127.0.0.1:PORT --gateway-ca /path/ca.pem`, or the same two
+flags on the bootstrap. It copies the CA to `/usr/local/etc/canvas-api-guard/gateway-ca.pem`, owned by root
+and mode `0644`, writes the `gateway` object, and skips the token step. An update run without the flags
+keeps an installed gateway, and refuses to run if its CA has gone.
+
 Outside gateway mode, either variable is refused, so a service whose configuration lost its
 gateway object cannot fall back to the account's own keychain token. The tunnel to the gateway
 is made by the guard itself, not by urllib's proxy handler, so `no_proxy` and the system's proxy

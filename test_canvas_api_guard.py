@@ -4674,7 +4674,7 @@ class TestInstallerPlan(unittest.TestCase):
         self.assertIn('"codex_settings":"%s"', script)
         self.assertIn("After an install, the same plan must find nothing left to change.", script)
         self.assertLess(script.index('/usr/bin/sudo -p \'Mac password (nothing shows as you type): \' "$CHECKOUT/install.sh" --profile'),
-                        script.index('./install.sh --plan --profile "$PROFILE" --host "$CANVAS_HOST" >/dev/null'))
+                        script.index('./install.sh --plan --profile "$PROFILE" --host "$CANVAS_HOST" $GATEWAY_ARGS >/dev/null'))
         user_only = script.index('"$CHECKOUT/install.sh" --profile "$PROFILE" --host "$CANVAS_HOST"')
         self.assertLess(script.index('-eq 4 ]'), user_only)
         self.assertLess(user_only, script.index('/usr/bin/sudo -p \'Mac password (nothing shows as you type): \' "$CHECKOUT/install.sh" --profile'))
@@ -4701,7 +4701,7 @@ class TestInstallerPlan(unittest.TestCase):
         self.assertNotIn('\\$CHECK_LOG', script)
         self.assertNotIn('\\$PLAN_FILE', script)
         self.assertIn('/usr/bin/python3 -m unittest > "$CHECK_LOG" 2>&1', script)
-        self.assertIn('./install.sh --plan --profile "$PROFILE" --host "$CANVAS_HOST" > "$PLAN_FILE" 2>&1 || plan_status=\$?', script)
+        self.assertIn('./install.sh --plan --profile "$PROFILE" --host "$CANVAS_HOST" $GATEWAY_ARGS > "$PLAN_FILE" 2>&1 || plan_status=\$?', script)
         self.assertIn('[ "$VERBOSE" = yes ] && cat "$PLAN_FILE"', script)
         # a failing check still shows its whole output, quiet or not
         self.assertIn('cat "$CHECK_LOG"', script)
@@ -4780,6 +4780,96 @@ class TestInstallerPlan(unittest.TestCase):
                               universal_newlines=True)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("byte-identical", proc.stdout)
+
+
+class TestGatewayInstall(unittest.TestCase):
+    """install.sh --gateway/--gateway-ca: the host-service install. Both flags or neither; the CA
+    is copied root-owned beside the config; an update with neither keeps an installed gateway,
+    so a routine `curl ... | sh` can never drop it."""
+
+    ROOT = TestInstallerPlan.ROOT
+    INSTALLER = TestInstallerPlan.INSTALLER
+    BOOTSTRAP = TestInstallerPlan.BOOTSTRAP
+    redirected_installer = TestInstallerPlan.redirected_installer
+    populate_installed = TestInstallerPlan.populate_installed
+
+    def setUp(self):
+        self.root, self.copy = self.redirected_installer()
+        self.ca = os.path.join(self.root, "onecli-ca.pem")
+        with open(self.ca, "w") as handle:
+            handle.write("-----BEGIN CERTIFICATE-----\nnot parsed\n-----END CERTIFICATE-----\n")
+
+    def plan(self, *args):
+        import subprocess
+        return subprocess.run([self.copy, "--plan", "--host", HOST] + list(args), cwd=self.ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+
+    def installed_with_gateway(self):
+        self.populate_installed(self.root)
+        with open(os.path.join(self.root, "codex", "config.toml"), "w") as handle:
+            handle.write('sandbox_mode = "workspace-write"\napproval_policy = "on-request"\n'
+                         'approvals_reviewer = "user"\n')
+        dest = os.path.join(self.root, "etc", "gateway-ca.pem")
+        shutil.copyfile(self.ca, dest)
+        with open(os.path.join(self.root, "etc", "config.json"), "w") as handle:
+            handle.write('{"host":"%s","profile":"level-1","gateway":{"address":"127.0.0.1:10255",'
+                         '"ca_bundle":"%s"}}\n' % (HOST, dest))
+        return dest
+
+    def test_both_flags_a_loopback_address_and_a_real_ca_are_required(self):
+        for args in (["--gateway", "127.0.0.1:10255"], ["--gateway-ca", self.ca],
+                     ["--gateway", "10.0.0.1:10255", "--gateway-ca", self.ca],
+                     ["--gateway", "127.0.0.1:0", "--gateway-ca", self.ca],
+                     ["--gateway", "127.0.0.1:65536", "--gateway-ca", self.ca],
+                     ["--gateway", "127.0.0.1:", "--gateway-ca", self.ca],
+                     ["--gateway", "127.0.0.1:80x", "--gateway-ca", self.ca],
+                     ["--gateway", "127.0.0.1:10255", "--gateway-ca", self.ca + ".missing"]):
+            with self.subTest(args=args):
+                proc = self.plan(*args)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+
+    def test_a_first_gateway_install_plans_the_ca_and_the_gateway_config(self):
+        proc = self.plan("--gateway", "127.0.0.1:10255", "--gateway-ca", self.ca)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stdout, r"gateway CA: .*gateway-ca\.pem .*\[missing\]")
+        self.assertIn("127.0.0.1:10255", proc.stdout)
+
+    def test_an_update_without_the_flags_keeps_an_installed_gateway(self):
+        self.installed_with_gateway()
+        proc = self.plan()
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        self.assertIn("Nothing to do", proc.stdout)
+        self.assertIn("kept", proc.stdout)
+
+    def test_the_same_flags_again_are_up_to_date_and_a_new_ca_is_a_change(self):
+        self.installed_with_gateway()
+        proc = self.plan("--gateway", "127.0.0.1:10255", "--gateway-ca", self.ca)
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        with open(self.ca, "a") as handle:
+            handle.write("rotated\n")
+        proc = self.plan("--gateway", "127.0.0.1:10255", "--gateway-ca", self.ca)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stdout, r"gateway CA: .*\[differs\]")
+
+    def test_a_kept_gateway_whose_ca_is_gone_is_refused(self):
+        dest = self.installed_with_gateway()
+        os.remove(dest)
+        proc = self.plan()
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("--gateway-ca", proc.stderr)
+
+    def test_the_bootstrap_passes_the_flags_and_skips_the_token_in_gateway_mode(self):
+        with open(self.BOOTSTRAP) as handle:
+            script = handle.read()
+        self.assertGreaterEqual(script.count("$GATEWAY_ARGS"), 4)      # both plans, both applies
+        gateway_check = script.index('grep -q \'"gateway"\'')
+        self.assertLess(gateway_check, script.index("--set-token\n"))
+
+    def test_the_bootstrap_refuses_one_gateway_flag_alone_before_any_download(self):
+        proc = TestInstallerPlan.run_pinned_bootstrap(self, ["--host", HOST, "--gateway",
+                                                              "127.0.0.1:10255"])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertNotIn("reached-git", proc.stderr)
 
 
 class TestDocumentClaims(unittest.TestCase):

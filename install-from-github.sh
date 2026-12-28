@@ -17,6 +17,8 @@ RELEASE_REF=                            # set only on the release branch, by too
 INSTALLED_CONFIG=/usr/local/etc/canvas-api-guard/config.json  # an update reuses its host
 DEFAULT_PROFILE=specialized-functions
 PROFILE=
+GATEWAY=
+GATEWAY_CA=
 
 die() {
     printf 'canvas-api-guard bootstrap: %s\n' "$1" >&2
@@ -31,7 +33,7 @@ Install or update canvas-api-guard. Paste into Terminal:
 
 An update needs no --host: it reuses the host this Mac is already installed for.
 
-Options: [--ref FULL_COMMIT_SHA] [--host school.instructure.com] [--profile api-only|specialized-functions] [--verbose] [--uninstall [--purge-data]]
+Options: [--ref FULL_COMMIT_SHA] [--host school.instructure.com] [--profile api-only|specialized-functions] [--gateway 127.0.0.1:PORT --gateway-ca /path/ca.pem] [--verbose] [--uninstall [--purge-data]]
 Defaults: the reviewed commit pinned on the release branch, the installed host, specialized-functions.
 
 Downloads exactly one commit, checks it, says what will change, and installs it. --verbose
@@ -54,6 +56,8 @@ while [ "$#" -gt 0 ]; do
         --ref) shift; [ "$#" -gt 0 ] || die "--ref needs a value"; SOURCE_REF=$1 ;;
         --host) shift; [ "$#" -gt 0 ] || die "--host needs a value"; CANVAS_HOST=$1 ;;
         --profile) shift; [ "$#" -gt 0 ] || die "--profile needs a value"; PROFILE=$1 ;;
+        --gateway) shift; [ "$#" -gt 0 ] || die "--gateway needs a value"; GATEWAY=$1 ;;
+        --gateway-ca) shift; [ "$#" -gt 0 ] || die "--gateway-ca needs a value"; GATEWAY_CA=$1 ;;
         --verbose) VERBOSE=yes ;;
         --uninstall) UNINSTALL=yes ;;
         --purge-data) PURGE=yes ;;
@@ -94,6 +98,17 @@ case "$SOURCE_REF" in
     *[!0-9a-f]*|"") die "--ref must be a full lowercase hexadecimal commit SHA" ;;
 esac
 [ "${#SOURCE_REF}" -eq 40 ] || die "--ref must contain exactly 40 hexadecimal characters"
+
+# Gateway mode (a host service, not a faculty Mac): install.sh checks both values; here they
+# only have to travel safely into the launcher. Without them, install.sh keeps an installed
+# gateway on update.
+GATEWAY_ARGS=""
+if [ -n "$GATEWAY$GATEWAY_CA" ]; then
+    [ -n "$GATEWAY" ] && [ -n "$GATEWAY_CA" ] || die "--gateway and --gateway-ca go together"
+    case "$GATEWAY$GATEWAY_CA" in *[!A-Za-z0-9._/:-]*) die "--gateway and --gateway-ca take plain paths and addresses" ;; esac
+    case "$GATEWAY_CA" in /*) ;; *) die "--gateway-ca needs an absolute path" ;; esac
+    GATEWAY_ARGS="--gateway $GATEWAY --gateway-ca $GATEWAY_CA"
+fi
 
 [ -z "$CANVAS_HOST" ] || case "$CANVAS_HOST" in
     *[!A-Za-z0-9.-]*|.*|*..*|*.) die "invalid Canvas host: $CANVAS_HOST" ;;
@@ -225,7 +240,7 @@ fi
 version=\$(sed -n 's|^USER_AGENT = "canvas-api-guard/\(.*\)"|\1|p' canvas_api_guard.py)
 printf 'Version %s (commit %s); %s passed.\n\n' "\$version" "\$(printf '%s' "$SOURCE_REF" | cut -c1-7)" "\$(grep -o 'Ran [0-9]* tests' "$CHECK_LOG" | sed 's/Ran //')"
 plan_status=0
-./install.sh --plan --profile "$PROFILE" --host "$CANVAS_HOST" > "$PLAN_FILE" 2>&1 || plan_status=\$?
+./install.sh --plan --profile "$PROFILE" --host "$CANVAS_HOST" $GATEWAY_ARGS > "$PLAN_FILE" 2>&1 || plan_status=\$?
 [ "$VERBOSE" = yes ] && cat "$PLAN_FILE"
 changes=\$(grep -c '^  [A-Za-z ]*:.*\[\(differs\|missing\|perms\)\]' "$PLAN_FILE" || true)
 changed=no
@@ -237,7 +252,7 @@ elif [ "\$plan_status" -eq 5 ]; then
     settings=attention
 elif [ "\$plan_status" -eq 4 ]; then
     printf 'This update changes %s Codex file(s); no password needed.\n' "\$changes"
-    "$CHECKOUT/install.sh" --profile "$PROFILE" --host "$CANVAS_HOST" > "$PLAN_FILE.apply" 2>&1 || { cat "$PLAN_FILE.apply"; exit 1; }
+    "$CHECKOUT/install.sh" --profile "$PROFILE" --host "$CANVAS_HOST" $GATEWAY_ARGS > "$PLAN_FILE.apply" 2>&1 || { cat "$PLAN_FILE.apply"; exit 1; }
     [ "$VERBOSE" = yes ] && cat "$PLAN_FILE.apply"
     changed=yes
 elif [ "\$plan_status" -ne 0 ]; then
@@ -250,7 +265,7 @@ else
         printf '\nNo terminal to confirm on; not installing.\n' >&2
         exit 1
     fi
-    /usr/bin/sudo -p 'Mac password (nothing shows as you type): ' "$CHECKOUT/install.sh" --profile "$PROFILE" --host "$CANVAS_HOST" > "$PLAN_FILE.apply" 2>&1 || { cat "$PLAN_FILE.apply"; exit 1; }
+    /usr/bin/sudo -p 'Mac password (nothing shows as you type): ' "$CHECKOUT/install.sh" --profile "$PROFILE" --host "$CANVAS_HOST" $GATEWAY_ARGS > "$PLAN_FILE.apply" 2>&1 || { cat "$PLAN_FILE.apply"; exit 1; }
     [ "$VERBOSE" = yes ] && cat "$PLAN_FILE.apply"
     changed=yes
 fi
@@ -258,7 +273,7 @@ fi
 # After an install, the same plan must find nothing left to change. Silent unless it does.
 if [ "\$changed" = yes ]; then
     after=0
-    ./install.sh --plan --profile "$PROFILE" --host "$CANVAS_HOST" >/dev/null || after=\$?
+    ./install.sh --plan --profile "$PROFILE" --host "$CANVAS_HOST" $GATEWAY_ARGS >/dev/null || after=\$?
     case "\$after" in
         3) ;;
         5) settings=attention ;;
@@ -267,7 +282,10 @@ if [ "\$changed" = yes ]; then
 fi
 
 # Attribute lookup only (no -w): it reports whether a token item exists and never prints it.
-if /usr/bin/security find-generic-password -s canvas-api-guard -a "\$(id -un)" >/dev/null 2>&1; then
+# In gateway mode no token is stored here at all; the guard refuses --set-token.
+if grep -q '"gateway"' "$INSTALLED_CONFIG" 2>/dev/null; then
+    token_note='Gateway mode: the credential gateway holds the Canvas token.'
+elif /usr/bin/security find-generic-password -s canvas-api-guard -a "\$(id -un)" >/dev/null 2>&1; then
     token_note='Canvas token unchanged.'
 else
     printf '\nThe next prompt is for your Canvas API token. Make one at\n'

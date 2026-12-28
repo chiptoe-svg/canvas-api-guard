@@ -7,7 +7,7 @@
 set -eu
 
 usage() {
-    text="usage: $0 [--plan] [--allow-dirty] [--profile api-only|specialized-functions] --host school.instructure.com
+    text="usage: $0 [--plan] [--allow-dirty] [--profile api-only|specialized-functions] [--gateway 127.0.0.1:PORT --gateway-ca /path/ca.pem] --host school.instructure.com
        $0 [--plan] --uninstall [--purge-data]
   --plan compares every installed file with the reviewed source (SHA-256; owner and mode for
   root-owned files) and changes nothing.
@@ -31,6 +31,8 @@ ALLOW_DIRTY=no
 UNINSTALL=no
 PURGE=no
 CANVAS_HOST=
+GATEWAY=
+GATEWAY_CA=
 PROFILE=level-1                         # stable on-disk compatibility key
 PROFILE_LABEL="API Only"
 while [ "$#" -gt 0 ]; do
@@ -39,6 +41,8 @@ while [ "$#" -gt 0 ]; do
         --allow-dirty) ALLOW_DIRTY=yes ;;
         --profile) shift; [ "$#" -gt 0 ] || usage; PROFILE=$1 ;;
         --host) shift; [ "$#" -gt 0 ] || usage; CANVAS_HOST=$1 ;;
+        --gateway) shift; [ "$#" -gt 0 ] || usage; GATEWAY=$1 ;;
+        --gateway-ca) shift; [ "$#" -gt 0 ] || usage; GATEWAY_CA=$1 ;;
         --uninstall) UNINSTALL=yes ;;
         --purge-data) PURGE=yes ;;
         -h|--help) usage 1 ;;
@@ -72,6 +76,38 @@ DEST_DIR=/usr/local/libexec
 DEST="$DEST_DIR/canvas_api_guard.py"
 CONFIG_DIR=/usr/local/etc/canvas-api-guard
 CONFIG="$CONFIG_DIR/config.json"
+GATEWAY_CA_DEST="$CONFIG_DIR/gateway-ca.pem"
+
+# Gateway mode is for a host service that runs the guard for agents: the guard reads no token
+# and a loopback credential gateway adds it. Both flags or neither. With neither, an installed
+# gateway is kept, so a routine update can never drop it.
+gateway_address_ok() {
+    port=${1#127.0.0.1:}
+    case "$1" in 127.0.0.1:*) ;; *) return 1 ;; esac
+    case "$port" in ""|*[!0-9]*) return 1 ;; esac
+    [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
+}
+GATEWAY_KEPT=no
+GATEWAY_JSON=
+if [ "$UNINSTALL" != yes ]; then
+    if [ -n "$GATEWAY$GATEWAY_CA" ]; then
+        if [ -z "$GATEWAY" ] || [ -z "$GATEWAY_CA" ]; then
+            echo "--gateway and --gateway-ca go together" >&2; exit 2
+        fi
+        gateway_address_ok "$GATEWAY" || { echo "invalid --gateway: $GATEWAY (expected 127.0.0.1:PORT)" >&2; exit 2; }
+        if [ ! -f "$GATEWAY_CA" ] || [ -L "$GATEWAY_CA" ]; then
+            echo "--gateway-ca must be a regular file: $GATEWAY_CA" >&2; exit 2
+        fi
+    elif [ -f "$CONFIG" ] && grep -q '"gateway"' "$CONFIG"; then
+        GATEWAY=$(sed -n 's/.*"address":"\([^"]*\)".*/\1/p' "$CONFIG" | head -n 1)
+        gateway_address_ok "$GATEWAY" || { echo "the installed gateway address is unreadable; run again with --gateway and --gateway-ca" >&2; exit 2; }
+        if [ ! -f "$GATEWAY_CA_DEST" ] || [ -L "$GATEWAY_CA_DEST" ]; then
+            echo "the installed gateway has no CA at $GATEWAY_CA_DEST; run again with --gateway and --gateway-ca" >&2; exit 2
+        fi
+        GATEWAY_KEPT=yes
+    fi
+    [ -z "$GATEWAY" ] || GATEWAY_JSON=$(printf ',"gateway":{"address":"%s","ca_bundle":"%s"}' "$GATEWAY" "$GATEWAY_CA_DEST")
+fi
 
 for required in "$SCRIPT" "$RULES" "$SKILL"; do
     if [ ! -f "$required" ]; then
@@ -239,13 +275,18 @@ file_state() {
     fi
 }
 
-CONFIG_TEXT=$(printf '{"host":"%s","profile":"%s"}' "$CANVAS_HOST" "$PROFILE")
+CONFIG_TEXT=$(printf '{"host":"%s","profile":"%s"%s}' "$CANVAS_HOST" "$PROFILE" "$GATEWAY_JSON")
 CONFIG_SHA=$(printf '%s\n' "$CONFIG_TEXT" | hash_stdin)
 DEST_STATE=$(file_state "$DEST" "$SOURCE_SHA" root)
 CONFIG_STATE=$(file_state "$CONFIG" "$CONFIG_SHA" root)
 RULES_STATE=$(file_state "$RULE_DEST" "$RULES_SHA" user)
 SKILL_STATE=$(file_state "$SKILL_DEST" "$SKILL_SHA" user)
 ROOT_STATES="$DEST_STATE $CONFIG_STATE"
+GATEWAY_CA_STATE=kept
+if [ -n "$GATEWAY_CA" ]; then
+    GATEWAY_CA_STATE=$(file_state "$GATEWAY_CA_DEST" "$(hash_file "$GATEWAY_CA")" root)
+    ROOT_STATES="$ROOT_STATES $GATEWAY_CA_STATE"
+fi
 USER_STATES="$RULES_STATE $SKILL_STATE"
 if [ "$PROFILE" = level-2 ]; then
     LEVEL2_STATE=$(file_state "$LEVEL2_DEST" "$LEVEL2_SCRIPT_SHA" root)
@@ -286,7 +327,7 @@ if [ "$UNINSTALL" = yes ]; then
     present() { if [ -e "$1" ] || [ -L "$1" ]; then echo "[present]"; else echo "[absent]"; fi; }
     marker_present() { [ -f "$CODEX_CONFIG" ] && grep -qxF "$SETTINGS_MARKER" "$CODEX_CONFIG"; }
     ROOT_PRESENT=no
-    for path in "$DEST" "$LEVEL2_DEST" "$CONFIG" "$CONFIG_DIR"; do
+    for path in "$DEST" "$LEVEL2_DEST" "$CONFIG" "$GATEWAY_CA_DEST" "$CONFIG_DIR"; do
         [ -e "$path" ] || [ -L "$path" ] && ROOT_PRESENT=yes
     done
     USER_PRESENT=no
@@ -337,7 +378,7 @@ EOP
     STAMP=$(date -u +%Y%m%dT%H%M%SZ)
     if [ "$EUID_NOW" -eq 0 ]; then
         [ -e "$DEST" ] && { $IMMUTABLE_OFF "$DEST" 2>/dev/null || true; }
-        rm -f "$DEST" "$LEVEL2_DEST" "$CONFIG"
+        rm -f "$DEST" "$LEVEL2_DEST" "$CONFIG" "$GATEWAY_CA_DEST"
         for backup in $CONFIG_BACKUPS; do rm -f "$backup"; done
         [ -d "$CONFIG_DIR" ] && rmdir "$CONFIG_DIR" 2>/dev/null || true
         echo "removed the programs and $CONFIG_DIR"
@@ -479,6 +520,14 @@ canvas-api-guard installation plan (no changes made)
   Canvas host:  $CANVAS_HOST
   executable:   $DEST (root:$ROOT_GROUP, 0555) [$DEST_STATE]
   config:       $CONFIG (root:$ROOT_GROUP, 0644; profile $PROFILE_LABEL; compatibility key $PROFILE) [$CONFIG_STATE]
+EOP
+    if [ -n "$GATEWAY" ]; then
+        cat <<EOP
+  gateway:      $GATEWAY (no token is stored here; the gateway adds it)
+  gateway CA: $GATEWAY_CA_DEST (root:$ROOT_GROUP, 0644) [$GATEWAY_CA_STATE]
+EOP
+    fi
+    cat <<EOP
   audit log:    $LOG ($USER_NAME, 0600; containing confidential education records; kept)
   Codex rules:  $RULE_DEST ($USER_NAME, 0644) [$RULES_STATE]
   Codex skill:  $SKILL_DEST ($USER_NAME, 0644) [$SKILL_STATE]
@@ -557,7 +606,7 @@ ensure_user_dir() {
     fi
 }
 
-for destination in "$DEST" "$CONFIG" "$LOG" "$RULE_DEST" "$SKILL_DEST"; do
+for destination in "$DEST" "$CONFIG" "$GATEWAY_CA_DEST" "$LOG" "$RULE_DEST" "$SKILL_DEST"; do
     refuse_link "$destination"
 done
 if [ -n "$SETTINGS_MISSING" ] && [ "$SETTINGS_PLAIN" = yes ]; then
@@ -572,6 +621,9 @@ if [ "$(id -u)" -eq 0 ]; then
     install -d -o root -g "$ROOT_GROUP" -m 0755 "$DEST_DIR" "$CONFIG_DIR"
     backup_if_different "$SCRIPT" "$DEST"
     install -o root -g "$ROOT_GROUP" -m 0555 "$SCRIPT" "$DEST"
+    if [ -n "$GATEWAY_CA" ]; then
+        install -o root -g "$ROOT_GROUP" -m 0644 "$GATEWAY_CA" "$GATEWAY_CA_DEST"
+    fi
     CONFIG_TEMP="$CONFIG_DIR/config.json.tmp.$$"
     printf '%s\n' "$CONFIG_TEXT" > "$CONFIG_TEMP"
     chown root:"$ROOT_GROUP" "$CONFIG_TEMP"
@@ -673,8 +725,16 @@ fi
 cat <<EON
 
 No Canvas request was made and no token was read or stored.
+EON
+if [ -n "$GATEWAY" ]; then
+    echo "Gateway mode: no token is stored here; the credential gateway at $GATEWAY adds it."
+else
+    cat <<EON
 Next, as $USER_NAME, use a visible terminal to run:
   $DEST --set-token
+EON
+fi
+cat <<EON
 
 Optional hardening (not run automatically; each needs an administrative change to undo):
   sudo $IMMUTABLE $DEST
