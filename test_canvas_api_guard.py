@@ -4254,6 +4254,27 @@ class TestInstallerPlan(unittest.TestCase):
                                       stderr=subprocess.PIPE, universal_newlines=True)
                 self.assertEqual(proc.stdout.strip(), expected, proc.stderr)
 
+    def test_root_directories_create_a_missing_parent_traversable_under_umask_077(self):
+        """The launcher runs install.sh under umask 077. A missing parent of the config
+        directory (/usr/local/etc on a Mac without Homebrew) must still come out 0755, or the
+        guard, run as the user, cannot reach its config. The line is cut out with sed and run
+        without root: only the owner and group are dropped."""
+        import subprocess
+        lines = [line for line in open(self.INSTALLER) if "install -d -o root" in line]
+        self.assertEqual(len(lines), 1, lines)
+        line = lines[0].replace('-o root -g "$ROOT_GROUP" ', "")
+        root = tempfile.mkdtemp(prefix="cag-root-dirs-")
+        self.addCleanup(shutil.rmtree, root, True)
+        script = "umask 077\nDEST_DIR=%s\nCONFIG_DIR=%s\n%s" % (
+            shlex.quote(os.path.join(root, "libexec")),
+            shlex.quote(os.path.join(root, "etc", "canvas-api-guard")), line)
+        proc = subprocess.run(["sh", "-c", script], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for path in ("etc", "etc/canvas-api-guard", "libexec"):
+            with self.subTest(path=path):
+                self.assertEqual(os.stat(os.path.join(root, path)).st_mode & 0o7777, 0o755)
+
     def test_plan_runs_the_ancestor_ownership_check(self):
         """The installer refuses to leave the guard's own provenance check unsatisfiable, so
         the ancestor check must run -- and be visible -- even under --plan. This does not
@@ -4709,7 +4730,7 @@ class TestInstallerPlan(unittest.TestCase):
         for phrase in ("Nothing to update", "no password needed", "Your Mac password is needed once"):
             self.assertIn(phrase, script)
         self.assertNotIn("That plan is what the next step will do", script)
-        self.assertIn("Press Return to continue, or Ctrl-C to stop.", script)
+        self.assertIn("Press Return to continue (do not type your password yet), or Ctrl-C to stop.", script)
         # the version, not the 40-character hash, is what a person sees
         self.assertIn("printf 'Version %s (commit %s)", script)
 
@@ -4765,7 +4786,7 @@ class TestInstallerPlan(unittest.TestCase):
         with open(self.BOOTSTRAP) as handle:
             script = handle.read()
         plan = script.index("./install.sh --plan --profile")
-        pause = script.index("Press Return to continue, or Ctrl-C to stop.")
+        pause = script.index("Press Return to continue (do not type your password yet), or Ctrl-C to stop.")
         sudo = script.index('/usr/bin/sudo -p \'Mac password (nothing shows as you type): \' "$CHECKOUT/install.sh" --profile')
         self.assertLess(plan, pause)
         self.assertLess(pause, sudo)

@@ -208,7 +208,7 @@ if [ "$UNINSTALL" = yes ]; then
     else
         printf 'Removing canvas-api-guard from this Mac. The audit log and review downloads stay in ~/.canvas-api-guard.\n'
     fi
-    printf 'Your Mac password is needed once. Press Return to remove it, or Ctrl-C to stop. '
+    printf 'Your Mac password is needed once. Press Return to remove it (do not type your password yet), or Ctrl-C to stop. '
     if ! read reviewed; then
         printf '\nNo terminal to confirm on; not removing.\n' >&2
         exit 1
@@ -260,7 +260,7 @@ elif [ "\$plan_status" -ne 0 ]; then
     exit "\$plan_status"
 else
     printf 'This update changes %s file(s). Your Mac password is needed once.\n' "\$changes"
-    printf 'Press Return to continue, or Ctrl-C to stop. '
+    printf 'Press Return to continue (do not type your password yet), or Ctrl-C to stop. '
     if ! read reviewed; then
         printf '\nNo terminal to confirm on; not installing.\n' >&2
         exit 1

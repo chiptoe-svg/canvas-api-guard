@@ -618,7 +618,9 @@ if [ "$PROFILE" = level-2 ]; then
 fi
 
 if [ "$(id -u)" -eq 0 ]; then
-    install -d -o root -g "$ROOT_GROUP" -m 0755 "$DEST_DIR" "$CONFIG_DIR"
+    # A missing parent (/usr/local/etc on a Mac without Homebrew) takes the umask, and the
+    # launcher's 077 would leave it root-only: the guard, run as the user, could not read its config.
+    (umask 022; install -d -o root -g "$ROOT_GROUP" -m 0755 "$DEST_DIR" "$CONFIG_DIR")
     backup_if_different "$SCRIPT" "$DEST"
     install -o root -g "$ROOT_GROUP" -m 0555 "$SCRIPT" "$DEST"
     if [ -n "$GATEWAY_CA" ]; then
