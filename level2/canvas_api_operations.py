@@ -81,11 +81,17 @@ def guard_get(path):
     return response
 
 
+WRITE_STARTED = False      # a --yes write command has run in this process; main then never exits 2
+
+
 def guard_command(command, phase):
     """Run one API Only write command and enforce its exit-status contract; Specialized
     Functions never get a token or HTTP client."""
+    global WRITE_STARTED
     command = list(command) + ["-o", "json", "--dry-run" if phase == "dry-run" else "--yes"]
     result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if phase != "dry-run":
+        WRITE_STARTED = True       # counted once the guard has answered: from here the write may be in Canvas
     if result.stdout:
         print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
     if result.returncode == 3:
@@ -1259,9 +1265,10 @@ def local_zone(profile_name, course_name):
 def instructor_zone(course_zone):
     """local_zone, from the instructor's Canvas profile (a profile read failure is no zone)."""
     try:
-        profile = (guard_get("users/self/profile").get("object") or {}).get("time_zone")
+        profile = guard_get("users/self/profile").get("object")
     except OperationError:
         profile = None
+    profile = profile.get("time_zone") if isinstance(profile, dict) else None     # an answer that is no object has no zone
     return local_zone(profile, course_zone)
 
 
@@ -2601,7 +2608,7 @@ def appointment_group(args):
             sent += 1
             if step["verb"] == "post":
                 group_id = ((evidence or {}).get("object") or {}).get("id")
-                if not isinstance(group_id, int):
+                if isinstance(group_id, bool) or not isinstance(group_id, int) or group_id < 1:     # run-plan's slot rule
                     raise OperationError("Canvas created the group but its id did not come back")
         ag_check(group_id, expected, stored)           # before anything cannot be undone
         for step in publish:                           # the publish, always last
@@ -2861,26 +2868,27 @@ def definition_ids(definition, *names):
 def definition_id(value, name):
     """One id inside a definition. isascii() first: str.isdigit() is true for "\u00b2" and "\u0663",
     which int() then rejects or reads as another number. A JSON number works (5 is "5")."""
-    value = str(value).strip()
-    if not value.isascii() or not value.isdigit() or not 1 <= int(value) < 10 ** 19:   # Canvas ids are 64-bit
-        raise OperationError("%s must be a positive Canvas numeric ID" % name)
-    return str(int(value))
+    return str(int(canvas_id(str(value).strip(), name)))
+
+
+BLANK_RENDERING = "\u034f\u115f\u1160\u3164\uffa0\u2800"      # category Lo/Mn, yet they draw nothing
 
 
 def refuse_invisible(value, label):
-    """Control and format characters (bidi overrides, zero-widths) are refused, not stripped: an
-    approval would show text without them, and the students would get text with them."""
+    """Control, format, private-use, unassigned and surrogate characters (bidi overrides,
+    zero-widths) and the few that render blank are refused, not stripped: an approval would show
+    text without them, and the students would get text with them. Variation selectors stay: emoji."""
     for char in value:
-        if unicodedata.category(char) in ("Cc", "Cf") and char not in "\n\t":
+        if (unicodedata.category(char) in ("Cc", "Cf", "Co", "Cn", "Cs") or char in BLANK_RENDERING) and char not in "\n\t":
             raise OperationError("%s contains an invisible control or formatting character (U+%04X); "
                                  "send plain text without it" % (label, ord(char)))
 
 
 def iso_instant(raw):
     """An ISO 8601 string as a datetime. Python 3.9's fromisoformat reads only 3- or 6-digit
-    fractions, so any other length is padded; ValueError if it is not a time."""
+    fractions, so a shorter one is padded and a longer one truncated; ValueError if it is not a time."""
     fraction = re.search(r"\.([0-9]+)", raw)
-    padded = raw.replace(fraction.group(0), "." + fraction.group(1).ljust(6, "0")) if fraction else raw
+    padded = raw.replace(fraction.group(0), "." + fraction.group(1)[:6].ljust(6, "0")) if fraction else raw
     return datetime.datetime.fromisoformat(padded.replace("Z", "+00:00"))
 
 
@@ -2932,20 +2940,6 @@ def due_text(value):
         return value
 
 
-def card_body(paragraphs):
-    """The lines a person reads: each paragraph's lines, with an empty line between paragraphs."""
-    lines = []
-    for index, paragraph in enumerate(paragraphs):
-        lines += ([""] if index else []) + paragraph
-    return lines
-
-
-def card_cost(lines):
-    """What the lines cost on an approval card: a backslash, a backtick or a character beyond U+FFFF
-    counts twice (the chat adapter escapes or splits them), and each line costs one more."""
-    return sum(2 if char in "\\`" or ord(char) > 0xFFFF else 1 for line in lines for char in line) + len(lines)
-
-
 def instruction_paragraphs(text, label="instructions", task="edit-assignment-instructions"):
     """Plain text only, so what a person approves is what Canvas stores: a blank line starts a
     paragraph and a single newline is a line break. Invisible characters are refused, and so is
@@ -2960,12 +2954,12 @@ def instruction_paragraphs(text, label="instructions", task="edit-assignment-ins
         lines = [line for line in lines if line]
         if lines:
             paragraphs.append(lines)
-    cost = card_cost(card_body(paragraphs))
-    if cost > INSTRUCTIONS_MAX_CHARS:
-        raise OperationError("%s is too long for the approval card: %d characters where the limit is %d (a "
-                             "backslash or backtick counts twice), and the person must be able to read all "
-                             "of it before approving. Shorten it, or split it into a shorter text now and a "
-                             "second %s call later." % (label, cost, INSTRUCTIONS_MAX_CHARS, task))
+    length = len("\n\n".join("\n".join(lines) for lines in paragraphs))      # the text as the person reads it
+    if length > INSTRUCTIONS_MAX_CHARS:
+        raise OperationError("%s is too long for the approval card: %d characters where the limit is %d, and "
+                             "the person must be able to read all of it before approving. Shorten it, or "
+                             "split it into a shorter text now and a second %s call later."
+                             % (label, length, INSTRUCTIONS_MAX_CHARS, task))
     return paragraphs
 
 
@@ -2980,8 +2974,9 @@ def task_plan(args, operation, requests, bound=None, context=None):
     """The literal plan: the ordered requests (and only what `bound` names) are digested, so the
     --yes run sends exactly what was approved; `context` is what a person needs to judge it and
     is shown, never bound. Prints the plan; on --yes sends each request through API Only."""
+    phase = operation_phase(args)
     digested = {"operation": operation, "requests": requests}
-    document = {"operation": operation, "phase": operation_phase(args), "requests": requests}
+    document = {"operation": operation, "phase": phase, "requests": requests}
     if bound is not None:
         digested["bound"] = document["bound"] = bound
     if context is not None:
@@ -2989,7 +2984,6 @@ def task_plan(args, operation, requests, bound=None, context=None):
     document["plan_digest"] = plan_digest(digested)
     bind(args, document["plan_digest"])
     print(json.dumps(document, separators=(",", ":"), sort_keys=True))
-    phase = operation_phase(args)
     evidence = []
     for number, request in enumerate(requests):
         try:
@@ -3031,6 +3025,18 @@ def set_published(args):
         if not isinstance(current, dict) or not isinstance(current.get("published"), bool):
             raise OperationError("the response for this assignment was not an assignment (no published "
                                  "state), so its due date is not proved current")
+        # A quiz is published as a quiz: Canvas syncs a classic quiz from its assignment, and a New Quiz
+        # is its assignment, while the guard's empty-quiz check runs only on the quizzes/ path. Fields:
+        # submission_types (assignments.md) and is_quiz_lti_assignment (course-content.md, fundamentals.md).
+        types = current.get("submission_types")
+        if not isinstance(types, list) or not all(isinstance(t, str) for t in types):
+            raise OperationError("the assignment's submission types could not be read, so it is not proved "
+                                 "not to be a quiz")
+        if "online_quiz" in types:
+            raise OperationError("won't publish: this assignment is a quiz; publish the quiz itself, where "
+                                 "the guard checks it has questions")
+        if current.get("is_quiz_lti_assignment"):
+            raise OperationError("won't publish: this assignment is a New Quiz; publish it in Canvas")
         if due_has_passed(current.get("due_at")):
             raise OperationError("won't publish: the due date (%s) has already passed - change the date first"
                                  % due_text(current["due_at"]))
@@ -3257,10 +3263,7 @@ def read_object(path, what):
 
 def own_calendar():
     """This account's personal calendar code, user_N, from users/self."""
-    uid = str(read_object("users/self", "your Canvas profile")["id"])
-    if not uid.isascii() or not uid.isdigit() or int(uid) < 1:
-        raise OperationError("could not read your Canvas user id. Nothing was written.")
-    return "user_%s" % int(uid)
+    return "user_%s" % definition_id(read_object("users/self", "your Canvas profile")["id"], "your Canvas user id")
 
 
 def calendar_zone(code):
@@ -3384,6 +3387,12 @@ def event_now(event):
     return {key: event.get(key) for key in ("title", "start_at", "end_at", "all_day", "context_code")}
 
 
+def event_seen(event, *more):
+    """What the person approved a change to: the event as read, which the --yes run must find again."""
+    return {key: event.get(key) for key in ("title", "start_at", "end_at", "all_day", "context_code",
+                                            "workflow_state", "location_name") + more}
+
+
 def create_calendar_event(args):
     definition = exact_object(definition_file(args.definition), (),
                               ("title", "start_at", "end_at", "course_id", "personal", "location", "description"))
@@ -3458,6 +3467,7 @@ def edit_calendar_event(args):
         effect += " In a published course Canvas notifies its people that the time changed."
     return task_plan(args, "edit-calendar-event",
                      [{"method": "put", "path": "calendar_events/%s" % event_id, "body": {"calendar_event": change}}],
+                     bound={"event": event_seen(event, *(("description",) if description is not None else ()))},
                      context={"event": event_now(event), "time_zone": {"name": str(zone), "source": source},
                               "effect": effect})
 
@@ -3471,6 +3481,7 @@ def delete_calendar_event(args):
     event = read_event(event_id)
     return task_plan(args, "delete-calendar-event",
                      [{"method": "delete", "path": "calendar_events/%s" % event_id, "body": None}],
+                     bound={"event": event_seen(event)},
                      context={"event": event_now(event),
                               "effect": "It disappears from everyone's calendar and Canvas does NOT notify anyone; "
                                         "tell people yourself if they were planning on it. This cannot be undone here."})
@@ -3511,8 +3522,9 @@ def parser():
     phase = plan_options.add_mutually_exclusive_group(required=True)
     phase.add_argument("--dry-run", action="store_true", help="read and show the exact write; send nothing")
     phase.add_argument("--yes", action="store_true", help="perform the previously reviewed write")
-    write = argparse.ArgumentParser(add_help=False, parents=[plan_options])
-    write.add_argument("--course-id", type=id_type("course ID"), required=True)
+    course = argparse.ArgumentParser(add_help=False)
+    course.add_argument("--course-id", type=id_type("course ID"), required=True)
+    write = argparse.ArgumentParser(add_help=False, parents=[course, plan_options])
     create = subs.add_parser("create-rubric", parents=[write])
     create.add_argument("--assignment-id", type=id_type("assignment ID"),
                         help="also attach the new rubric to this assignment for grading, in the same write")
@@ -3551,7 +3563,9 @@ def parser():
 
 
 def main(argv=None):
+    global WRITE_STARTED
     args = parser().parse_args(argv)
+    WRITE_STARTED = False
     try:
         if getattr(args, "limit", 1) < 1 or getattr(args, "limit", 1) > 1000:
             raise OperationError("--limit must be between 1 and 1000")
@@ -3567,9 +3581,15 @@ def main(argv=None):
     except OperationError as err:
         sys.stderr.write("canvas-api-operations: %s\n" % err)
         return 2
-    except OSError as err:             # the guard is not installed, or the filesystem refused
-        sys.stderr.write("canvas-api-operations: cannot run %s: %s\n" % (GUARD, err))
-        return 2
+    except Exception as err:
+        if WRITE_STARTED:              # e.g. stdout closed after the guard posted: exit 2 would be retried and send it twice
+            sys.stderr.write("canvas-api-operations: the write was sent and something failed afterwards (%s); "
+                             "inspect Canvas and the audit log rather than running this again\n" % err)
+            return 3
+        if isinstance(err, OSError):   # the guard is not installed, or the filesystem refused
+            sys.stderr.write("canvas-api-operations: cannot run %s: %s\n" % (GUARD, err))
+            return 2
+        raise
 
 
 if __name__ == "__main__":

@@ -777,6 +777,57 @@ class TestLevel2Operations(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertIn("could not be verified", err.getvalue())
 
+    def announce(self, run, stdout=None):
+        """post-announcement through main with only subprocess.run faked: (exit code, stderr, writes sent)."""
+        sent = []
+
+        def fake(command, **kwargs):
+            if command[1] == "post":
+                sent.append(command[-1])
+            return run(command)
+
+        argv = ["post-announcement", "--course-id", "12", "--definition", "unused"]
+        with mock.patch.object(operations, "definition_file", return_value={"title": "T", "message": "M"}), \
+                mock.patch.object(operations.subprocess, "run", side_effect=fake), \
+                mock.patch("sys.stdout", io.StringIO()) as out:
+            operations.main(argv + ["--dry-run"])
+            digest = json.loads(out.getvalue().splitlines()[0])["plan_digest"]
+        sent.clear()
+        with mock.patch.object(operations, "definition_file", return_value={"title": "T", "message": "M"}), \
+                mock.patch.object(operations.subprocess, "run", side_effect=fake), \
+                mock.patch("sys.stdout", stdout or io.StringIO()), mock.patch("sys.stderr", io.StringIO()) as err:
+            code = operations.main(argv + ["--yes", "--expect-plan", digest])
+        return code, err.getvalue(), sent
+
+    def test_a_write_that_was_sent_never_exits_2_even_when_printing_it_fails(self):
+        class ClosedPipe(io.StringIO):
+            def write(self, text):
+                if "verification" in text:
+                    raise BrokenPipeError(32, "Broken pipe")
+                return super().write(text)
+
+        def guard(command):
+            if command[1] == "get":
+                return mock.Mock(returncode=0, stdout='{"object": {"id": 12}}', stderr="")
+            return mock.Mock(returncode=0, stdout='{"verification": "passed"}\n', stderr="")
+
+        code, err, sent = self.announce(guard, ClosedPipe())
+        self.assertEqual((code, len(sent)), (3, 1))
+        self.assertIn("the write was sent", err)
+        self.assertNotIn("cannot run", err)
+
+    def test_a_guard_that_cannot_be_started_is_still_exit_2_on_a_yes_run(self):
+        def guard(command):
+            if command[1] == "get":
+                return mock.Mock(returncode=0, stdout='{"object": {"id": 12}}', stderr="")
+            if command[-1] == "--yes":
+                raise FileNotFoundError(2, "No such file or directory")
+            return mock.Mock(returncode=0, stdout='{"dry_run":true}\n', stderr="")
+
+        code, err, sent = self.announce(guard)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot run", err)
+
     def test_an_operation_that_prints_its_own_evidence_adds_no_trailing_null(self):
         def prints(args):
             print('{"result": "printed once"}')
@@ -5117,16 +5168,18 @@ class TestAppointmentGroupYes(unittest.TestCase):
     def test_a_created_group_whose_id_does_not_come_back_is_exit_3_naming_where_to_look(self):
         canvas = AGCanvas()
         plan, _ = run_ag(canvas, {"create": AG_CREATE})
-        with mock.patch.object(operations, "definition_file", return_value=copy.deepcopy({"create": AG_CREATE})), \
-                mock.patch.object(operations, "guard_get", side_effect=canvas), \
-                mock.patch.object(operations, "guard_write", return_value={"verification": "passed", "object": {}}), \
-                mock.patch.object(operations, "utcnow", return_value=AG_NOW), \
-                mock.patch("sys.stdout", io.StringIO()):
-            with self.assertRaises(operations.GuardUncertain) as caught:
-                operations.appointment_group(mock.Mock(course_id="12", definition="g.json", dry_run=False, yes=True,
-                                                       expect_plan=plan["plan_digest"]))
-        self.assertIn("its id did not come back", str(caught.exception))
-        self.assertIn("Calendar (Scheduler)", str(caught.exception))
+        for created in ({}, {"id": True}, {"id": 0}, {"id": -1}, {"id": "543"}, {"id": 5.0}):    # only a real positive int
+            with self.subTest(created=created), \
+                    mock.patch.object(operations, "definition_file", return_value=copy.deepcopy({"create": AG_CREATE})), \
+                    mock.patch.object(operations, "guard_get", side_effect=canvas), \
+                    mock.patch.object(operations, "guard_write", return_value={"verification": "passed", "object": created}), \
+                    mock.patch.object(operations, "utcnow", return_value=AG_NOW), \
+                    mock.patch("sys.stdout", io.StringIO()):
+                with self.assertRaises(operations.GuardUncertain) as caught:
+                    operations.appointment_group(mock.Mock(course_id="12", definition="g.json", dry_run=False, yes=True,
+                                                           expect_plan=plan["plan_digest"]))
+                self.assertIn("its id did not come back", str(caught.exception))
+                self.assertIn("Calendar (Scheduler)", str(caught.exception))
 
     def test_a_booking_made_after_the_dry_run_refuses_the_yes_run_with_nothing_sent(self):
         canvas = AGCanvas([ag_group()])
@@ -5456,6 +5509,14 @@ class TestTaskHelpers(unittest.TestCase):
             self.assertEqual(str(caught.exception), "title contains an invisible control or formatting "
                              "character (%s); send plain text without it" % code)
 
+    def test_private_use_unassigned_surrogate_and_blank_rendering_characters_are_refused_too(self):
+        for char in ("\ue000", "\U000f0000", "\u0378", "\U0010ffff", "\ud800", "\udfff",
+                     "\u034f", "\u115f", "\u1160", "\u3164", "\uffa0", "\u2800"):
+            with self.subTest(code="U+%04X" % ord(char)), self.assertRaises(operations.OperationError) as caught:
+                operations.refuse_invisible("a%sb" % char, "title")
+            self.assertIn("(U+%04X)" % ord(char), str(caught.exception))
+        operations.refuse_invisible("caf\u00e9 \u2603 \U0001f600 \u2764\ufe0f \u0915\u094d\u0937 \n\t", "title")   # emoji selectors stay
+
     def test_canvas_iso_takes_an_instant_and_names_the_field_in_its_refusals(self):
         for good in ("2026-10-30T23:59:00-04:00", "2026-10-30T23:59:00Z", "2026-10-30T23:59:00.5-04:00",
                      "  2026-10-30T23:59:00+05:30  "):
@@ -5491,6 +5552,9 @@ class TestTaskHelpers(unittest.TestCase):
             for fraction in (".5", ".12", ".1234", ".12345"):
                 self.assertTrue(operations.due_has_passed("2020-01-01T00:00:00%sZ" % fraction), fraction)
                 self.assertFalse(operations.due_has_passed("2099-01-01T00:00:00%s-04:00" % fraction), fraction)
+            for fraction in (".1234567", ".0000001", ".123456789012"):      # longer than 6 digits: truncated, still read
+                self.assertTrue(operations.due_has_passed("2020-01-01T00:00:00%sZ" % fraction), fraction)
+                self.assertFalse(operations.due_has_passed("2099-01-01T00:00:00%s-04:00" % fraction), fraction)
 
     def test_instructions_are_escaped_plain_text_in_paragraphs(self):
         paragraphs = operations.instruction_paragraphs("Print at 11x17\r\nUse <b>CMYK</b> &  bleed\n \n\n  Done\t.")
@@ -5510,16 +5574,14 @@ class TestTaskHelpers(unittest.TestCase):
         with self.assertRaises(operations.OperationError) as caught:
             operations.instruction_paragraphs("x" * 1501, "description", "edit-calendar-event")
         self.assertEqual(str(caught.exception),
-                         "description is too long for the approval card: 1502 characters where the limit is 1500 "
-                         "(a backslash or backtick counts twice), and the person must be able to read all of it "
-                         "before approving. Shorten it, or split it into a shorter text now and a second "
-                         "edit-calendar-event call later.")
-        operations.instruction_paragraphs("x" * 1499)                     # 1499 + 1 line = exactly 1500
-
-    def test_card_cost_counts_backslash_backtick_and_astral_twice_and_each_line_once(self):
-        self.assertEqual(operations.card_cost(["ab", "c"]), 3 + 2)
-        self.assertEqual(operations.card_cost(["\\`\U0001F600"]), 6 + 1)
-        self.assertEqual(operations.card_body([["a", "b"], ["c"]]), ["a", "b", "", "c"])
+                         "description is too long for the approval card: 1501 characters where the limit is 1500, and "
+                         "the person must be able to read all of it before approving. Shorten it, or split it "
+                         "into a shorter text now and a second edit-calendar-event call later.")
+        operations.instruction_paragraphs("x" * 1500)                     # exactly the limit
+        with self.assertRaises(operations.OperationError) as caught:      # blank lines and line breaks count as read
+            operations.instruction_paragraphs("\n\n".join(["y" * 750] * 2))
+        self.assertIn("1502 characters", str(caught.exception))
+        operations.instruction_paragraphs("\\`\U0001F600" * 400)         # a backslash or an emoji is one character here
 
 
 class TestTaskPlan(TaskFixtures, unittest.TestCase):
@@ -5652,7 +5714,7 @@ class TestSubmissionAndAssignmentTasks(TaskFixtures, unittest.TestCase):
 
     def assignment(self, **fields):
         return lambda path: {"object": dict({"id": 5, "name": "Essay", "due_at": "2099-01-01T00:00:00Z",
-                                             "published": False}, **fields)}
+                                             "published": False, "submission_types": ["online_text_entry"]}, **fields)}
 
     def test_publishing_reads_the_assignment_and_puts_only_the_published_field(self):
         _, plan, _, reads = self.go("set-published", {"assignment_id": "5", "published": True},
@@ -5696,6 +5758,42 @@ class TestSubmissionAndAssignmentTasks(TaskFixtures, unittest.TestCase):
             with self.assertRaises(operations.OperationError):
                 self.go("set-published", {"assignment_id": "5", "published": True}, get=self.assignment(due_at="2020-01-15T12:00:00Z"))
         write.assert_not_called()
+
+    def test_a_quiz_is_not_published_as_an_assignment_but_unpublishing_is_untouched(self):
+        """Canvas syncs a classic quiz from its assignment, and a New Quiz is its assignment; the guard's
+        empty-quiz check only runs on the quizzes/ path."""
+        for fields, message in (({"submission_types": ["online_quiz"], "quiz_id": 9},
+                                 "this assignment is a quiz; publish the quiz itself, where the guard checks it has questions"),
+                                ({"submission_types": ["online_text_entry", "online_quiz"]}, "publish the quiz itself"),
+                                ({"submission_types": ["external_tool"], "is_quiz_lti_assignment": True},
+                                 "this assignment is a New Quiz; publish it in Canvas")):
+            with self.subTest(fields=fields), mock.patch.object(operations, "guard_write") as write:
+                self.refused("set-published", {"assignment_id": "5", "published": True}, message,
+                             get=self.assignment(**fields))
+                write.assert_not_called()
+        self.go("set-published", {"assignment_id": "5", "published": True},        # an ordinary assignment, and a tool that is not a quiz
+                get=self.assignment(submission_types=["external_tool"], is_quiz_lti_assignment=False))
+        _, plan, _, reads = self.go("set-published", {"assignment_id": "5", "published": False})
+        reads.assert_not_called()                                                  # unpublishing reads nothing
+
+    def test_a_past_due_date_with_a_seven_digit_fraction_refuses_a_publish(self):
+        with mock.patch.object(operations, "utcnow", return_value=datetime.datetime(2026, 10, 30, 12, tzinfo=datetime.timezone.utc)):
+            self.refused("set-published", {"assignment_id": "5", "published": True}, "won't publish: the due date (",
+                         get=self.assignment(due_at="2020-01-15T12:00:00.1234567Z"))
+
+    def test_publishing_refuses_when_the_submission_types_cannot_be_read(self):
+        """Fails closed, like the published-state check: not proved not to be a quiz."""
+        for bad in (None, "online_quiz", 5, {"a": 1}, [5], [None], ["online_text_entry", 5]):
+            with self.subTest(bad=bad), mock.patch.object(operations, "guard_write") as write:
+                self.refused("set-published", {"assignment_id": "5", "published": True},
+                             "the assignment's submission types could not be read, so it is not proved not to be a quiz",
+                             get=self.assignment(submission_types=bad))
+                write.assert_not_called()
+        def missing(path):
+            answer = self.assignment()(path)
+            del answer["object"]["submission_types"]
+            return answer
+        self.refused("set-published", {"assignment_id": "5", "published": True}, "not proved not to be a quiz", get=missing)
 
     def test_the_past_due_gate_compares_instants_not_strings(self):
         # Canvas answers in UTC: the string "2026-10-31T01:00:00Z" sorts after "2026-10-30T23:59:00-04:00",
@@ -6266,7 +6364,7 @@ class TestCalendarTasks(TaskFixtures, unittest.TestCase):
                                     get=self.site(replies={"users/self": answer}))
         for uid in ("abc", "4²", "-4", "", "4/5", "0", 0):
             with self.subTest(uid=uid):
-                self.create_refused(personal, "could not read your Canvas user id", get=self.site(me=uid))
+                self.create_refused(personal, "your Canvas user id must be a positive Canvas numeric ID", get=self.site(me=uid))
         _, plan, _, _ = self.create(personal, get=self.site(me="0042"))
         self.assertEqual(self.body(plan)["context_code"], "user_42")
 
@@ -6582,6 +6680,13 @@ class TestCalendarTasks(TaskFixtures, unittest.TestCase):
                         self.refused(operation, definition, "could not read the calendar event: the answer was not a Canvas object. "
                                      "Nothing was written.", get=self.site(replies={"calendar_events/500": answer}))
 
+    def test_a_profile_answer_that_is_not_an_object_is_no_profile_zone_not_a_crash(self):
+        for answer in ({"object": ["x"]}, {"object": "x"}, {"object": 5}, {"object": {"time_zone": ["x"]}}):
+            with self.subTest(answer=answer):
+                _, plan, _, _ = self.create(get=self.site(course_zone="America/Chicago",
+                                                          replies={"users/self/profile": answer}))
+                self.assertEqual(plan["context"]["time_zone"], {"name": "America/Chicago", "source": "the course"})
+
     def test_an_edit_needs_the_events_calendar_to_be_readable(self):
         self.edit_refused({"end_at": "2026-10-30T13:00"}, "could not read the course (API Only guard failed: 403)",
                           get=self.site(replies={"courses/12": operations.OperationError("API Only guard failed: 403")}))
@@ -6608,10 +6713,37 @@ class TestCalendarTasks(TaskFixtures, unittest.TestCase):
         self.assertEqual(writes.call_args[0], ("delete", "calendar_events/500", None, "yes"))
         self.assertEqual(result["requests_sent"], 1)
 
+    def test_a_yes_run_refuses_an_event_that_changed_since_the_dry_run_and_sends_nothing(self):
+        """The person approved "delete/edit THIS event": a changed title, time, place or description is a
+        different event, and the refusal comes from bind, before any write."""
+        for operation, definition in (("delete-calendar-event", {"event_id": "500"}),
+                                      ("edit-calendar-event", {"event_id": "500", "title": "New"}),
+                                      ("edit-calendar-event", {"event_id": "500", "description": "New text"})):
+            digest = self.approved(operation, definition, get=self.site())
+            for over in ({"title": "FINAL EXAM"}, {"start_at": "2026-11-30T15:00:00Z"}, {"end_at": "2026-10-30T17:00:00Z"},
+                         {"all_day": True}, {"context_code": "user_42"}, {"workflow_state": "locked"},
+                         {"location_name": "Elsewhere"}, {"description": "<p>edited</p>"}):
+                if over.get("description") and "description" not in definition:
+                    continue                        # an edit that leaves the description alone does not bind it
+                with self.subTest(operation=operation, over=over), mock.patch.object(operations, "guard_write") as write:
+                    self.refused(operation, definition, "this is not the plan that was approved", yes=True,
+                                 expect=digest, get=self.site(self.event(**over)))
+                    write.assert_not_called()
+            self.go(operation, definition, yes=True, expect=digest, get=self.site())       # unchanged: it goes through
+
     def test_an_all_day_event_is_shown_as_such(self):
         _, plan, _, _ = self.go("delete-calendar-event", {"event_id": "500"}, get=self.site(
             self.event(all_day=True, all_day_date="2026-11-26")))
         self.assertIs(plan["context"]["event"]["all_day"], True)
+
+    def test_a_write_operation_lists_course_id_first_as_it_always_has(self):
+        """--help of every operation that existed before the named tasks must not change."""
+        subs = next(action for action in operations.parser()._actions if isinstance(action, argparse._SubParsersAction))
+        for name in ("run-plan", "create-rubric", "grade-with-rubric", "grade-batch", "course-copy",
+                     "course-reschedule", "regrade-quiz-question", "appointment-group", "set-published"):
+            with self.subTest(name=name):
+                options = [o for action in subs.choices[name]._actions for o in action.option_strings]
+                self.assertEqual(options[:4], ["-h", "--help", "--course-id", "--definition"])
 
     def test_the_calendar_tasks_have_no_course_id_option(self):
         subs = next(action for action in operations.parser()._actions if isinstance(action, argparse._SubParsersAction))
