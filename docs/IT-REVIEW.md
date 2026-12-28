@@ -345,6 +345,29 @@ already did: the pinned host is reached directly or not at all. The importable e
 named module attributes; the host path never branches on them, and the replay probe pins the
 stock audit format.
 
+### Gateway mode
+
+Gateway mode is for a host service that runs the installed guard for agents, which never run it
+themselves. It is off unless the root-owned configuration holds
+`"gateway": {"address": "127.0.0.1:PORT", "ca_bundle": "/absolute/path"}`. The installed
+configuration holds the bundle to the same root-owned bar as the guard and its configuration.
+
+When it is on:
+- No token is read and `--set-token` is refused.
+- Pinned API requests go through the gateway, which adds the person's token at the TLS boundary.
+- TLS trusts only the configured bundle.
+- Redirects are still refused.
+- Attachment downloads stay direct and carry no credential.
+
+Two environment variables, read only in this mode, choose the caller:
+- `CANVAS_GUARD_IDENTITY`: the gateway's `user:token`.
+- `CANVAS_GUARD_GROUP`: which per-group log and review folder under the user's
+  `~/.canvas-api-guard/` is used.
+
+Both must be plain tokens of unreserved characters, so neither can name or change a host. A
+missing or malformed one is refused before anything is sent. The identity is never logged or
+printed.
+
 ### Optional macOS GitHub bootstrap
 
 `install-from-github.sh` requires a full 40-character commit SHA and the Canvas host. It clones

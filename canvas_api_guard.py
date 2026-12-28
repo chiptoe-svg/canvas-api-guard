@@ -40,8 +40,13 @@
 # root-owned and not writable by group or others.
 #
 # READ TOP TO BOTTOM: constants, provenance, token, logging, host pinning,
-# the one request function, attachment downloads, confirmation, evidence helpers, verbs,
-# argparse.
+# the one request function, gateway mode, attachment downloads, confirmation, evidence helpers,
+# verbs, argparse.
+#
+# GATEWAY MODE. Off unless the fixed configuration names a loopback credential gateway, for a
+# host service that runs this installed guard for agents. The guard then reads no token at all:
+# the gateway adds it at the TLS boundary, the configuration fixes the gateway's address and the
+# one CA bundle trusted, and nothing in the environment can name a host.
 #
 # EDGE SEAM. This file is also importable. An edge that runs the guard somewhere else, such as
 # an agent's host service, replaces exactly seven module names and nothing else: read_token (the credential, or None when
@@ -55,11 +60,11 @@
 # pinning, refusal before credential, the audit lines, evidence read-back - is shared and must
 # not diverge. tools/replay-probe.py proves the host is unchanged.
 
-import argparse, datetime, getpass, hashlib, json, os, pwd, re, stat, subprocess, sys, tempfile, time
+import argparse, datetime, getpass, hashlib, json, os, pwd, re, ssl, stat, subprocess, sys, tempfile, time
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.25.1"
+USER_AGENT = "canvas-api-guard/1.26.0"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -80,6 +85,8 @@ PAGE_CAP = 200                     # --all-pages: an upper bound, not a promise.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024   # one response body. --all-pages is bounded separately by
                                        # PAGE_CAP; this bounds the single read underneath it.
 REDACTED = "Bearer <redacted>"
+GATEWAY_IDENTITY_ENV = "CANVAS_GUARD_IDENTITY"   # gateway mode only: the proxy credential
+GATEWAY_GROUP_ENV = "CANVAS_GUARD_GROUP"         # gateway mode only: whose log and folder
 AGENT_MARKERS = ("AI_AGENT", "CLAUDE_CODE_SESSION_ID", "CODEX_SANDBOX",
                  "CODEX_SANDBOX_NETWORK_DISABLED")   # names recorded if present; never values
 _SOURCE = None
@@ -436,6 +443,46 @@ def build_opener():
 
 urllib.request.install_opener(build_opener())
 
+# ------------------------------------------------------------------------------ gateway mode
+# Turned on only by a "gateway" object in the fixed config, for a host service that runs this
+# installed guard for agents (an agent never runs it itself). The guard then reads no token:
+# its pinned requests go through a loopback credential-injecting gateway, which adds the
+# person's token at the TLS boundary for the identity named in CANVAS_GUARD_IDENTITY. The
+# config fixes where traffic goes (the loopback address and the one CA bundle trusted); the
+# environment only chooses whose credential, and CANVAS_GUARD_GROUP which per-group log and
+# review folder under the guard's own directory. Both are refused unless they are plain
+# tokens, so neither can name a host. Outside gateway mode neither variable is read.
+def gateway_settings(value):
+    """Validate the config's gateway object: a loopback address and an absolute CA bundle."""
+    if not isinstance(value, dict) or set(value) != {"address", "ca_bundle"}:
+        raise GuardError("gateway must be {\"address\": \"127.0.0.1:PORT\", \"ca_bundle\": \"/path\"}")
+    match = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", str(value["address"]))
+    if not match or not 0 < int(match.group(1)) < 65536:
+        raise GuardError("gateway address must be 127.0.0.1:PORT")
+    bundle = value["ca_bundle"]
+    if not isinstance(bundle, str) or not os.path.isabs(bundle) or not os.path.isfile(bundle):
+        raise GuardError("gateway ca_bundle must be an absolute path to an existing file")
+    if CONFIG_PATH == INSTALLED_CONFIG_PATH:
+        trusted_path(bundle, "the gateway CA bundle")
+    return {"address": value["address"], "ca_bundle": bundle}
+
+def gateway_caller():
+    """The identity and group from the environment, refused unless both are plain tokens."""
+    identity = os.environ.get(GATEWAY_IDENTITY_ENV, "")
+    group = os.environ.get(GATEWAY_GROUP_ENV, "")
+    if not re.fullmatch(r"[A-Za-z0-9._~-]{1,64}:[A-Za-z0-9._~-]{1,512}", identity):
+        raise GuardError("gateway mode needs %s set to the gateway's user:token" % GATEWAY_IDENTITY_ENV)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", group):
+        raise GuardError("gateway mode needs %s set to a group name (a-z, 0-9, -)" % GATEWAY_GROUP_ENV)
+    return identity, group
+
+def gateway_opener(gateway, identity):
+    """The pinned opener through the gateway: its CA bundle only, and no redirect."""
+    context = ssl.create_default_context(cafile=gateway["ca_bundle"])
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"https": "http://%s@%s" % (identity, gateway["address"])}),
+        RefuseRedirects, urllib.request.HTTPSHandler(context=context))
+
 class AttachmentRedirects(urllib.request.HTTPRedirectHandler):
     """Follow a Canvas attachment redirect over HTTPS only, carrying no credential.
 
@@ -576,8 +623,8 @@ def send_request(cfg, method, path, body=None, graphql=False):
         os.close(secure_log_fd(cfg.log_path))  # a read logs nothing yet, but must still be
                                                 # gated on a secure log before the network call
     check_provenance()                       # before the keychain, before the network
-    token = read_token()                     # the only credential read; None = an edge's
-    if token is not None:                    # transport carries the credential instead
+    token = None if cfg.gateway else read_token()   # the only credential read; None = the
+    if token is not None:                    # gateway or an edge's transport carries it instead
         headers["Authorization"] = "Bearer " + token                       # the only use
     request = urllib.request.Request(url, data=payload, headers=headers, method=method)
     event = "response" if is_write else "read"
@@ -1187,18 +1234,19 @@ def do_get_all_pages(cfg, path):
                                                      pages, "" if pages == 1 else "s"),
                "items": project(items, cfg.fields)})
 
-def secure_review_dir():
+def secure_review_dir(directory=None):
     """Return the user-private persistent review directory without following a link."""
+    directory = directory or REVIEW_DIR
     try:
-        info = os.lstat(REVIEW_DIR)
+        info = os.lstat(directory)
     except FileNotFoundError:
-        os.makedirs(REVIEW_DIR, 0o700)
-        info = os.lstat(REVIEW_DIR)
+        os.makedirs(directory, 0o700)
+        info = os.lstat(directory)
     except OSError as err:
         raise GuardError("cannot inspect submission review directory: %s" % err)
     if not user_private(info, stat.S_ISDIR):
-        raise GuardError("submission review directory must be user-owned mode 0700: %s" % REVIEW_DIR)
-    return REVIEW_DIR
+        raise GuardError("submission review directory must be user-owned mode 0700: %s" % directory)
+    return directory
 
 def numeric_id(value, label):
     if not re.fullmatch(r"[0-9]+", str(value)) or int(value) < 1:
@@ -1230,7 +1278,7 @@ def do_download_submission_file(cfg, course_id, file_id, submission_id, suffix):
     # First match canvas-cli: resolve File.url through Canvas's pinned API, then make a separate
     # bearer-free GET. Only after that delivery chain returns a 5xx twice, try Canvas's
     # submission-authorized public_url once. URLs are never printed or logged.
-    directory = secure_review_dir()
+    directory = secure_review_dir(cfg.review_dir)
     file_path = "files/%s" % file_id
     public_path = "files/%s/public_url?submission_id=%s" % (file_id, submission_id)
     attempts = (("file-url", lambda: submission_download_url(cfg, file_path, "url", "download"), 1),
@@ -1730,8 +1778,16 @@ def make_config(args):
     parsed and validated here, before any request is made. --created-id exists on the post
     subcommand only, so every other verb reaches this with none."""
     configured = read_config()
+    log_path, review_dir = DEFAULT_LOG, REVIEW_DIR
+    if configured["gateway"]:
+        identity, group = gateway_caller()
+        group_dir = os.path.join(os.path.dirname(DEFAULT_LOG), group)
+        log_path, review_dir = os.path.join(group_dir, "audit.jsonl"), os.path.join(group_dir, "review")
+        os.close(secure_log_fd(log_path))   # the group's folder exists, private, before anything
+        urllib.request.install_opener(gateway_opener(configured["gateway"], identity))
     return argparse.Namespace(host=configured["host"], profile=configured["profile"],
-                              out=args.output or default_output(), log_path=DEFAULT_LOG,
+                              gateway=configured["gateway"], review_dir=review_dir,
+                              out=args.output or default_output(), log_path=log_path,
                               dry_run=args.dry_run, all_pages=args.all_pages,
                               fields=parse_fields(args.fields), yes=args.yes, confirmation=None,
                               created_id=getattr(args, "created_id", None),
@@ -1779,7 +1835,9 @@ def read_config():
     profile = configured.get("profile", "level-1")
     if profile not in ("level-1", "level-2"):
         raise GuardError("unsupported policy profile %r" % profile)
-    return {"host": host, "profile": profile}
+    gateway = configured.get("gateway")
+    return {"host": host, "profile": profile,
+            "gateway": gateway_settings(gateway) if gateway is not None else None}
 
 def build_parser():
     parser = argparse.ArgumentParser(prog="canvas_api_guard.py", description=(
@@ -1874,6 +1932,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.set_token:
+            try:
+                gateway = read_config()["gateway"]
+            except GuardError:
+                gateway = None              # no usable config: the keychain is the only store
+            if gateway:
+                raise GuardError("this install uses a credential gateway; it stores no token")
             set_token()
             return 0
         if not args.verb:

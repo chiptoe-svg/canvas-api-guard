@@ -4,7 +4,7 @@ A small, audited **API Only** transport for using the Canvas REST API from Codex
 putting a Canvas token in `.env`, a repository, a command, or agent-visible output.
 
 The review surface is deliberately small: one Python 3.9+ standard-library program
-(`canvas_api_guard.py`, about 1,900 lines), one POSIX system installer, one macOS bootstrap,
+(`canvas_api_guard.py`, about 2,000 lines), one POSIX system installer, one macOS bootstrap,
 one Codex rules file, two Codex skills, the optional Specialized Functions program in
 `level2/`, and two stdlib test suites - the offline test suite, all run by `python3 -m unittest`.
 
@@ -12,6 +12,12 @@ The guard is also importable. A host-side agent service replaces seven module na
 read, the transport opener, the write confirmation, the provenance check, and two paths.
 `tools/replay-probe.py main` shows that a stock installation's audit records, output, exit codes
 and help are byte-identical before and after a change; it runs on every change to the guard.
+
+A host service can instead run the installed guard itself, in gateway mode. A `gateway` object in
+the fixed configuration names a loopback credential gateway and the one CA bundle to trust. The
+guard then reads no token: the gateway adds it as each pinned request leaves. The service picks
+whose credential and which per-group log with two environment variables, and neither can name a
+host. Without that object, nothing changes and neither variable is read.
 
 ## Why this design
 
