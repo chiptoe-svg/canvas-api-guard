@@ -4332,6 +4332,27 @@ class TestInstallerPlan(unittest.TestCase):
         self.assertIn("installed under a prefix a non-root user can write", proc.stderr)
         self.assertNotIn("chown", proc.stderr)
 
+    def test_a_root_only_ancestor_is_refused_with_a_chmod_remedy(self):
+        """An ancestor others cannot enter (a /usr/local/etc made 0700 by the umask bug) is
+        refused by name. The extracted check sees every path as root-owned, so only the mode rule
+        decides; the first such directory up from the target is the one named."""
+        import subprocess
+        parent = os.path.join(self.user_owned_directory(), "etc")
+        os.mkdir(parent, 0o700)
+        script = os.path.join(tempfile.mkdtemp(prefix="cag-ancestor-check-"), "check.sh")
+        self.addCleanup(shutil.rmtree, os.path.dirname(script), True)
+        # stat_uid is defined by the helpers; redefine it after them so every path reads as root's
+        text = self.extracted_ancestor_check().replace(
+            '\ncheck_ancestor_ownership "$1"\n', '\nstat_uid() { echo 0; }\ncheck_ancestor_ownership "$1"\n')
+        self.assertIn("stat_uid() { echo 0; }", text)
+        with open(script, "w") as handle:
+            handle.write(text)
+        proc = subprocess.run(["sh", script, os.path.join(parent, "canvas-api-guard")],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("refusing: %s cannot be entered by other users" % parent, proc.stderr)
+        self.assertIn("remedy: sudo chmod 755 %s" % parent, proc.stderr)
+
     def test_specialized_functions_plan_lists_its_separate_artifacts(self):
         proc = self.run_installer("--plan", "--profile", "specialized-functions", "--host", HOST)
         self.assertEqual(proc.returncode, 0, proc.stderr)

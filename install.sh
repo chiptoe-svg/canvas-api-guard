@@ -78,7 +78,7 @@ CONFIG_DIR=/usr/local/etc/canvas-api-guard
 CONFIG="$CONFIG_DIR/config.json"
 GATEWAY_CA_DEST="$CONFIG_DIR/gateway-ca.pem"
 
-# Gateway mode is for a host service that runs the guard for agents: the guard reads no token
+# Gateway mode keeps the token in a local credential gateway instead of the keychain: the guard reads no token
 # and a loopback credential gateway adds it. Both flags or neither. With neither, an installed
 # gateway is kept, so a routine update can never drop it.
 gateway_address_ok() {
@@ -219,6 +219,17 @@ check_ancestor_ownership() {
                         echo "  installed under a prefix that is not exclusively root-writable, and" >&2
                         echo "  this installer does not change permissions above $target." >&2
                     fi
+                    exit 1
+                    ;;
+            esac
+            case "$(stat_perm "$path")" in
+                ?????????[xt]) ;;
+                *)
+                    # A root-only directory here (a missing /usr/local/etc made under umask 077 by
+                    # releases before 1.27.0's fix) hides the config from the guard, which runs as the user.
+                    echo "refusing: $path cannot be entered by other users, so the guard, running" >&2
+                    echo "  as you, could not reach its files" >&2
+                    echo "  remedy: sudo chmod 755 $path" >&2
                     exit 1
                     ;;
             esac
