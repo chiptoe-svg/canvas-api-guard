@@ -2877,9 +2877,13 @@ BLANK_RENDERING = "\u034f\u115f\u1160\u3164\uffa0\u2800"      # category Lo/Mn, 
 def refuse_invisible(value, label):
     """Control, format, private-use and surrogate characters (bidi overrides, zero-widths) and the
     few that render blank are refused, not stripped: an approval would show text without them, and
-    the students would get text with them. Variation selectors stay: emoji. Unassigned (Cn) is not
-    refused: on this Python's Unicode tables that includes newer emoji, which are visible."""
+    the students would get text with them. Variation selectors stay: emoji. A character this
+    Python's Unicode tables do not know (Cn) is refused too, since it could be a newer invisible
+    one; that includes some newer emoji, and the message says so."""
     for char in value:
+        if unicodedata.category(char) == "Cn":
+            raise OperationError("%s contains a character this program's Unicode tables do not know (U+%04X), "
+                                 "possibly a newer emoji; send the text without it" % (label, ord(char)))
         if (unicodedata.category(char) in ("Cc", "Cf", "Co", "Cs") or char in BLANK_RENDERING) and char not in "\n\t":
             raise OperationError("%s contains an invisible control or formatting character (U+%04X); "
                                  "send plain text without it" % (label, ord(char)))

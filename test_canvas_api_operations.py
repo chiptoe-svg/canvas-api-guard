@@ -5563,8 +5563,11 @@ class TestTaskHelpers(unittest.TestCase):
                 operations.refuse_invisible("a%sb" % char, "title")
             self.assertIn("(U+%04X)" % ord(char), str(caught.exception))
         operations.refuse_invisible("caf\u00e9 \u2603 \U0001f600 \u2764\ufe0f \u0915\u094d\u0937 \n\t", "title")   # emoji selectors stay
-        # newer than this Python's Unicode tables, so "unassigned" here: a visible emoji, not refused
-        operations.refuse_invisible("\U0001fae0 \U0001fa75", "title")
+        # unknown to this Python's Unicode tables (unassigned, or newer than them): refused, named as such
+        for char in ("\u0378", "\U0010ffff", "\U0001fae0"):
+            with self.subTest(code="U+%04X" % ord(char)), self.assertRaises(operations.OperationError) as caught:
+                operations.refuse_invisible("a%sb" % char, "title")
+            self.assertIn("do not know (U+%04X)" % ord(char), str(caught.exception))
 
     def test_canvas_iso_takes_an_instant_and_names_the_field_in_its_refusals(self):
         for good in ("2026-10-30T23:59:00-04:00", "2026-10-30T23:59:00Z", "2026-10-30T23:59:00.5-04:00",
