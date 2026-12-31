@@ -1583,7 +1583,7 @@ QUIZ_EXTENSIONS = re.compile(r"^/api/v1/courses/([^/]+)/quizzes/([^/]+)/extensio
 EXTENSION_CAPS = {"extra_attempts": 1000, "extra_time": 10080}
 EXTENSION_KEYS = ("user_id", "extra_attempts", "extra_time", "manually_unlocked",
                   "extend_from_now", "extend_from_end_at")
-WHOLE = re.compile(r"^[1-9][0-9]*$")
+WHOLE = re.compile(r"^[1-9][0-9]*\Z")
 
 def quiz_extensions(path, body):
     """The checked extension list of a quiz-extension POST; None for any other POST."""
@@ -1614,7 +1614,7 @@ def quiz_extensions(path, body):
         for key, cap in EXTENSION_CAPS.items():
             value = item.get(key, 0)
             whole = (isinstance(value, int) and not isinstance(value, bool)) or \
-                (isinstance(value, str) and re.match(r"^[0-9]+$", value))
+                (isinstance(value, str) and re.match(r"^[0-9]+\Z", value))
             if not whole or not 0 <= int(value) <= cap:
                 raise GuardError("%s must be a whole number from 0 to %d: Canvas would store "
                                  "a different value without saying so" % (key, cap))

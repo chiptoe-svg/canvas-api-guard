@@ -2439,7 +2439,8 @@ class TestCommentAndQuizExtensionProofs(GuardTestCase):
                      {"extra_time": 5}, {"user_id": 77}, {"user_id": 77, "extra_time": 5, "extra_tiem": 9},
                      {"user_id": 77, "extra_time": 5, "quiz_id": 9}, {"user_id": 77, "manually_unlocked": [True]},
                      {"user_id": 77, "manually_unlocked": "true"}, {"user_id": "077", "extra_time": 5},
-                     {"user_id": 77.0, "extra_time": 5}, {"user_id": True, "extra_time": 5},
+                     {"user_id": 77.0, "extra_time": 5}, {"user_id": "77\n", "extra_time": 5},
+                     {"user_id": 77, "extra_time": "5\n"}, {"user_id": True, "extra_time": 5},
                      {"user_id": 77, "extend_from_now": 10, "manually_unlocked": True}):
             with self.subTest(item=item), mock.patch("urllib.request.urlopen") as urlopen:
                 code, output = self.run_main(["post", self.EXT, "-d",
