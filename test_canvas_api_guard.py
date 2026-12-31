@@ -2307,6 +2307,143 @@ class TestThreeProofsCanvasOffersElsewhere(GuardTestCase):
                 self.assertEqual(code, 3, output)
 
 
+class TestCommentAndQuizExtensionProofs(GuardTestCase):
+    """Two writes that always ended exit 3, now proved where Canvas's source says they are.
+    - A submission comment: include[]=submission_html_comments returns each comment's stored
+      text, which is the requested text stripped (lib/api/v1/submission.rb;
+      Submission#add_comment), and one more identical comment must exist than before.
+    - A Classic quiz extension: the POST answers with no id and the path has no GET; the
+      quiz's submission list holds each student's extra_time, extra_attempts and
+      manually_unlocked (quiz_submissions_api_controller.rb#index)."""
+
+    SUB = "courses/1/assignments/2/submissions/77"
+
+    def recording(self, responses):
+        urls = []
+        items = iter(responses)
+
+        def urlopen(request, timeout):
+            urls.append((request.get_method(), request.full_url))
+            return next(items)
+        return urls, urlopen
+
+    def comment(self, body, before, after, path=None):
+        urls, urlopen = self.recording([FakeResponse(payload=before), FakeResponse(payload={}),
+                                        FakeResponse(payload=after)])
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            code, output = self.run_main(["put", path or self.SUB, "-d", json.dumps(body), "--yes"])
+        return code, output, urls
+
+    @staticmethod
+    def html_comments(*texts):
+        return {"user_id": 77, "submission_html_comments": [{"id": i, "comment": t}
+                                                            for i, t in enumerate(texts)]}
+
+    def test_a_new_comment_is_proved_by_its_stored_text(self):
+        code, output, urls = self.comment({"comment": {"text_comment": "  Nice <b>work</b> & more\n"}},
+                                          self.html_comments("Earlier"),
+                                          self.html_comments("Earlier", "Nice <b>work</b> & more"))
+        self.assertEqual(code, 0, output)
+        reads = "https://%s/api/v1/%s?include[]=submission_html_comments" % (HOST, self.SUB)
+        self.assertEqual([u for _, u in urls], [reads, "https://%s/api/v1/%s" % (HOST, self.SUB), reads])
+
+    def test_an_identical_earlier_comment_does_not_prove_a_new_one(self):
+        code, output, _ = self.comment({"comment": {"text_comment": "Nice work"}},
+                                       self.html_comments("Nice work"), self.html_comments("Nice work"))
+        self.assertEqual(code, 3, output)
+
+    def test_a_grade_with_an_unsaved_comment_is_uncertain(self):
+        before = dict(self.html_comments(), entered_score=5)
+        after = dict(self.html_comments(), entered_score=9)
+        code, output, _ = self.comment({"comment": {"text_comment": "Nice work"},
+                                        "submission": {"posted_grade": 9}}, before, after)
+        self.assertEqual(code, 3, output)
+        self.assertIn("text_comment", output)
+
+    def test_a_path_with_a_query_keeps_it_on_every_request(self):
+        path = self.SUB + "?include[]=user"
+        code, output, urls = self.comment({"comment": {"text_comment": "Nice work"}},
+                                          self.html_comments(), self.html_comments("Nice work"), path)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(urls[0][1], "https://%s/api/v1/%s&include[]=submission_html_comments" % (HOST, path))
+        self.assertEqual(urls[1][1], "https://%s/api/v1/%s" % (HOST, path))
+
+    def test_an_empty_comment_is_refused_before_anything_is_sent(self):
+        for text in ("", "  \n", None, 7):
+            with self.subTest(text=text), mock.patch("urllib.request.urlopen") as urlopen:
+                code, output = self.run_main(["put", self.SUB, "-d",
+                                              json.dumps({"comment": {"text_comment": text}}), "--yes"])
+                self.assertEqual(code, 2, output)
+                self.assertFalse(urlopen.called)
+                self.assertIn("text_comment", self.last_stderr)
+
+    EXT = "courses/1/quizzes/9/extensions"
+    SUBS = "https://%s/api/v1/courses/1/quizzes/9/submissions?per_page=100" % HOST
+
+    def extend(self, body, *pages, extra=()):
+        answer = FakeResponse(payload={"quiz_extensions": [{"user_id": 77, "quiz_id": 9}]})
+        urls, urlopen = self.recording([answer] + list(pages))
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen):
+            code, output = self.run_main(["post", self.EXT, "-d", json.dumps(body), "--yes"] + list(extra))
+        return code, output, urls
+
+    @staticmethod
+    def page(rows, next_page=None):
+        link = {"Link": '<https://%s/api/v1/courses/1/quizzes/9/submissions?page=2&per_page=100>; '
+                        'rel="next"' % HOST} if next_page else {}
+        return FakeResponse(headers=link, payload={"quiz_submissions": rows})
+
+    def test_an_extension_is_proved_from_the_quiz_submission_list(self):
+        body = {"quiz_extensions": [{"user_id": 77, "extra_time": 20, "extra_attempts": "1",
+                                     "manually_unlocked": True}]}
+        code, output, urls = self.extend(body, self.page([{"user_id": 5, "extra_time": 0}], True),
+                                         self.page([{"user_id": 77, "extra_time": 20, "extra_attempts": 1,
+                                                     "manually_unlocked": True}]))
+        self.assertEqual(code, 0, output)
+        self.assertEqual(urls[1], ("GET", self.SUBS))
+        self.assertEqual(len(urls), 3)
+
+    def test_an_extension_canvas_did_not_store_is_uncertain(self):
+        body = {"quiz_extensions": [{"user_id": 77, "extra_time": 20}]}
+        for rows in ([{"user_id": 77, "extra_time": 10}], [{"user_id": 5, "extra_time": 20}]):
+            with self.subTest(rows=rows):
+                code, output, _ = self.extend(body, self.page(rows))
+                self.assertEqual(code, 3, output)
+        two = {"quiz_extensions": [{"user_id": 77, "extra_time": 20}, {"user_id": 78, "extra_time": 20}]}
+        code, output, _ = self.extend(two, self.page([{"user_id": 77, "extra_time": 20}]))
+        self.assertEqual(code, 3, output)          # one student proved does not cover the other
+
+    def test_a_moved_end_time_alone_proves_nothing(self):
+        code, output, _ = self.extend({"quiz_extensions": [{"user_id": 77, "extend_from_now": 30}]},
+                                      self.page([{"user_id": 77, "extra_time": 0}]))
+        self.assertEqual(code, 3, output)
+
+    def test_an_extension_canvas_would_change_or_cannot_place_is_refused(self):
+        for item in ({"user_id": 77, "extra_time": -5}, {"user_id": 77, "extra_time": 10081},
+                     {"user_id": 77, "extra_attempts": 1001}, {"user_id": 77, "extra_attempts": True},
+                     {"user_id": 77, "extra_time": None}, {"user_id": 77, "extra_time": "1.5"},
+                     {"extra_time": 5}, {"user_id": 77}):
+            with self.subTest(item=item), mock.patch("urllib.request.urlopen") as urlopen:
+                code, output = self.run_main(["post", self.EXT, "-d",
+                                              json.dumps({"quiz_extensions": [item]}), "--yes"])
+                self.assertEqual(code, 2, output)
+                self.assertFalse(urlopen.called)
+        for body in ({"quiz_extensions": []}, {"quiz_extensions": {"user_id": 77}},
+                     {"quiz_extensions": [{"user_id": 77, "extra_time": 5}, {"user_id": "77", "extra_time": 9}]}):
+            with self.subTest(body=body), mock.patch("urllib.request.urlopen") as urlopen:
+                code, output = self.run_main(["post", self.EXT, "-d", json.dumps(body), "--yes"])
+                self.assertEqual(code, 2, output)
+                self.assertFalse(urlopen.called)
+
+    def test_created_id_does_not_apply_to_an_extension(self):
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            code, output = self.run_main(["post", self.EXT, "-d",
+                                          '{"quiz_extensions": [{"user_id": 77, "extra_time": 5}]}',
+                                          "--created-id", "user_id", "--yes"])
+        self.assertEqual(code, 2, output)
+        self.assertFalse(urlopen.called)
+
+
 class TestAuditCorrelation(GuardTestCase):
     def test_every_record_of_one_run_shares_a_correlation_id(self):
         with mock.patch("urllib.request.urlopen") as urlopen:
@@ -3768,7 +3905,7 @@ class TestGuardHeader(unittest.TestCase):
             return handle.read()
 
     def test_the_version_is_pinned(self):
-        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.27.0")
+        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.28.0")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):
         """The map must be derived truth, not a copy that can silently go stale."""

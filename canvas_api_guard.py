@@ -64,7 +64,7 @@ import argparse, base64, datetime, getpass, hashlib, json, os, pwd, re, ssl, sta
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.27.0"
+USER_AGENT = "canvas-api-guard/1.28.0"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -1050,6 +1050,9 @@ def compare_fields(body, before, after):
     flat = flatten_leaves(plain)
     for dotted in sorted(flat):
         leaf, requested = dotted.split(".")[-1], flat[dotted]
+        if dotted == "comment.text_comment":
+            rows.append(comment_row(requested, before, after))
+            continue
         names = read_field_for(leaf, requested)
         name = next((n for n in names if n in after_obj), names[-1])
         exposed = isinstance(after, dict) and name in after_obj
@@ -1058,6 +1061,43 @@ def compare_fields(body, before, after):
                      "after": after_obj.get(name),
                      "match": matches(requested, after_obj.get(name), name) if exposed else None})
     return rows
+
+# A submission comment is stored as the requested text stripped (Submission#add_comment), and
+# include[]=submission_html_comments returns that stored text as it is; submission_comments
+# would return Nokogiri::HTML(comment).text instead (lib/api/v1/submission.rb,
+# lib/api/v1/submission_comment.rb). Ruby's String#strip removes exactly these characters.
+SUBMISSION = re.compile(r"^/api/v1/(?:courses|sections)/[^/]+/assignments/[^/]+/"
+                        r"(?:anonymous_)?submissions/[^/]+$")
+RUBY_WHITESPACE = " \t\n\v\f\r\x00"
+
+def comment_row(requested, before, after):
+    """A comment is proved by one more stored comment with exactly its text than the
+    submission held before the write, so an identical earlier comment proves nothing. The
+    before and after columns are those counts. Unknown unless both reads exposed comments."""
+    text = requested.strip(RUBY_WHITESPACE) if isinstance(requested, str) else requested
+    def count(obj):
+        comments = obj.get("submission_html_comments") if isinstance(obj, dict) else None
+        if not isinstance(comments, list):
+            return None
+        return sum(1 for c in comments if isinstance(c, dict) and c.get("comment") == text)
+    was, now = count(before), count(after)
+    return {"field": "text_comment", "read_field": "submission_html_comments",
+            "requested": requested, "before": was, "after": now,
+            "match": now > was if was is not None and now is not None else None}
+
+def update_read_path(path, body):
+    """Where do_update reads before and after: the write path, with
+    include[]=submission_html_comments added when the write comments on a submission. An
+    empty comment is refused: Canvas strips it, answers 200 and creates nothing."""
+    comment = body.get("comment")
+    if not isinstance(comment, dict) or "text_comment" not in comment \
+            or not SUBMISSION.match(normalise_path(path).split("?")[0]):
+        return path
+    text = comment["text_comment"]
+    if not isinstance(text, str) or not text.strip(RUBY_WHITESPACE):
+        raise GuardError("refusing an empty comment[text_comment]: Canvas answers 200 and "
+                         "creates no comment; leave text_comment out instead")
+    return path + ("&" if "?" in path else "?") + "include[]=submission_html_comments"
 
 def summarise(obj, limit=10):
     return dict((k, obj[k]) for k in sorted(obj)[:limit]) if isinstance(obj, dict) else None
@@ -1096,6 +1136,19 @@ def uncertain(cfg, evidence, reason):
     evidence["note"] = "WRITE STATUS UNCERTAIN: " + reason
     emit(cfg, evidence)
     raise VerificationFailure(evidence["note"])
+
+def settle(cfg, evidence, what):
+    """The one verification rule: any disproved row is uncertain, and so is a write with no
+    row proved; otherwise it passed."""
+    mismatches = dict.fromkeys(row["field"] for row in evidence["changes"]
+                               if row["match"] is False)
+    if mismatches:
+        uncertain(cfg, evidence, "%s did not match requested field(s): %s"
+                  % (what, ", ".join(mismatches)))
+    if not any(row["match"] is True for row in evidence["changes"]):
+        uncertain(cfg, evidence, UNVERIFIABLE)
+    evidence["verification"] = "passed"
+    emit(cfg, evidence)
 
 def send_write(cfg, verb, path, body=None):
     """Send the confirmed write. A 4xx is Canvas answering that it did not apply the change,
@@ -1253,8 +1306,9 @@ def do_get_all_pages(cfg, path):
                                                      pages, "" if pages == 1 else "s"),
                "items": project(items, cfg.fields)})
 
-def read_all_pages(cfg, path):
-    """The pages behind do_get_all_pages: (items, pages, last status), bounded the same way."""
+def read_all_pages(cfg, path, envelope=None):
+    """The pages behind do_get_all_pages: (items, pages, last status), bounded the same way.
+    A list Canvas wraps in one key ({"quiz_submissions": [...]}) is read inside envelope."""
     first, current = normalise_path(path), path
     seen, items, pages, status = set(), [], 0, None
     while current:
@@ -1267,9 +1321,11 @@ def read_all_pages(cfg, path):
                              "narrow the query with per_page or a filter"
                              % (PAGE_CAP, first, normalised))
         resp = send_request(cfg, "GET", current)
-        if not isinstance(resp["data"], list):
+        data = resp["data"].get(envelope) if envelope and isinstance(resp["data"], dict) \
+            else resp["data"]
+        if not isinstance(data, list):
             raise GuardError("--all-pages needs a Canvas list response at %s" % normalised)
-        items.extend(resp["data"])
+        items.extend(data)
         pages, status = pages + 1, resp["status"]
         current = next_link(resp["headers"], cfg.host)
     return items, pages, status
@@ -1394,7 +1450,8 @@ def do_update(cfg, method, path, body):
     """PUT/PATCH: read, show the change, confirm, write, read back, print before and after."""
     if not isinstance(body, dict):
         raise GuardError("%s needs a JSON object body: -d '{\"...\": ...}'" % method)
-    before = send_request(cfg, "GET", path)
+    read_path = update_read_path(path, body)
+    before = send_request(cfg, "GET", read_path)
     before_obj = before["data"] if before else None
     refuse_premature_publish(cfg, method, path, body, before_obj)
     lines = ["about to %s %s" % (method, canvas_url(cfg.host, path)), "requested changes:"]
@@ -1410,7 +1467,7 @@ def do_update(cfg, method, path, body):
         emit(cfg, evidence)
         return
     try:
-        after = send_request(cfg, "GET", path)
+        after = send_request(cfg, "GET", read_path)
     except GuardError as err:                  # RequestFailure (network/HTTP) and a bare
                                                 # GuardError (e.g. read_token() on a keychain
                                                 # failure, or secure_log_fd() if the audit log's
@@ -1423,15 +1480,7 @@ def do_update(cfg, method, path, body):
     after_obj = after["data"]
     evidence["target"] = target_identity(before_obj, resp.get("data"), after_obj)
     evidence["changes"] = compare_fields(body, before_obj, after_obj)
-    mismatches = dict.fromkeys(row["field"] for row in evidence["changes"]
-                               if row["match"] is False)
-    if mismatches:
-        uncertain(cfg, evidence, "read-back did not match requested field(s): %s"
-                  % ", ".join(mismatches))
-    if not any(row["match"] is True for row in evidence["changes"]):
-        uncertain(cfg, evidence, UNVERIFIABLE)
-    evidence["verification"] = "passed"
-    emit(cfg, evidence)
+    settle(cfg, evidence, "read-back")
 
 def created_object_id(data, dotted):
     """The created object's id: one dot-path in the POST response, which must name a plain
@@ -1516,24 +1565,86 @@ def post_read_path(cfg, path, response):
         return parsed.path + (("?" + parsed.query) if parsed.query else "")
     return None
 
+# POST courses/:id/quizzes/:id/extensions answers with no id, and the path has no GET
+# (config/routes.rb). Each extension is stored on the student's quiz submission, which the
+# quiz's submission list returns under "quiz_submissions" with extra_attempts, extra_time and
+# manually_unlocked (quiz_submissions_api_controller.rb#index, lib/api/v1/quiz_submission.rb).
+# Canvas sets these values, never adds them, and silently takes abs() and caps them
+# (quiz_extension.rb), so a value it would change is refused before sending.
+# extend_from_now and extend_from_end_at move end_at, only on an untaken timed attempt; they
+# read back as unknown.
+QUIZ_EXTENSIONS = re.compile(r"^/api/v1/courses/([0-9]+)/quizzes/([0-9]+)/extensions$")
+EXTENSION_CAPS = {"extra_attempts": 1000, "extra_time": 10080}
+
+def quiz_extensions(path, body):
+    """The checked extension list of a quiz-extension POST; None for any other POST."""
+    if not QUIZ_EXTENSIONS.match(read_target(path)[0]):
+        return None
+    items = body.get("quiz_extensions") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items or not all(
+            isinstance(item, dict) and item.get("user_id") is not None and len(item) > 1
+            for item in items):
+        raise GuardError('a quiz extension needs {"quiz_extensions": [{"user_id": N, '
+                         '"extra_time": MINUTES, ...}]}, each naming something to change')
+    users = [str(item["user_id"]) for item in items]
+    if len(set(users)) != len(users):
+        raise GuardError("each student may appear only once in quiz_extensions")
+    for item in items:
+        for key, cap in EXTENSION_CAPS.items():
+            value = item.get(key, 0)
+            whole = (isinstance(value, int) and not isinstance(value, bool)) or \
+                (isinstance(value, str) and re.match(r"^[0-9]+$", value))
+            if not whole or not 0 <= int(value) <= cap:
+                raise GuardError("%s must be a whole number from 0 to %d: Canvas would store "
+                                 "a different value without saying so" % (key, cap))
+    return items
+
+def extension_rows(items, submissions):
+    """Evidence rows for each requested extension value, read from the student's quiz
+    submission; a student with no quiz submission there disproves every value."""
+    by_user = dict((str(sub.get("user_id")), sub) for sub in submissions if isinstance(sub, dict))
+    rows = []
+    for item in items:
+        got = by_user.get(str(item["user_id"]))
+        for key in sorted(key for key in item if key != "user_id"):
+            exposed = got is not None and key in got
+            rows.append({"field": "%s for user %s" % (key, item["user_id"]),
+                         "read_field": "quiz_submissions", "requested": item[key],
+                         "before": None, "after": got.get(key) if got else None,
+                         "match": matches(item[key], got[key], key) if exposed
+                                  else (False if got is None else None)})
+    return rows
+
 def do_post(cfg, path, body):
     """POST: nothing exists before, so show the body, confirm, write, read the new object."""
     if body is None:
         raise GuardError("post needs a JSON body: -d '{\"...\": ...}'")
     refuse_premature_publish(cfg, "POST", path, body)
-    if cfg.created_id and read_target(path)[1] is None:
-        raise GuardError("--created-id does not apply: %s is a singular resource with no id"
+    extensions = quiz_extensions(path, body)
+    if cfg.created_id and (read_target(path)[1] is None or extensions is not None):
+        raise GuardError("--created-id does not apply: %s creates no object with an id"
                          % normalise_path(path))
     cfg.confirmation = confirm(cfg, [
         "about to POST %s" % canvas_url(cfg.host, path), "request body:",
         "  " + json.dumps(body, sort_keys=True),
-        "nothing exists before a POST; the created object is read back afterwards"])
+        "each student's quiz submission is read back afterwards" if extensions is not None
+        else "nothing exists before a POST; the created object is read back afterwards"])
     resp = send_write(cfg, "POST", path, body)
     evidence = write_evidence(cfg, "POST", path, resp, body=body)
     if cfg.dry_run:
         evidence.update({"verification": "not-run", "note": "dry run: nothing was sent"})
         emit(cfg, evidence)
         return
+    if extensions is not None:
+        read_path = "/api/v1/courses/%s/quizzes/%s/submissions?per_page=100" \
+            % QUIZ_EXTENSIONS.match(read_target(path)[0]).groups()
+        try:
+            submissions = read_all_pages(cfg, read_path, "quiz_submissions")[0]
+        except GuardError as err:
+            uncertain(cfg, evidence, "the extensions were sent, but read-back at %s failed: %s"
+                      % (read_path, err))
+        evidence["changes"] = extension_rows(extensions, submissions)
+        return settle(cfg, evidence, "quiz submission")
     try:
         read_path = post_read_path(cfg, path, resp)
     except GuardError as err:
@@ -1560,15 +1671,7 @@ def do_post(cfg, path, body):
     evidence.update({"object": created, "target": target_identity(resp["data"], back["data"]),
                      "changes": compare_fields(body, None, back["data"])
                                 + reservation_proof(path, body, back["data"])})
-    mismatches = dict.fromkeys(row["field"] for row in evidence["changes"]
-                               if row["match"] is False)
-    if mismatches:
-        uncertain(cfg, evidence, "created object did not match requested field(s): %s"
-                  % ", ".join(mismatches))
-    if not any(row["match"] is True for row in evidence["changes"]):
-        uncertain(cfg, evidence, UNVERIFIABLE)
-    evidence["verification"] = "passed"
-    emit(cfg, evidence)
+    settle(cfg, evidence, "created object")
 
 # Two deletes Canvas proves another way (instructure/canvas-lms, source):
 #   * A deleted appointment group can be read by no one: manage needs !deleted?, and a

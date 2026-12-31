@@ -47,6 +47,8 @@ names, and do not decline a Canvas task because no example below matches it.
 A create whose new id is nested in the response takes `--created-id rubric.id`; the default is `id`.
 One-call tasks are plain calls, with these exact bodies. Excuse a student: `put courses/C/assignments/A/submissions/U -d '{"submission": {"excuse": true}}'`.
 Remove a late penalty without setting a score: the same path with `-d '{"submission": {"late_policy_status": "none"}}'`.
+Comment on one student's work: the same path with `-d '{"comment": {"text_comment": "..."}}'`.
+Classic quiz extra time or attempts (they replace earlier ones, never add): `post courses/C/quizzes/Q/extensions -d '{"quiz_extensions": [{"user_id": U, "extra_time": 20, "extra_attempts": 1}]}'`.
 Assignment dates (`due_at`, `unlock_at`, `lock_at`) are always ISO 8601 with Z or an offset, e.g. `2026-10-30T23:59:00-04:00`: a date
 without a zone is read by Canvas in the requesting user's zone, and the read-back cannot prove it (exit 3).
 
