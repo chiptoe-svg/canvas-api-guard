@@ -2309,9 +2309,9 @@ class TestThreeProofsCanvasOffersElsewhere(GuardTestCase):
 
 class TestCommentAndQuizExtensionProofs(GuardTestCase):
     """Two writes that always ended exit 3, now proved where Canvas's source says they are.
-    - A submission comment: include[]=submission_html_comments returns each comment's stored
-      text, which is the requested text stripped (lib/api/v1/submission.rb;
-      Submission#add_comment), and one more identical comment must exist than before.
+    - A submission comment: Canvas stores the text stripped and HTML-sanitized, and
+      include[]=submission_comments returns it as plain text (lib/api/v1/submission.rb;
+      Submission#add_comment); one more identical comment must exist than before.
     - A Classic quiz extension: the POST answers with no id and the path has no GET; the
       quiz's submission list holds each student's extra_time, extra_attempts and
       manually_unlocked (quiz_submissions_api_controller.rb#index)."""
@@ -2336,16 +2336,22 @@ class TestCommentAndQuizExtensionProofs(GuardTestCase):
 
     @staticmethod
     def html_comments(*texts):
-        return {"user_id": 77, "submission_html_comments": [{"id": i, "comment": t}
+        return {"user_id": 77, "submission_comments": [{"id": i, "comment": t}
                                                             for i, t in enumerate(texts)]}
 
     def test_a_new_comment_is_proved_by_its_stored_text(self):
-        code, output, urls = self.comment({"comment": {"text_comment": "  Nice <b>work</b> & more\n"}},
+        # stored "Q1 &amp; Q2 &lt; 3\ndone"; submission_comments returns it as text
+        code, output, urls = self.comment({"comment": {"text_comment": "  Q1 & Q2 < 3\r\ndone \n"}},
                                           self.html_comments("Earlier"),
-                                          self.html_comments("Earlier", "Nice <b>work</b> & more"))
+                                          self.html_comments("Earlier", "Q1 & Q2 < 3\ndone"))
         self.assertEqual(code, 0, output)
-        reads = "https://%s/api/v1/%s?include[]=submission_html_comments" % (HOST, self.SUB)
+        reads = "https://%s/api/v1/%s?include[]=submission_comments" % (HOST, self.SUB)
         self.assertEqual([u for _, u in urls], [reads, "https://%s/api/v1/%s" % (HOST, self.SUB), reads])
+
+    def test_a_comment_whose_tags_canvas_kept_as_markup_stays_unproved(self):
+        code, output, _ = self.comment({"comment": {"text_comment": "Nice <b>work</b>"}},
+                                       self.html_comments(), self.html_comments("Nice work"))
+        self.assertEqual(code, 3, output)
 
     def test_an_identical_earlier_comment_does_not_prove_a_new_one(self):
         code, output, _ = self.comment({"comment": {"text_comment": "Nice work"}},
@@ -2365,7 +2371,7 @@ class TestCommentAndQuizExtensionProofs(GuardTestCase):
         code, output, urls = self.comment({"comment": {"text_comment": "Nice work"}},
                                           self.html_comments(), self.html_comments("Nice work"), path)
         self.assertEqual(code, 0, output)
-        self.assertEqual(urls[0][1], "https://%s/api/v1/%s&include[]=submission_html_comments" % (HOST, path))
+        self.assertEqual(urls[0][1], "https://%s/api/v1/%s&include[]=submission_comments" % (HOST, path))
         self.assertEqual(urls[1][1], "https://%s/api/v1/%s" % (HOST, path))
 
     def test_an_empty_comment_is_refused_before_anything_is_sent(self):
@@ -2403,6 +2409,14 @@ class TestCommentAndQuizExtensionProofs(GuardTestCase):
         self.assertEqual(urls[1], ("GET", self.SUBS))
         self.assertEqual(len(urls), 3)
 
+    def test_a_course_named_by_sis_id_is_checked_and_read_the_same_way(self):
+        path = "courses/sis_course_id:GC4510/quizzes/9/extensions"
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            code, output = self.run_main(["post", path, "-d",
+                                          '{"quiz_extensions": [{"user_id": 77, "extra_time": -5}]}', "--yes"])
+        self.assertEqual(code, 2, output)
+        self.assertFalse(urlopen.called)
+
     def test_an_extension_canvas_did_not_store_is_uncertain(self):
         body = {"quiz_extensions": [{"user_id": 77, "extra_time": 20}]}
         for rows in ([{"user_id": 77, "extra_time": 10}], [{"user_id": 5, "extra_time": 20}]):
@@ -2422,14 +2436,19 @@ class TestCommentAndQuizExtensionProofs(GuardTestCase):
         for item in ({"user_id": 77, "extra_time": -5}, {"user_id": 77, "extra_time": 10081},
                      {"user_id": 77, "extra_attempts": 1001}, {"user_id": 77, "extra_attempts": True},
                      {"user_id": 77, "extra_time": None}, {"user_id": 77, "extra_time": "1.5"},
-                     {"extra_time": 5}, {"user_id": 77}):
+                     {"extra_time": 5}, {"user_id": 77}, {"user_id": 77, "extra_time": 5, "extra_tiem": 9},
+                     {"user_id": 77, "extra_time": 5, "quiz_id": 9}, {"user_id": 77, "manually_unlocked": [True]},
+                     {"user_id": 77, "manually_unlocked": "true"}, {"user_id": "077", "extra_time": 5},
+                     {"user_id": 77.0, "extra_time": 5}, {"user_id": True, "extra_time": 5},
+                     {"user_id": 77, "extend_from_now": 10, "manually_unlocked": True}):
             with self.subTest(item=item), mock.patch("urllib.request.urlopen") as urlopen:
                 code, output = self.run_main(["post", self.EXT, "-d",
                                               json.dumps({"quiz_extensions": [item]}), "--yes"])
                 self.assertEqual(code, 2, output)
                 self.assertFalse(urlopen.called)
         for body in ({"quiz_extensions": []}, {"quiz_extensions": {"user_id": 77}},
-                     {"quiz_extensions": [{"user_id": 77, "extra_time": 5}, {"user_id": "77", "extra_time": 9}]}):
+                     {"quiz_extensions": [{"user_id": 77, "extra_time": 5}, {"user_id": "77", "extra_time": 9}]},
+                     {"quiz_extensions": [{"user_id": 77, "extra_time": 5}, {"user_id": 78, "extend_from_now": 9}]}):
             with self.subTest(body=body), mock.patch("urllib.request.urlopen") as urlopen:
                 code, output = self.run_main(["post", self.EXT, "-d", json.dumps(body), "--yes"])
                 self.assertEqual(code, 2, output)

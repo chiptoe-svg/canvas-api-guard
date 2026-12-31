@@ -1062,10 +1062,11 @@ def compare_fields(body, before, after):
                      "match": matches(requested, after_obj.get(name), name) if exposed else None})
     return rows
 
-# A submission comment is stored as the requested text stripped (Submission#add_comment), and
-# include[]=submission_html_comments returns that stored text as it is; submission_comments
-# would return Nokogiri::HTML(comment).text instead (lib/api/v1/submission.rb,
-# lib/api/v1/submission_comment.rb). Ruby's String#strip removes exactly these characters.
+# A submission comment is stored stripped (Submission#add_comment) and then HTML-sanitized
+# (SubmissionComment: sanitize_field :comment), so "Q1 & Q2" is stored as "Q1 &amp; Q2" and a
+# CRLF as LF. include[]=submission_comments returns Nokogiri::HTML(stored).text, which decodes
+# that back (lib/api/v1/submission.rb, lib/api/v1/submission_comment.rb); text holding real
+# tags reads back without them and so stays unproved. Ruby's String#strip removes these.
 SUBMISSION = re.compile(r"^/api/v1/(?:courses|sections)/[^/]+/assignments/[^/]+/"
                         r"(?:anonymous_)?submissions/[^/]+$")
 RUBY_WHITESPACE = " \t\n\v\f\r\x00"
@@ -1074,20 +1075,21 @@ def comment_row(requested, before, after):
     """A comment is proved by one more stored comment with exactly its text than the
     submission held before the write, so an identical earlier comment proves nothing. The
     before and after columns are those counts. Unknown unless both reads exposed comments."""
-    text = requested.strip(RUBY_WHITESPACE) if isinstance(requested, str) else requested
+    text = requested.strip(RUBY_WHITESPACE).replace("\r\n", "\n").replace("\r", "\n") \
+        if isinstance(requested, str) else requested
     def count(obj):
-        comments = obj.get("submission_html_comments") if isinstance(obj, dict) else None
+        comments = obj.get("submission_comments") if isinstance(obj, dict) else None
         if not isinstance(comments, list):
             return None
         return sum(1 for c in comments if isinstance(c, dict) and c.get("comment") == text)
     was, now = count(before), count(after)
-    return {"field": "text_comment", "read_field": "submission_html_comments",
+    return {"field": "text_comment", "read_field": "submission_comments",
             "requested": requested, "before": was, "after": now,
             "match": now > was if was is not None and now is not None else None}
 
 def update_read_path(path, body):
     """Where do_update reads before and after: the write path, with
-    include[]=submission_html_comments added when the write comments on a submission. An
+    include[]=submission_comments added when the write comments on a submission. An
     empty comment is refused: Canvas strips it, answers 200 and creates nothing."""
     comment = body.get("comment")
     if not isinstance(comment, dict) or "text_comment" not in comment \
@@ -1097,7 +1099,7 @@ def update_read_path(path, body):
     if not isinstance(text, str) or not text.strip(RUBY_WHITESPACE):
         raise GuardError("refusing an empty comment[text_comment]: Canvas answers 200 and "
                          "creates no comment; leave text_comment out instead")
-    return path + ("&" if "?" in path else "?") + "include[]=submission_html_comments"
+    return path + ("&" if "?" in path else "?") + "include[]=submission_comments"
 
 def summarise(obj, limit=10):
     return dict((k, obj[k]) for k in sorted(obj)[:limit]) if isinstance(obj, dict) else None
@@ -1324,7 +1326,8 @@ def read_all_pages(cfg, path, envelope=None):
         data = resp["data"].get(envelope) if envelope and isinstance(resp["data"], dict) \
             else resp["data"]
         if not isinstance(data, list):
-            raise GuardError("--all-pages needs a Canvas list response at %s" % normalised)
+            raise GuardError("%s needs a Canvas list response at %s"
+                             % ("a list under %r" % envelope if envelope else "--all-pages", normalised))
         items.extend(data)
         pages, status = pages + 1, resp["status"]
         current = next_link(resp["headers"], cfg.host)
@@ -1569,12 +1572,18 @@ def post_read_path(cfg, path, response):
 # (config/routes.rb). Each extension is stored on the student's quiz submission, which the
 # quiz's submission list returns under "quiz_submissions" with extra_attempts, extra_time and
 # manually_unlocked (quiz_submissions_api_controller.rb#index, lib/api/v1/quiz_submission.rb).
-# Canvas sets these values, never adds them, and silently takes abs() and caps them
-# (quiz_extension.rb), so a value it would change is refused before sending.
-# extend_from_now and extend_from_end_at move end_at, only on an untaken timed attempt; they
-# read back as unknown.
-QUIZ_EXTENSIONS = re.compile(r"^/api/v1/courses/([0-9]+)/quizzes/([0-9]+)/extensions$")
+# Canvas sets these values, never adds them, silently takes abs() and caps them, reads
+# manually_unlocked as true only for 1, "1", true or "true", and ignores any other key
+# (quiz_extension.rb), so a value it would change and a key it would ignore are refused: one
+# proved value must never carry a request Canvas dropped. extend_from_now and
+# extend_from_end_at move end_at only on an extendable attempt and cannot be read back, so they
+# go alone, for one student, and end unproved. Reading the list makes Canvas grade the quiz's
+# overdue attempts, as it does whenever a teacher lists them (quiz_submissions_api_controller.rb).
+QUIZ_EXTENSIONS = re.compile(r"^/api/v1/courses/([^/]+)/quizzes/([^/]+)/extensions$")
 EXTENSION_CAPS = {"extra_attempts": 1000, "extra_time": 10080}
+EXTENSION_KEYS = ("user_id", "extra_attempts", "extra_time", "manually_unlocked",
+                  "extend_from_now", "extend_from_end_at")
+WHOLE = re.compile(r"^[1-9][0-9]*$")
 
 def quiz_extensions(path, body):
     """The checked extension list of a quiz-extension POST; None for any other POST."""
@@ -1586,10 +1595,22 @@ def quiz_extensions(path, body):
             for item in items):
         raise GuardError('a quiz extension needs {"quiz_extensions": [{"user_id": N, '
                          '"extra_time": MINUTES, ...}]}, each naming something to change')
+    unknown = sorted(set(key for item in items for key in item) - set(EXTENSION_KEYS))
+    if unknown:
+        raise GuardError("Canvas ignores %s in a quiz extension; send only %s"
+                         % (", ".join(unknown), ", ".join(EXTENSION_KEYS)))
     users = [str(item["user_id"]) for item in items]
+    if not all(WHOLE.match(user) for user in users):
+        raise GuardError("each user_id must be a Canvas user id written as a plain number")
     if len(set(users)) != len(users):
         raise GuardError("each student may appear only once in quiz_extensions")
+    timed = [key for item in items for key in item if key.startswith("extend_from_")]
+    if timed and (len(items) > 1 or len(items[0]) > 2):
+        raise GuardError("%s cannot be read back, so it goes alone, for one student"
+                         % timed[0])
     for item in items:
+        if not isinstance(item.get("manually_unlocked", False), bool):
+            raise GuardError("manually_unlocked must be true or false")
         for key, cap in EXTENSION_CAPS.items():
             value = item.get(key, 0)
             whole = (isinstance(value, int) and not isinstance(value, bool)) or \

@@ -196,13 +196,17 @@ correlation sources.
   operation additionally refuses to count a student as written unless that `posted_grade` row
   proved, so one proved criterion can never carry an unproved grade.
 - A submission comment (`comment[text_comment]` on a submission `PUT`) is read with
-  `include[]=submission_html_comments`, which returns each comment's stored text, and is proved
-  only when one more comment with exactly the requested text (stripped, as Canvas stores it)
-  exists than before the write. An empty comment is refused: Canvas answers 200 and creates none.
+  `include[]=submission_comments`, which returns each comment as plain text (Canvas stores it
+  stripped and HTML-sanitized), and is proved only when one more comment with exactly the
+  requested text exists than before the write. Text with real markup reads back without its tags
+  and stays unproved. An empty comment is refused: Canvas answers 200 and creates none.
 - A Classic quiz extension `POST` answers with no id at a path with no read, so it is proved from
   the quiz's submission list, which holds each student's `extra_time`, `extra_attempts` and
-  `manually_unlocked`; a student missing from that list disproves the write. A value Canvas would
-  silently change (negative, or over its 10080-minute and 1000-attempt caps) is refused.
+  `manually_unlocked`; a student missing from that list disproves the write. Keys Canvas ignores
+  and values it would silently change (negative, over its caps, a non-boolean unlock) are refused,
+  so one proved value cannot carry a dropped one. `extend_from_*`, which cannot be read back, goes
+  alone and ends unproved. Reading that list makes Canvas grade the quiz's overdue attempts, as it
+  does whenever a teacher lists them.
 - `POST` must locate the created object first, in this order: the response field named by
   `--created-id`, which defaults to the response's own top-level `id`; then, only when
   `--created-id` was not given and no `id` came back, a usable same-host `Location` header. An
