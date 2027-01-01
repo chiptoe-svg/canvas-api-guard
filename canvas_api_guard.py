@@ -64,7 +64,7 @@ import argparse, base64, datetime, getpass, hashlib, json, os, pwd, re, ssl, sta
 import urllib.parse, urllib.request
 
 # --------------------------------------------------------------------------------- constants
-USER_AGENT = "canvas-api-guard/1.28.0"
+USER_AGENT = "canvas-api-guard/1.29.0"
 KEYCHAIN_SERVICE = "canvas-api-guard"
 SECURITY_BIN = "/usr/bin/security"
 SECRET_TOOL_PATHS = ("/usr/bin/secret-tool", "/usr/local/bin/secret-tool")
@@ -1280,10 +1280,15 @@ def do_get(cfg, path, body):
     resp = send_request(cfg, "GET", path)
     ev = {"verb": "GET", "path": normalise_path(path), "url": canvas_url(cfg.host, path),
           "status": resp["status"] if resp else None}
-    if resp and isinstance(resp["data"], list):
-        count = len(resp["data"])
+    data = resp["data"] if resp else None
+    if resp and cfg.list_key:     # a list Canvas wraps in one key ({"quiz_submissions": [...]})
+        data = data.get(cfg.list_key) if isinstance(data, dict) else None
+        if not isinstance(data, list):
+            raise GuardError("Canvas returned no list under %r at %s" % (cfg.list_key, ev["path"]))
+    if resp and isinstance(data, list):
+        count = len(data)
         ev["note"] = "%d item%s returned" % (count, "" if count == 1 else "s")
-        ev["items"] = project(resp["data"], cfg.fields)
+        ev["items"] = project(data, cfg.fields)
         try:
             ev["next"] = next_link(resp["headers"], cfg.host)
         except GuardError as err:
@@ -1301,7 +1306,7 @@ def do_get_all_pages(cfg, path):
     Two things bound the walk: a page it has already read is a loop, and PAGE_CAP pages is as
     far as it goes. (canvas-cli's GetAllPages makes the same two checks.)"""
     first = normalise_path(path)
-    items, pages, status = read_all_pages(cfg, path)
+    items, pages, status = read_all_pages(cfg, path, cfg.list_key)
     emit(cfg, {"verb": "GET", "path": first, "url": canvas_url(cfg.host, path),
                "status": status, "count": len(items), "pages": pages,
                "note": "%d item%s from %d page%s" % (len(items), "" if len(items) == 1 else "s",
@@ -1323,11 +1328,11 @@ def read_all_pages(cfg, path, envelope=None):
                              "narrow the query with per_page or a filter"
                              % (PAGE_CAP, first, normalised))
         resp = send_request(cfg, "GET", current)
-        data = resp["data"].get(envelope) if envelope and isinstance(resp["data"], dict) \
-            else resp["data"]
+        data = resp["data"] if not envelope else \
+            resp["data"].get(envelope) if isinstance(resp["data"], dict) else None
         if not isinstance(data, list):
-            raise GuardError("%s needs a Canvas list response at %s"
-                             % ("a list under %r" % envelope if envelope else "--all-pages", normalised))
+            raise GuardError(("Canvas returned no list under %r at %s" % (envelope, normalised)) if envelope
+                             else "--all-pages needs a Canvas list response at %s" % normalised)
         items.extend(data)
         pages, status = pages + 1, resp["status"]
         current = next_link(resp["headers"], cfg.host)
@@ -2033,6 +2038,7 @@ def make_config(args):
                               dry_run=args.dry_run, all_pages=args.all_pages,
                               fields=parse_fields(args.fields), yes=args.yes, confirmation=None,
                               created_id=getattr(args, "created_id", None),
+                              list_key=getattr(args, "list_key", None),
                               dry_run_request=None, draft=False)
 
 def read_config():
@@ -2102,6 +2108,10 @@ def build_parser():
     subs = parser.add_subparsers(dest="verb")
     for name in sorted(VERBS):
         verb = subs.add_parser(name, parents=[common], help="%s a Canvas path" % name)
+        if name == "get":
+            verb.add_argument("--list-key", metavar="KEY",
+                              help="read the list Canvas wraps under this key, e.g. "
+                                   "quiz_submissions, as a list: its items and next page")
         if name == "post":
             verb.add_argument("--created-id", metavar="FIELD",
                               help="dot-separated field of the POST response naming the created "

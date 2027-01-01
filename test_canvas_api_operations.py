@@ -1543,6 +1543,12 @@ HISTORY = {
             {"question_id": 789, "answer_id": 1001, "correct": True, "points": 2.0}]}]}}
 
 
+def roster_then_lists(names):
+    """all_items that answers the roster read with names and walks every other list for real."""
+    real = operations.all_items
+    return lambda path, list_key=None: names if "/users?" in path else real(path, list_key)
+
+
 class TestGradeBatch(unittest.TestCase):
     ASSIGNMENT = {"id": 22, "points_possible": 20, "post_manually": True, "grading_type": "points"}
 
@@ -1765,15 +1771,13 @@ class QuizRegradeFixtures(object):
         args.definition, args.dry_run, args.yes = "unused", dry_run, not dry_run
         return args
 
-    def reads(self, path):
+    def reads(self, path, list_key=None):
         if path.startswith("courses/12/quizzes/5/questions/789"):
             return {"object": QUESTION}
         if path == "courses/12/quizzes/5":
             return {"object": QUIZ}
-        if path.startswith("courses/12/quizzes/5/submissions?page=1"):
-            return {"object": SUBMISSIONS}
-        if path.startswith("courses/12/quizzes/5/submissions?page="):
-            return {"object": {"quiz_submissions": []}}
+        if path == "courses/12/quizzes/5/submissions?per_page=100" and list_key == "quiz_submissions":
+            return {"items": SUBMISSIONS["quiz_submissions"], "next": None}
         if path.startswith("courses/12/assignments/77/submissions/"):
             return {"object": HISTORY[path.split("/")[5].split("?")[0]]}
         if path == "courses/12":
@@ -1787,7 +1791,7 @@ class QuizRegradeFixtures(object):
                  {"id": 35, "name": "Casey Kim", "sortable_name": "Kim, Casey"}]
         with mock.patch.object(operations, "definition_file", return_value=definition), \
                 mock.patch.object(operations, "guard_get", side_effect=self.reads), \
-                mock.patch.object(operations, "all_items", return_value=names):
+                mock.patch.object(operations, "all_items", side_effect=roster_then_lists(names)):
             return operations.regrade_plan(self.args())
 
 
@@ -1833,7 +1837,7 @@ class TestQuizRegradePlan(QuizRegradeFixtures, unittest.TestCase):
                          "(available: 1001, 1002, 1003, 1004)")
 
     def test_a_quiz_that_is_not_a_graded_classic_quiz_is_refused(self):
-        def reads(path):
+        def reads(path, list_key=None):
             return {"object": dict(QUIZ, quiz_type="practice_quiz", assignment_id=None)}
         with mock.patch.object(operations, "definition_file",
                                return_value={"quiz_id": 5, "question_id": 789,
@@ -1853,18 +1857,15 @@ class TestQuizRegradePlan(QuizRegradeFixtures, unittest.TestCase):
             with self.assertRaises(operations.OperationError):
                 operations.regrade_definition(bad)
 
-    def test_the_submission_list_envelope_is_paged_explicitly(self):
-        pages = []
-
-        def reads(path):
-            pages.append(path)
-            return self.reads(path)
-
-        with mock.patch.object(operations, "guard_get", side_effect=reads):
+    def test_the_submission_list_envelope_is_read_as_a_list_by_api_only(self):
+        pages = {"courses/12/quizzes/5/submissions?per_page=100":
+                 {"items": SUBMISSIONS["quiz_submissions"][:2], "next": "/api/v1/courses/12/quizzes/5/submissions?page=2"},
+                 "/api/v1/courses/12/quizzes/5/submissions?page=2":
+                 {"items": SUBMISSIONS["quiz_submissions"][2:], "next": None}}
+        with mock.patch.object(operations, "guard_get", side_effect=lambda path, list_key=None: pages[path]) as get:
             found = operations.quiz_submissions("12", "5")
         self.assertEqual([row["id"] for row in found], [55, 56, 57])
-        self.assertEqual(pages, ["courses/12/quizzes/5/submissions?page=1&per_page=100",
-                                 "courses/12/quizzes/5/submissions?page=2&per_page=100"])
+        self.assertEqual(get.call_args_list, [mock.call(path, "quiz_submissions") for path in pages])
 
     def test_more_attempts_than_the_cap_is_refused_before_any_write(self):
         many = {"quiz_submissions": [
@@ -1874,12 +1875,12 @@ class TestQuizRegradePlan(QuizRegradeFixtures, unittest.TestCase):
             {"attempt": 1, "score": 6.0, "submission_data": [
                 {"question_id": 789, "answer_id": 1003, "points": 0.0}]}]}
 
-        def reads(path):
-            if path.startswith("courses/12/quizzes/5/submissions?page=1"):
-                return {"object": many}
+        def reads(path, list_key=None):
+            if path == "courses/12/quizzes/5/submissions?per_page=100" and list_key == "quiz_submissions":
+                return {"items": many["quiz_submissions"], "next": None}
             if path.startswith("courses/12/assignments/77/submissions/"):
                 return {"object": history}
-            return self.reads(path)
+            return self.reads(path, list_key)
 
         with mock.patch.object(operations, "definition_file",
                                return_value={"quiz_id": 5, "question_id": 789,
@@ -1909,7 +1910,7 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
                                         for a in QUESTION["answers"]])
         read_backs = {"55": scores[0], "56": scores[1]}
 
-        def reads(path):
+        def reads(path, list_key=None):
             if "?attempt=" in path:
                 submission_id = path.split("/submissions/")[1].split("?")[0]
                 return {"object": {"quiz_submissions": [
@@ -1917,7 +1918,7 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
                      "score": read_backs[submission_id]}]}}
             if path.startswith("courses/12/quizzes/5/questions/789") and questions_written:
                 return {"object": after}
-            return self.reads(path)
+            return self.reads(path, list_key)
 
         questions_written = []
 
@@ -1931,7 +1932,7 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
                                return_value={"quiz_id": 5, "question_id": 789,
                                              "correct_answer_ids": list(key)}), \
                 mock.patch.object(operations, "guard_get", side_effect=reads) as get, \
-                mock.patch.object(operations, "all_items", return_value=names), \
+                mock.patch.object(operations, "all_items", side_effect=roster_then_lists(names)), \
                 mock.patch.object(operations, "time") as clock, \
                 mock.patch.object(operations, "guard_write", side_effect=write) as written, \
                 mock.patch("sys.stdout", io.StringIO()) as out:
@@ -2195,17 +2196,16 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
                 {"attempt": 2, "score": 8.0, "submission_data": [
                     {"question_id": 789, "answer_id": 1001, "correct": True, "points": 2.0}]}]}}
 
-        def reads(path):
+        def reads(path, list_key=None):
             if path.startswith("courses/12/quizzes/5/questions/789"):
                 return {"object": QUESTION}
             if path == "courses/12/quizzes/5":
                 return {"object": QUIZ}
-            if path.startswith("courses/12/quizzes/5/submissions?page=1"):
-                return {"object": {"quiz_submissions": [
+            if path == "courses/12/quizzes/5/submissions?per_page=100" and list_key == "quiz_submissions":
+                return {"items": [
                     {"id": 55, "user_id": 34, "attempt": 1, "score": 10.0, "workflow_state": "complete"},
-                    {"id": 56, "user_id": 35, "attempt": 2, "score": 8.0, "workflow_state": "complete"}]}}
-            if path.startswith("courses/12/quizzes/5/submissions?page="):
-                return {"object": {"quiz_submissions": []}}
+                    {"id": 56, "user_id": 35, "attempt": 2, "score": 8.0, "workflow_state": "complete"}],
+                    "next": None}
             if path.startswith("courses/12/assignments/77/submissions/"):
                 return {"object": modified_history[path.split("/")[5].split("?")[0]]}
             if path == "courses/12":
@@ -2217,7 +2217,7 @@ class TestQuizRegradeWrites(QuizRegradeFixtures, unittest.TestCase):
                                return_value={"quiz_id": 5, "question_id": 789,
                                              "correct_answer_ids": [1003, 1004]}), \
                 mock.patch.object(operations, "guard_get", side_effect=reads), \
-                mock.patch.object(operations, "all_items", return_value=names):
+                mock.patch.object(operations, "all_items", side_effect=roster_then_lists(names)):
             _, _, _, _, rows, _ = operations.regrade_plan(self.args())
         # The second entry for attempt 1 should be used: answer 1003, points 0.0
         gained = rows[0]  # user 34
@@ -3430,6 +3430,25 @@ class TestOutlookThroughTheRealGuard(GuardTestCase):
         self.assertTrue(any("page=2" in url for url in seen))
         self.assertEqual(result["courses"][0]["prep"]["covering"]["syllabus_has_text"], True)
         self.assertNotIn(secret, json.dumps(result))
+
+class TestQuizSubmissionsThroughTheRealGuard(GuardTestCase):
+    def test_the_wrapped_list_is_read_page_by_page_by_the_real_guard(self):
+        path = "courses/12/quizzes/5/submissions"
+        link = {"Link": '<https://%s/api/v1/%s?per_page=100&page=2>; rel="next"' % (HOST, path)}
+        pages = [FakeResponse(headers=link, payload={"quiz_submissions": [{"id": 55}, {"id": 56}]}),
+                 FakeResponse(payload={"quiz_submissions": [{"id": 57}]})]
+
+        def real_guard(command, **kwargs):
+            self.assertEqual(command[0], operations.GUARD)
+            code, out = self.run_main(command[1:])
+            return subprocess.CompletedProcess(command, code, out, self.last_stderr)
+
+        with mock.patch("urllib.request.urlopen", side_effect=pages) as urlopen, \
+                mock.patch.object(operations.subprocess, "run", side_effect=real_guard):
+            found = operations.quiz_submissions("12", "5")
+        self.assertEqual([row["id"] for row in found], [55, 56, 57])
+        self.assertEqual(urlopen.call_count, 2)
+
 
 SPRING = term("2027-01-11T05:00:00Z", "2027-05-08T04:00:00Z")     # Jan 11 - May 8, New York
 

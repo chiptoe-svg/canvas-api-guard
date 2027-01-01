@@ -3277,6 +3277,51 @@ class TestNextPage(GuardTestCase):
         self.assertEqual(code, 2)
         self.assertIn("list response", self.last_stderr)
 
+    QUIZ = "courses/1/quizzes/9/submissions?per_page=2"
+
+    def quiz_page(self, number, rows, last=False):
+        """One page of a list Canvas wraps in {"quiz_submissions": [...]}."""
+        link = '<https://%s/api/v1/%s&page=%d>; rel="next"' % (HOST, self.QUIZ, number + 1)
+        return FakeResponse(headers={} if last else {"Link": link}, payload={"quiz_submissions": rows,
+                                                                             "meta": {"total": 3}})
+
+    def test_list_key_reads_one_page_of_a_wrapped_list_with_its_next_link(self):
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            urlopen.return_value = self.quiz_page(1, [{"id": 1, "user_id": 5}, {"id": 2, "user_id": 6}])
+            code, output = self.run_main(["get", self.QUIZ, "--list-key", "quiz_submissions",
+                                          "--fields", "user_id", "-o", "json"])
+        self.assertEqual(code, 0)
+        result = json.loads(output)
+        self.assertEqual(result["items"], [{"user_id": 5}, {"user_id": 6}])
+        self.assertEqual(result["next"], "/api/v1/%s&page=2" % self.QUIZ)
+        self.assertNotIn("object", result)
+
+    def test_list_key_with_all_pages_walks_every_page_of_the_wrapped_list(self):
+        responses = [self.quiz_page(1, [{"id": 1}, {"id": 2}]), self.quiz_page(2, [{"id": 3}], last=True)]
+        with mock.patch("urllib.request.urlopen", side_effect=responses) as urlopen:
+            code, output = self.run_main(["get", self.QUIZ, "--list-key", "quiz_submissions",
+                                          "--all-pages", "-o", "json"])
+        self.assertEqual(code, 0)
+        result = json.loads(output)
+        self.assertEqual([item["id"] for item in result["items"]], [1, 2, 3])
+        self.assertEqual((result["count"], result["pages"], urlopen.call_count), (3, 2, 2))
+
+    def test_list_key_refuses_an_answer_without_a_list_under_that_key(self):
+        for payload in ({"quiz_submissions": {"id": 1}}, {"other": []}, [{"id": 1}]):
+            for extra in ([], ["--all-pages"]):
+                with self.subTest(payload=payload, extra=extra), \
+                        mock.patch("urllib.request.urlopen") as urlopen:
+                    urlopen.return_value = FakeResponse(payload=payload)
+                    code, output = self.run_main(["get", self.QUIZ, "--list-key", "quiz_submissions"] + extra)
+                    self.assertEqual((code, output), (2, ""))
+                    self.assertIn("'quiz_submissions'", self.last_stderr)
+
+    def test_list_key_belongs_to_get_only(self):
+        for verb in ("put", "post", "delete"):
+            with self.subTest(verb=verb), self.assertRaises(SystemExit), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                guard.build_parser().parse_args([verb, "courses/1", "--list-key", "x"])
+
 
 class TestFieldsAndOutputDefault(GuardTestCase):
     def test_fields_projects_every_item_to_the_named_dot_paths(self):
@@ -3925,7 +3970,7 @@ class TestGuardHeader(unittest.TestCase):
             return handle.read()
 
     def test_the_version_is_pinned(self):
-        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.28.0")
+        self.assertEqual(guard.USER_AGENT, "canvas-api-guard/1.29.0")
 
     def test_the_header_reading_order_matches_the_files_banners_exactly(self):
         """The map must be derived truth, not a copy that can silently go stale."""

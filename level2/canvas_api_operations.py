@@ -23,7 +23,7 @@ import unicodedata
 import zoneinfo
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
-USER_AGENT = "canvas-api-operations/0.24.0"
+USER_AGENT = "canvas-api-operations/0.25.0"
 MAX_REVIEW_ATTACHMENTS = 500
 MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
 MAX_FILE_BYTES = 500 * 1024 ** 2   # API Only's per-attachment limit (MAX_DOWNLOAD_BYTES)
@@ -66,9 +66,10 @@ def guard_failure(stderr):
     return lines[-1].strip() if lines else ""
 
 
-def guard_get(path):
-    """Ask API Only for one JSON response; Specialized Functions have no token or HTTP client."""
-    result = subprocess.run([GUARD, "get", path, "-o", "json"], text=True,
+def guard_get(path, list_key=None):
+    """Ask API Only for one JSON response; Specialized Functions have no token or HTTP client.
+    list_key reads a list Canvas wraps in one key ({"quiz_submissions": [...]}) as a list."""
+    result = subprocess.run([GUARD, "get", path, "-o", "json"] + (["--list-key", list_key] if list_key else []), text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
         raise OperationError("API Only guard failed: %s" % guard_failure(result.stderr))
@@ -949,7 +950,6 @@ def release_text(held, grades, assessments, restored, policy):
 
 
 QUIZ_REGRADE_LIMIT = 100       # attempts in one reviewed batch: one section, refused whole
-QUIZ_PAGE_CAP = 10             # 100 per page; past this the batch cap has already refused
 CLASSIC_QUESTION_TYPES = ("multiple_choice_question", "true_false_question")
 # The update REPLACES the answer set, so every answer is sent back as Canvas returned it with
 # only its weight changed. These are the fields canvas-cli round-trips (internal/api
@@ -992,24 +992,8 @@ def regrade_answer_key(question, answer_ids):
 
 
 def quiz_submissions(course_id, quiz_id):
-    """Canvas answers this list in a {"quiz_submissions": [...]} envelope, not a JSON array, so
-    API Only reports one object with no rel="next" and the pages are walked here. A short page
-    is not the end - an admin can cap per_page below the request - but a page that adds no new
-    submission is."""
-    found, seen = [], set()
-    for page in range(1, QUIZ_PAGE_CAP + 1):
-        response = guard_get("courses/%s/quizzes/%s/submissions?page=%d&per_page=100"
-                             % (course_id, quiz_id, page))
-        rows = (response.get("object") or {}).get("quiz_submissions")
-        if not isinstance(rows, list):
-            raise OperationError("Canvas did not return a quiz_submissions list for quiz %s"
-                                 % quiz_id)
-        added = [row for row in rows if str(row.get("id")) not in seen]
-        seen.update(str(row.get("id")) for row in added)
-        found.extend(added)
-        if not added:
-            return found
-    raise OperationError("quiz %s lists more submission pages than this operation reads" % quiz_id)
+    """Canvas answers this list in a {"quiz_submissions": [...]} envelope; API Only reads it as a list."""
+    return all_items("courses/%s/quizzes/%s/submissions?per_page=100" % (course_id, quiz_id), "quiz_submissions")
 
 
 def selected_answer_id(value):
@@ -1180,14 +1164,14 @@ def regrade_quiz_question(args):
                       "rows": changed}, separators=(",", ":"), sort_keys=True))
 
 
-def all_items(path):
+def all_items(path, list_key=None):
     """Follow only the same-host pagination paths already validated by API Only."""
     items, current, seen = [], path, set()
     while current:
         if current in seen:
             raise OperationError("Canvas pagination loop at %s" % current)
         seen.add(current)
-        response = guard_get(current)
+        response = guard_get(current, list_key) if list_key else guard_get(current)
         page = response.get("items")
         if not isinstance(page, list):
             raise OperationError("expected a Canvas list at %s" % current)

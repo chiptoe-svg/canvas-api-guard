@@ -449,7 +449,8 @@ Its security improvement over `.env` plus direct API use is credential isolation
 pinning, fixed audit, explicit write approval, and verified evidence.
 
 `get` is the only read verb. `--all-pages` follows only pagination links that pass the same
-pinned-host validation, refuses a page it has already read, and stops at 200 pages; `--fields`
+pinned-host validation, refuses a page it has already read, and stops at 200 pages, and
+`--list-key` reads a list Canvas wraps in one key the same way; `--fields`
 projects each returned object to named dot-paths, so a total or a narrow list needs no
 agent-created shell pipeline or repeated tool calls. Codex rules allow those reads, and prompt
 for every write verb and for `download-submission-file`, which copies student work to disk.

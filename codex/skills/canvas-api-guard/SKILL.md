@@ -59,6 +59,8 @@ without a zone is read by Canvas in the requesting user's zone, and the read-bac
 object (a field Canvas did not return comes back `null`). Combined they answer a count or a filter in one
 call: the active student count is one `--all-pages --fields id` read of enrollments. Output is complete
 JSON whenever stdout is not a terminal, so never pipe it through `jq`. Reads need no approval. Without `--all-pages` a list is one page, and a non-null `next` means there is more.
+A few Canvas lists come wrapped in one key, such as Classic quiz submissions (`{"quiz_submissions": [...]}`):
+add `--list-key quiz_submissions` and the guard reads them as a list, with `next` and `--all-pages` as usual.
 
 ## download-submission-file
 
