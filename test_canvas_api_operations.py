@@ -5568,6 +5568,18 @@ class TestTaskHelpers(unittest.TestCase):
                 operations.definition_id(bad, "user_id")
             self.assertEqual(str(caught.exception), "user_id must be a positive Canvas numeric ID")
 
+    def test_instant_reads_any_fraction_and_no_zone_is_no_instant(self):
+        utc = datetime.timezone.utc
+        for raw, want in (("2026-09-28T03:59:00Z", datetime.datetime(2026, 9, 28, 3, 59, tzinfo=utc)),
+                          ("2026-09-28T03:59:00.5Z", datetime.datetime(2026, 9, 28, 3, 59, 0, 500000, tzinfo=utc)),
+                          ("2026-09-28T03:59:00.123456789-04:00",
+                           datetime.datetime(2026, 9, 28, 7, 59, 0, 123456, tzinfo=utc))):
+            with self.subTest(raw=raw):
+                self.assertEqual(operations.instant(raw), want)
+        for raw in ("2026-09-28T03:59:00", "2026-09-28", None, "", "soon"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(operations.instant(raw))
+
     def test_invisible_characters_are_refused_but_newline_and_tab_are_not(self):
         operations.refuse_invisible("a\nb\tc", "title")
         for bad, code in (("a\u200bb", "U+200B"), ("a\u202eb", "U+202E"), ("a\x07b", "U+0007")):

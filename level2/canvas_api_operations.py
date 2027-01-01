@@ -537,7 +537,7 @@ def current_grade(submission):
 def instant(value):
     """A Canvas ISO 8601 timestamp as an aware datetime, or None."""
     try:
-        parsed = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        parsed = iso_instant(str(value))
     except ValueError:
         return None
     return parsed if parsed.tzinfo is not None else None
@@ -2857,8 +2857,8 @@ CANVAS_ISO = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(
 
 def definition_ids(definition, *names):
     """The canonical form of each named id in a definition, in the order given. A missing or blank
-    id is named first; then each must be ASCII digits, >= 1, no leading zeros, so "5/sections/2"
-    or "../../7" can never change the path a write goes to."""
+    id is named first; then each must be ASCII digits, >= 1, returned without leading zeros ("0007" is
+    "7"), so "5/sections/2" or "../../7" can never change the path a write goes to."""
     missing = [name for name in names if definition.get(name) is None or str(definition[name]).strip() == ""]
     if missing:
         raise OperationError("missing: " + ", ".join(missing))
