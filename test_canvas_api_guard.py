@@ -3316,6 +3316,25 @@ class TestNextPage(GuardTestCase):
                     self.assertEqual((code, output), (2, ""))
                     self.assertIn("'quiz_submissions'", self.last_stderr)
 
+    def test_json_names_a_next_link_that_failed_so_a_caller_cannot_take_it_for_the_end(self):
+        evil = '<https://evil.example.com/api/v1/courses?page=2>; rel="next"'
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            urlopen.return_value = FakeResponse(headers={"Link": evil}, payload=[{"id": 1}])
+            code, output = self.run_main(["get", "courses", "-o", "json"])
+        result = json.loads(output)
+        self.assertEqual((code, result["next"]), (0, None))
+        self.assertIn("off the pinned host", result["next_error"])
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            urlopen.return_value = FakeResponse(payload=[{"id": 1}])
+            code, output = self.run_main(["get", "courses", "-o", "json"])
+        self.assertNotIn("next_error", json.loads(output))
+
+    def test_an_empty_list_key_is_refused_before_anything_is_sent(self):
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            code, _ = self.run_main(["get", self.QUIZ, "--list-key", ""])
+        self.assertEqual((code, urlopen.call_count), (2, 0))
+        self.assertIn("--list-key", self.last_stderr)
+
     def test_list_key_belongs_to_get_only(self):
         for verb in ("put", "post", "delete"):
             with self.subTest(verb=verb), self.assertRaises(SystemExit), \

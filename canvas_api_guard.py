@@ -1291,8 +1291,8 @@ def do_get(cfg, path, body):
         ev["items"] = project(data, cfg.fields)
         try:
             ev["next"] = next_link(resp["headers"], cfg.host)
-        except GuardError as err:
-            ev["next"], ev["note"] = None, ev["note"] + "; " + str(err)
+        except GuardError as err:     # named apart, so a caller walking pages cannot take it for the end
+            ev["next"], ev["note"], ev["next_error"] = None, ev["note"] + "; " + str(err), str(err)
     elif resp:
         # Text output stays compact for a person; JSON, and anything the caller narrowed with
         # --fields, is complete.
@@ -2038,8 +2038,13 @@ def make_config(args):
                               dry_run=args.dry_run, all_pages=args.all_pages,
                               fields=parse_fields(args.fields), yes=args.yes, confirmation=None,
                               created_id=getattr(args, "created_id", None),
-                              list_key=getattr(args, "list_key", None),
+                              list_key=list_key(getattr(args, "list_key", None)),
                               dry_run_request=None, draft=False)
+
+def list_key(value):
+    if value is not None and not value:
+        raise GuardError("--list-key needs the key Canvas wraps the list in, e.g. quiz_submissions")
+    return value
 
 def read_config():
     """Read the fixed config after checking that untrusted users cannot modify it."""

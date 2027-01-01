@@ -3431,23 +3431,56 @@ class TestOutlookThroughTheRealGuard(GuardTestCase):
         self.assertEqual(result["courses"][0]["prep"]["covering"]["syllabus_has_text"], True)
         self.assertNotIn(secret, json.dumps(result))
 
+class TestAllItemsStopsRatherThanCutsShort(unittest.TestCase):
+    def test_a_next_link_the_guard_could_not_follow_is_refused_not_taken_as_the_end(self):
+        page = {"items": [{"id": 1}], "next": None, "next_error": "next-page link points off the pinned host"}
+        with mock.patch.object(operations, "guard_get", return_value=page):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.all_items("courses/12/sections")
+        self.assertIn("off the pinned host", str(caught.exception))
+
+    def test_the_walk_stops_at_the_page_cap(self):
+        pages = lambda path, *key: {"items": [{"id": path}], "next": path + "x"}
+        with mock.patch.object(operations, "guard_get", side_effect=pages) as get, \
+                mock.patch.object(operations, "PAGE_CAP", 3):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.all_items("p")
+        self.assertEqual(get.call_count, 3)
+        self.assertIn("more than 3 pages", str(caught.exception))
+
+
 class TestQuizSubmissionsThroughTheRealGuard(GuardTestCase):
+    RUN = staticmethod(subprocess.run)
+
+    def real_guard(self, command, **kwargs):
+        """subprocess.run with the guard's own argv sent to its main(); anything else (the guard's
+        own parent-process lookup) runs for real."""
+        if command[0] != operations.GUARD:
+            return self.RUN(command, **kwargs)
+        code, out = self.run_main(command[1:])
+        return subprocess.CompletedProcess(command, code, out, self.last_stderr)
+
     def test_the_wrapped_list_is_read_page_by_page_by_the_real_guard(self):
         path = "courses/12/quizzes/5/submissions"
         link = {"Link": '<https://%s/api/v1/%s?per_page=100&page=2>; rel="next"' % (HOST, path)}
         pages = [FakeResponse(headers=link, payload={"quiz_submissions": [{"id": 55}, {"id": 56}]}),
                  FakeResponse(payload={"quiz_submissions": [{"id": 57}]})]
 
-        def real_guard(command, **kwargs):
-            self.assertEqual(command[0], operations.GUARD)
-            code, out = self.run_main(command[1:])
-            return subprocess.CompletedProcess(command, code, out, self.last_stderr)
-
         with mock.patch("urllib.request.urlopen", side_effect=pages) as urlopen, \
-                mock.patch.object(operations.subprocess, "run", side_effect=real_guard):
+                mock.patch.object(operations.subprocess, "run", side_effect=self.real_guard):
             found = operations.quiz_submissions("12", "5")
         self.assertEqual([row["id"] for row in found], [55, 56, 57])
         self.assertEqual(urlopen.call_count, 2)
+
+    def test_an_off_host_next_link_stops_the_read_instead_of_cutting_the_class_short(self):
+        link = {"Link": '<https://other.example.com/api/v1/courses/12/quizzes/5/submissions?page=2>; rel="next"'}
+
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(headers=link, payload={"quiz_submissions": [{"id": 55}]})), \
+                mock.patch.object(operations.subprocess, "run", side_effect=self.real_guard):
+            with self.assertRaises(operations.OperationError) as caught:
+                operations.quiz_submissions("12", "5")
+        self.assertIn("other.example.com", str(caught.exception))
 
 
 SPRING = term("2027-01-11T05:00:00Z", "2027-05-08T04:00:00Z")     # Jan 11 - May 8, New York

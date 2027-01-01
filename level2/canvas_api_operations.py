@@ -23,6 +23,7 @@ import unicodedata
 import zoneinfo
 
 GUARD = "/usr/local/libexec/canvas_api_guard.py"
+PAGE_CAP = 200                 # the guard's own --all-pages bound
 USER_AGENT = "canvas-api-operations/0.25.0"
 MAX_REVIEW_ATTACHMENTS = 500
 MAX_REVIEW_BYTES = 5 * 1024 ** 3   # one assignment download, by the sizes Canvas reports
@@ -1170,11 +1171,15 @@ def all_items(path, list_key=None):
     while current:
         if current in seen:
             raise OperationError("Canvas pagination loop at %s" % current)
+        if len(seen) >= PAGE_CAP:
+            raise OperationError("%s has more than %d pages; stopped before %s" % (path, PAGE_CAP, current))
         seen.add(current)
         response = guard_get(current, list_key) if list_key else guard_get(current)
         page = response.get("items")
         if not isinstance(page, list):
             raise OperationError("expected a Canvas list at %s" % current)
+        if response.get("next_error"):
+            raise OperationError("could not read the rest of %s: %s" % (path, response["next_error"]))
         items.extend(page)
         current = response.get("next")
     return items
